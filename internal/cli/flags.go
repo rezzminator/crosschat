@@ -6,11 +6,18 @@ import (
 )
 
 // command is one parsed command line: positional arguments in order and
-// flags by name ("" value for a switch).
+// flags by name ("" value for a switch). A repeatable flag's every value
+// is in multi, its last in flags. rest is the positional arguments after
+// `--` (nil when there was none).
 type command struct {
 	positional []string
 	flags      map[string]string
+	multi      map[string][]string
+	rest       []string
 }
+
+// repeatable are the flags a command line may give more than once.
+var repeatable = map[string]bool{"env": true, "then": true}
 
 func (c command) has(name string) bool { _, ok := c.flags[name]; return ok }
 
@@ -18,11 +25,12 @@ func (c command) has(name string) bool { _, ok := c.flags[name]; return ok }
 // anywhere; `--name=value` and `--name value` both work; `--` ends flags.
 // Hand-written: the standard flag package stops at the first positional.
 func parse(args []string, known map[string]bool) (command, error) {
-	c := command{flags: map[string]string{}}
+	c := command{flags: map[string]string{}, multi: map[string][]string{}}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			c.positional = append(c.positional, args[i+1:]...)
+			c.rest = append([]string{}, args[i+1:]...)
+			c.positional = append(c.positional, c.rest...)
 			break
 		}
 		if !strings.HasPrefix(a, "--") || a == "-" {
@@ -34,7 +42,7 @@ func parse(args []string, known map[string]bool) (command, error) {
 		if !ok {
 			return command{}, fmt.Errorf("unknown flag --%s", name)
 		}
-		if _, dup := c.flags[name]; dup {
+		if _, dup := c.flags[name]; dup && !repeatable[name] {
 			return command{}, fmt.Errorf("--%s given twice", name)
 		}
 		switch {
@@ -48,6 +56,9 @@ func parse(args []string, known map[string]bool) (command, error) {
 			value = args[i]
 		}
 		c.flags[name] = value
+		if repeatable[name] {
+			c.multi[name] = append(c.multi[name], value)
+		}
 	}
 	return c, nil
 }

@@ -3,6 +3,8 @@
 // the waker of the engine process this child runs under.
 //
 //   - Serve: this file.
+//   - verbs.go: VerbsCapability, Verb, Verbs: every command-line verb as a
+//     tool for a client that declares the capability.
 package mcpserver
 
 import (
@@ -10,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -24,17 +27,44 @@ import (
 // Serve serves every tool on transport until the client leaves or ctx ends.
 // host is the engine process this server runs under; nil when it could not
 // be found, which leaves tools that need the caller failing with hostErr and
-// no waker running.
-func Serve(ctx context.Context, reg *registry.Registry, eng engine.Engine, host *proc.Process, hostErr error, version string, transport mcp.Transport) error {
+// no waker running. A client that declares VerbsCapability also gets
+// verbs.List as tools, each run through verbs.Run.
+func Serve(ctx context.Context, reg *registry.Registry, eng engine.Engine, host *proc.Process, hostErr error, version string, transport mcp.Transport, verbs Verbs) error {
 	server := mcp.NewServer(&mcp.Implementation{Name: "crosschat", Version: version}, nil)
+	var model, verbTools []*mcp.Tool
+	modelHandlers := map[string]mcp.ToolHandler{}
 	for _, spec := range tools.Specs {
-		server.AddTool(&mcp.Tool{Name: spec.Name, Description: spec.Description, InputSchema: spec.InputSchema}, handler(reg, eng, host, hostErr, spec.Name))
+		t := &mcp.Tool{Name: spec.Name, Description: spec.Description, InputSchema: spec.InputSchema}
+		model = append(model, t)
+		modelHandlers[spec.Name] = handler(reg, eng, host, hostErr, spec.Name)
 	}
+	verbHandlers := map[string]mcp.ToolHandler{}
+	for _, v := range verbs.List {
+		verbTools = append(verbTools, verbTool(v))
+		verbHandlers[v.Name] = verbHandler(verbs, v)
+	}
+	added := map[string]bool{}
+	for _, t := range append(slices.Clone(model), verbTools...) {
+		if added[t.Name] {
+			continue
+		}
+		added[t.Name] = true
+		server.AddTool(t, dispatch(modelHandlers[t.Name], verbHandlers[t.Name]))
+	}
+	server.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if lr, ok := res.(*mcp.ListToolsResult); ok && err == nil && method == "tools/list" {
+				lr.Tools = listFor(req.GetSession(), model, verbTools)
+			}
+			return res, err
+		}
+	})
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if host != nil {
 		go func() {
-			err := waker.Run(ctx, reg, eng, *host, eng.Wake)
+			err := waker.Run(ctx, reg, eng, *host, eng.Wake, waker.PerformOf(eng))
 			if err != nil && !errors.Is(err, context.Canceled) {
 				jsonlog.Error("mcp", "waker stopped", "engine", eng.Name(), "error", err.Error())
 			} else if err == nil {
@@ -51,6 +81,20 @@ func Serve(ctx context.Context, reg *registry.Registry, eng engine.Engine, host 
 	return err
 }
 
+// dispatch runs a tool name both lists may hold: the verb for a client
+// that declared VerbsCapability, else the model tool.
+func dispatch(model, verb mcp.ToolHandler) mcp.ToolHandler {
+	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if verb != nil && declaresVerbs(req.Session) {
+			return verb(ctx, req)
+		}
+		if model == nil {
+			return failed(fmt.Errorf("unknown tool %q: it is served to clients that declare %s", req.Params.Name, VerbsCapability)), nil
+		}
+		return model(ctx, req)
+	}
+}
+
 func handler(reg *registry.Registry, eng engine.Engine, host *proc.Process, hostErr error, name string) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.Params.Arguments
@@ -58,14 +102,14 @@ func handler(reg *registry.Registry, eng engine.Engine, host *proc.Process, host
 		if tools.NeedsCaller(name, args) {
 			c, err := callerOf(ctx, reg, eng, host, hostErr, req.Params.GetMeta(), args)
 			if err != nil {
-				jsonlog.Error("mcp", "caller unknown", "engine", eng.Name(), "tool", name, "error", err.Error())
+				jsonlog.Error("mcp", "caller unknown", "engine", engineName(eng), "tool", name, "error", err.Error())
 				return failed(err), nil
 			}
 			caller = c
 		}
 		res, err := tools.Run(ctx, reg, caller, name, args)
 		if err != nil {
-			jsonlog.Error("mcp", "tool failed", "engine", eng.Name(), "tool", name, "error", err.Error())
+			jsonlog.Error("mcp", "tool failed", "engine", engineName(eng), "tool", name, "error", err.Error())
 			return failed(err), nil
 		}
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: res.Text}}, StructuredContent: res.Data}, nil
@@ -73,7 +117,7 @@ func handler(reg *registry.Registry, eng engine.Engine, host *proc.Process, host
 }
 
 func callerOf(ctx context.Context, reg *registry.Registry, eng engine.Engine, host *proc.Process, hostErr error, meta map[string]any, raw json.RawMessage) (*registry.Chat, error) {
-	if host == nil {
+	if host == nil || eng == nil {
 		return nil, fmt.Errorf("the calling chat is unknown: %w", hostErr)
 	}
 	var args map[string]any
@@ -87,6 +131,14 @@ func callerOf(ctx context.Context, reg *registry.Registry, eng engine.Engine, ho
 		return nil, fmt.Errorf("the calling chat is unknown: %w", err)
 	}
 	return c, nil
+}
+
+// engineName is eng's name; "none" for a client that is no engine's chat.
+func engineName(eng engine.Engine) string {
+	if eng == nil {
+		return "none"
+	}
+	return eng.Name()
 }
 
 func failed(err error) *mcp.CallToolResult {

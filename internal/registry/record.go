@@ -58,6 +58,10 @@ type Event struct {
 	State          string // Refresh only: a state the engine itself reports
 	Prompt, Answer string
 	At             time.Time
+	ChatID         string // rule 8: the pending chat crosschat minted for this process
+	WaitingFor     string // rule 10: what a waiting chat waits for
+	Error          string // rule 10: the turn ended in this error
+	Terminal       string // rule 11: the terminal.Ref the engine process runs in
 }
 
 // Engines are the engines a chat can run on.
@@ -171,9 +175,10 @@ func sessionSource(e Event) string {
 	return "adopted"
 }
 
-// findOrMint is rule 1: the chat holding the session; else, for a Start after
-// /clear or compaction, the one running chat of the same host process; else a
-// new chat.
+// findOrMint is rules 1 and 8: the chat holding the session; else, for a
+// Start after /clear or compaction, the one running chat of the same host
+// process; else, for the first Start or Prompt of a process crosschat started,
+// the pending chat it minted (Event.ChatID); else a new chat.
 func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool, error) {
 	var chatID string
 	err := tx.QueryRowContext(ctx, querySessionChat, e.Engine, e.SessionID).Scan(&chatID)
@@ -193,6 +198,15 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 			return same[0], false, nil
 		}
 	}
+	if chatID == "" && e.ChatID != "" && (e.Kind == Start || e.Kind == Prompt) {
+		c, err := scanChat(tx.QueryRowContext(ctx, "SELECT "+chatColumns+" FROM chat WHERE chat_id = ? AND engine = ?", e.ChatID, e.Engine))
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return Chat{}, false, fmt.Errorf("read chat %s: %w", e.ChatID, err)
+		}
+		if err == nil && c.Pending() {
+			return c, false, nil
+		}
+	}
 	if chatID != "" {
 		c, err := scanChat(tx.QueryRowContext(ctx, "SELECT "+chatColumns+" FROM chat WHERE chat_id = ?", chatID))
 		if err != nil {
@@ -208,7 +222,7 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 	if e.Kind == Start {
 		origin = "started"
 	}
-	c := Chat{ChatID: id.String(), Engine: e.Engine, SessionID: e.SessionID, Origin: origin, State: StateIdle, BornAt: ms, UpdatedAt: ms}
+	c := Chat{ChatID: id.String(), Engine: e.Engine, SessionID: e.SessionID, Origin: origin, State: StateIdle, BornAt: ms, UpdatedAt: ms, Hosting: HostingPane}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO chat(chat_id, engine, session_id, origin, state, born_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", c.ChatID, c.Engine, c.SessionID, c.Origin, c.State, ms, ms); err != nil {
 		return Chat{}, false, fmt.Errorf("mint chat: %w", err)
 	}
@@ -218,7 +232,12 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 	return c, true, nil
 }
 
-// apply is rules 3 to 6: state, fields, name and the stored text.
+// headlessEnds are the End reasons that close a headless chat: crosschat's own
+// kill, end and reload; any other End is its turn's process exiting.
+var headlessEnds = map[string]bool{"killed": true, "ended": true, "replaced": true}
+
+// apply is rules 3 to 6 and 9 to 11: state, fields, name, the stored text,
+// the wait, the turn error and the terminal.
 func apply(c *Chat, e Event, ms int64) {
 	revive := func(state string) {
 		c.State = state
@@ -238,6 +257,14 @@ func apply(c *Chat, e Event, ms int64) {
 		c.LastAnswer = cut(e.Answer)
 		c.LastAnswerAt = ms
 	case End:
+		if c.Hosting == HostingHeadless && !headlessEnds[e.Source] {
+			// Rule 9: a headless turn's process ending leaves a running
+			// chat idle and an ended one ended.
+			if c.Running() {
+				c.State = StateIdle
+			}
+			break
+		}
 		c.State = StateEnded
 		c.EndedAt = ms
 		c.EndReason = e.Source
@@ -245,6 +272,21 @@ func apply(c *Chat, e Event, ms int64) {
 		if e.State != "" && c.Running() {
 			c.State = e.State
 		}
+	}
+	if e.Error != "" && c.Running() {
+		c.State = StateIdle
+		c.LastError = cut(e.Error)
+		c.LastErrorAt = ms
+	}
+	if c.State == StateWaiting {
+		if e.WaitingFor != "" {
+			c.WaitingFor = e.WaitingFor
+		}
+	} else {
+		c.WaitingFor = ""
+	}
+	if e.Terminal != "" {
+		c.Terminal = e.Terminal
 	}
 	for _, field := range []struct {
 		dst *string
@@ -284,8 +326,8 @@ func cut(text string) string {
 }
 
 func updateChat(ctx context.Context, tx *sql.Tx, c Chat) error {
-	_, err := tx.ExecContext(ctx, `UPDATE chat SET session_id = ?, home = ?, name = ?, name_source = ?, directory = ?, transcript_path = ?, model = ?, effort = ?, host_pid = ?, host_start = ?, wake = ?, state = ?, prompt_count = ?, last_prompt = ?, last_prompt_at = ?, last_answer = ?, last_answer_at = ?, updated_at = ?, ended_at = ?, end_reason = ? WHERE chat_id = ?`,
-		c.SessionID, c.Home, c.Name, c.NameSource, c.Directory, c.TranscriptPath, c.Model, c.Effort, c.HostPID, c.HostStart, c.Wake, c.State, c.PromptCount, c.LastPrompt, c.LastPromptAt, c.LastAnswer, c.LastAnswerAt, c.UpdatedAt, c.EndedAt, c.EndReason, c.ChatID)
+	_, err := tx.ExecContext(ctx, `UPDATE chat SET session_id = ?, home = ?, name = ?, name_source = ?, directory = ?, transcript_path = ?, model = ?, effort = ?, host_pid = ?, host_start = ?, wake = ?, state = ?, prompt_count = ?, last_prompt = ?, last_prompt_at = ?, last_answer = ?, last_answer_at = ?, updated_at = ?, ended_at = ?, end_reason = ?, terminal = ?, waiting_for = ?, last_error = ?, last_error_at = ? WHERE chat_id = ?`,
+		c.SessionID, c.Home, c.Name, c.NameSource, c.Directory, c.TranscriptPath, c.Model, c.Effort, c.HostPID, c.HostStart, c.Wake, c.State, c.PromptCount, c.LastPrompt, c.LastPromptAt, c.LastAnswer, c.LastAnswerAt, c.UpdatedAt, c.EndedAt, c.EndReason, c.Terminal, c.WaitingFor, c.LastError, c.LastErrorAt, c.ChatID)
 	if err != nil {
 		return fmt.Errorf("write chat %s: %w", c.ChatID, err)
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // Row is one check's result.
@@ -41,7 +42,11 @@ const (
 	quietLimit     = 24 * time.Hour
 	unclaimedLimit = 60_000 // ms
 	queueTimeout   = 10 * time.Second
+	overdueLimit   = 60_000 // ms
 )
+
+// unclaimedOpsLimit is how long an op may wait for its waker, in ms; tests shorten it.
+var unclaimedOpsLimit int64 = 10_000
 
 // Run checks crosschat's health against the database at dbPath and writes
 // the rows to w. It returns 0 when every row is ok, 1 on any WARN or FAIL,
@@ -102,7 +107,7 @@ func checks(ctx context.Context, version, dbPath string) ([]Row, bool) {
 	for _, name := range registry.Engines {
 		rows = append(rows, missing(ctx, reg, name))
 	}
-	rows = append(rows, unclaimed(ctx, reg), codexQueue(ctx))
+	rows = append(rows, unclaimed(ctx, reg), unclaimedOps(ctx, reg), busyHeadless(running), overdueSchedules(ctx, reg), terminalBackend(), codexQueue(ctx))
 	return rows, true
 }
 
@@ -210,4 +215,62 @@ func codexQueue(ctx context.Context) Row {
 		return Row{"WARN", "codex queue", fmt.Sprintf("%s queue --help failed: %v: %s", path, err, first), "update Codex; crosschat wakes Codex chats with codex queue"}
 	}
 	return Row{"ok", "codex queue", path + " queue is available", ""}
+}
+
+func unclaimedOps(ctx context.Context, reg *registry.Registry) Row {
+	ops, err := reg.UnclaimedOps(ctx, unclaimedOpsLimit)
+	if err != nil {
+		return Row{"FAIL", "unclaimed ops", err.Error(), ""}
+	}
+	if len(ops) == 0 {
+		return Row{"ok", "unclaimed ops", "none older than 10 s", ""}
+	}
+	parts := make([]string, len(ops))
+	for i, o := range ops {
+		parts[i] = fmt.Sprintf("%s %d for chat %s", o.Kind, o.ID, o.ChatID)
+	}
+	return Row{"WARN", "unclaimed ops", fmt.Sprintf("%d older than 10 s: %s", len(ops), strings.Join(parts, "; ")), "the chat's own process takes its ops; a chat started without the crosschat plugin or hooks never does"}
+}
+
+// busyHeadless names the headless chats that are busy though no live runner
+// process is running their turn.
+func busyHeadless(running []registry.Chat) Row {
+	var stuck []string
+	for _, c := range running {
+		if c.Hosting == registry.HostingHeadless && c.State == registry.StateBusy && !(c.RunnerPID != 0 && proc.Alive(c.RunnerPID, c.RunnerStart)) {
+			stuck = append(stuck, c.ChatID)
+		}
+	}
+	if len(stuck) == 0 {
+		return Row{"ok", "busy headless chats", "every busy headless chat has a live runner", ""}
+	}
+	return Row{"FAIL", "busy headless chats", fmt.Sprintf("%d busy with no live runner: %s", len(stuck), strings.Join(stuck, ", ")), "report this: reaping should have freed them; the next call to the chat starts its turn again"}
+}
+
+func overdueSchedules(ctx context.Context, reg *registry.Registry) Row {
+	all, err := reg.Schedules(ctx)
+	if err != nil {
+		return Row{"FAIL", "overdue schedules", err.Error(), ""}
+	}
+	var late []string
+	for _, s := range all {
+		if time.Now().UnixMilli()-s.NextAt > overdueLimit {
+			late = append(late, fmt.Sprintf("schedule %d", s.ID))
+		}
+	}
+	if len(late) == 0 {
+		return Row{"ok", "overdue schedules", "none over 60 s late", ""}
+	}
+	return Row{"WARN", "overdue schedules", fmt.Sprintf("%d over 60 s late: %s", len(late), strings.Join(late, ", ")), "schedules fire when a crosschat command next runs; run crosschat ls"}
+}
+
+func terminalBackend() Row {
+	b, err := terminal.Pick("auto")
+	switch {
+	case err != nil:
+		return Row{"FAIL", "terminal", err.Error(), ""}
+	case b == nil:
+		return Row{"WARN", "terminal", "tmux is not on PATH: new chats start headless and capture, keys and space fail", "install tmux"}
+	}
+	return Row{"ok", "terminal", "tmux is available", ""}
 }

@@ -1,4 +1,7 @@
 {
+  "modules": [
+    "./claude-module.mjs"
+  ],
   "hooks": {
     "SessionStart": [
       {
@@ -29,6 +32,20 @@
       }
     ],
     "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "${CLAUDE_PLUGIN_ROOT}/libexec/crosschat",
+            "args": [
+              "hook",
+              "claude"
+            ]
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
       {
         "hooks": [
           {

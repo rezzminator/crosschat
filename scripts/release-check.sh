@@ -15,7 +15,7 @@ for name,doc in [('.codex-plugin/plugin.json',codex),('package.json',json.loads(
     assert doc['version']==version, f'VERSION and {name} disagree'
 server=manifest.get('mcpServers', {}).get('crosschat', {})
 assert (server.get('command'),server.get('args')) == ('${CLAUDE_PLUGIN_ROOT}/libexec/crosschat',['mcp','--engine','claude']), 'plugin.json must register the crosschat MCP door'
-assert codex.get('mcpServers')=='./mcp.json' and codex.get('hooks')=='./hooks/codex-hooks.json', '.codex-plugin/plugin.json must name ./mcp.json and ./hooks/codex-hooks.json'
+assert (codex.get('mcpServers'),codex.get('hooks'),codex.get('skills'))==('./mcp.json','./hooks/codex-hooks.json','./skills/'), '.codex-plugin/plugin.json must name ./mcp.json, ./hooks/codex-hooks.json and ./skills/'
 codex_server=json.loads((plugin/'mcp.json').read_text())['mcpServers']['crosschat']
 assert {k:codex_server.get(k) for k in ('command','args','cwd')}=={'command':'./libexec/crosschat','args':['mcp','--engine','codex'],'cwd':'./'}, 'mcp.json must register the crosschat MCP door'
 assert {'CROSSCHAT_STATE','XDG_STATE_HOME','PLUGIN_LOG_DIR','CROSSCHAT_HOME','CROSSCHAT_BIN','CODEX_HOME'}<=set(codex_server.get('env_vars',[])), 'mcp.json must forward the state, log, launcher and Codex home variables to the MCP child'

@@ -3,17 +3,21 @@ package engine
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
@@ -74,6 +78,8 @@ func TestClaudeRefreshReadsTheSessionsFile(t *testing.T) {
 		{"same user name: no change", `{"sessionId":"s1","name":"alpha","nameSource":"user","status":"idle","messagingSocketPath":"/w"}`, named, registry.Event{}},
 		{"new socket", `{"sessionId":"s1","status":"idle","messagingSocketPath":"/w2"}`, base,
 			registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "s1", HostPID: 500, HostStart: "x", Home: home, Wake: "/w2", State: "idle"}},
+		{"waiting names what for", `{"sessionId":"s1","status":"waiting","waitingFor":"permission prompt","messagingSocketPath":"/w"}`, base,
+			registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "s1", HostPID: 500, HostStart: "x", Home: home, Wake: "/w", State: "waiting", WaitingFor: "permission prompt"}},
 		{"another session: an unreported clear", `{"sessionId":"s2","status":"busy","messagingSocketPath":"/w"}`, base,
 			registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s2", Source: "clear", HostPID: 500, HostStart: "x", Home: home, Wake: "/w"}},
 	} {
@@ -190,5 +196,197 @@ func TestClaudeCallerNamesTheHostsChat(t *testing.T) {
 	again, err := Claude{}.Caller(ctx, reg, host, nil, nil)
 	if err != nil || again.ChatID != adopted.ChatID {
 		t.Fatalf("second Caller = %+v, %v; want chat %s from the registry", again, err, adopted.ChatID)
+	}
+}
+
+func TestClaudeLauncherCommandLines(t *testing.T) {
+	const id = "01a29966-5e24-7c02-b0ec-b3c051c34cdd"
+	pending := registry.Chat{ChatID: id, SessionID: registry.PendingSession(id), Name: "worker", Model: "haiku", Effort: "low"}
+	resumed := registry.Chat{ChatID: id, SessionID: "s1"}
+	spec := launch.Spec{Bin: "/opt/claude", Args: []string{"--add-dir", "/x"}}
+	c := Claude{}
+	for _, row := range []struct {
+		name string
+		run  func() (terminal.Command, error)
+		want string
+	}{
+		{"new", func() (terminal.Command, error) { return c.Interactive(pending, spec, "") }, "/opt/claude --session-id " + id + " -n worker --model haiku --effort low --add-dir /x"},
+		{"new with a prompt", func() (terminal.Command, error) { return c.Interactive(pending, launch.Spec{}, "-hi") }, "claude --session-id " + id + " -n worker --model haiku --effort low -- -hi"},
+		{"resume", func() (terminal.Command, error) { return c.Interactive(resumed, spec, "") }, "/opt/claude --resume s1 --add-dir /x"},
+		{"resume with a prompt", func() (terminal.Command, error) { return c.Interactive(resumed, spec, "hi") }, "/opt/claude --resume s1 --add-dir /x -- hi"},
+		{"first turn", func() (terminal.Command, error) { return c.Turn(pending, spec, "do it") }, "/opt/claude -p --output-format json --session-id " + id + " -n worker --model haiku --effort low --add-dir /x -- do it"},
+		{"next turn", func() (terminal.Command, error) { return c.Turn(resumed, spec, "again") }, "/opt/claude -p --output-format json --resume s1 --add-dir /x -- again"},
+		{"empty turn", func() (terminal.Command, error) { return c.Turn(resumed, spec, "") }, "error: claude turn: no text"},
+		{"fork", func() (terminal.Command, error) { return c.Fork(resumed, pending, spec, false, "") }, "/opt/claude --resume s1 --fork-session --session-id " + id + " -n worker --model haiku --effort low --add-dir /x"},
+		{"headless fork", func() (terminal.Command, error) { return c.Fork(resumed, pending, spec, true, "go") }, "/opt/claude -p --output-format json --resume s1 --fork-session --session-id " + id + " -n worker --model haiku --effort low --add-dir /x -- go"},
+		{"fork of a pending chat", func() (terminal.Command, error) { return c.Fork(pending, pending, spec, false, "") }, "error: claude cannot fork " + id + ": it has no session yet"},
+	} {
+		cmd, err := row.run()
+		got := strings.Join(cmd.Argv, " ")
+		if err != nil {
+			got = "error: " + err.Error()
+		}
+		if got != row.want {
+			t.Errorf("%s: %q; want %q", row.name, got, row.want)
+		}
+	}
+}
+
+func TestClaudeTurnResult(t *testing.T) {
+	for _, row := range []struct {
+		name, stdout                       string
+		session, answer, turnError, errMsg string
+	}{
+		{"answer", `{"type":"result","subtype":"success","is_error":false,"result":"pong","session_id":"s1"}`, "s1", "pong", "", ""},
+		{"error", `{"type":"result","subtype":"error_during_execution","is_error":true,"result":"","session_id":"s1"}`, "s1", "", "error_during_execution", ""},
+		{"error text", `{"is_error":true,"result":"Not logged in","session_id":"s1"}`, "s1", "", "Not logged in", ""},
+		{"malformed", `oops`, "", "", "", "claude turn result: invalid character 'o' looking for beginning of value"},
+	} {
+		s, a, te, err := Claude{}.TurnResult([]byte(row.stdout))
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		if s != row.session || a != row.answer || te != row.turnError || msg != row.errMsg {
+			t.Errorf("%s: TurnResult = %q %q %q %q; want %q %q %q %q", row.name, s, a, te, msg, row.session, row.answer, row.turnError, row.errMsg)
+		}
+	}
+}
+
+// fakeModule plays the function-hook module on a messaging socket: it reads
+// one frame, sends its content line on got and, unless answer is nil, writes
+// answer to the op's ack file.
+func fakeModule(t *testing.T, socket string, answer *string, got chan<- string) {
+	t.Helper()
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			got <- "accept: " + err.Error()
+			return
+		}
+		defer conn.Close()
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			got <- "read: " + err.Error()
+			return
+		}
+		var frame struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		}
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			got <- "frame: " + err.Error()
+			return
+		}
+		var op claudeOp
+		if err := json.Unmarshal([]byte(strings.TrimPrefix(frame.Message.Content, claudeOpPrefix)), &op); err != nil {
+			got <- "op: " + err.Error()
+			return
+		}
+		if answer != nil {
+			if err := os.WriteFile(op.Ack, []byte(*answer), 0o600); err != nil {
+				got <- "ack: " + err.Error()
+				return
+			}
+		}
+		// the ack path is random: report it as a fixed token
+		got <- strings.Replace(frame.Message.Content, op.Ack, "{ack}", 1)
+	}()
+}
+
+func TestClaudePerformSendsAnOpFrameAndReadsTheModulesAnswer(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ccp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	t.Setenv("CROSSCHAT_STATE", filepath.Join(dir, "state"))
+	defer func(was time.Duration) { claudeAckWait = was }(claudeAckWait)
+	claudeAckWait = 300 * time.Millisecond
+	str := func(s string) *string { return &s }
+
+	started := time.Now().Add(-time.Minute)
+	hostStart := strconv.FormatFloat(float64(started.UnixNano())/1e9, 'f', 6, 64)
+	for i, tc := range []struct {
+		name, marker, kind, arg string // marker: none, fresh, stale (older than the host), foreign (another socket's path)
+		answer                  *string
+		frame, err              string
+	}{
+		{"module not loaded", "none", "rename", "x", nil, "", "claude cannot perform rename: the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"},
+		{"marker of an earlier process", "stale", "rename", "x", nil, "", "claude cannot perform rename: the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"},
+		{"marker naming another socket", "foreign", "rename", "x", nil, "", "claude cannot perform rename: the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"},
+		{"op the module lacks", "fresh", "select", "", nil, "", "claude cannot perform select: no in-process route"},
+		{"done", "fresh", "rename", "new name", str(`{"error":""}`), `crosschat-op {"kind":"rename","arg":"new name","ack":"{ack}"}`, ""},
+		{"refused", "fresh", "retune", `{"model":"nope"}`, str(`{"error":"model nope unknown"}`), `crosschat-op {"kind":"retune","arg":"{\"model\":\"nope\"}","ack":"{ack}"}`, "claude op retune of chat c1: model nope unknown"},
+		{"no answer", "fresh", "stop", "", nil, `crosschat-op {"kind":"stop","arg":"","ack":"{ack}"}`, "claude op stop of chat c1: the function-hook module did not answer in 300ms"},
+	} {
+		socket := filepath.Join(dir, fmt.Sprintf("%d.sock", i))
+		marker := filepath.Join(dir, "state", "claude-module", fmt.Sprintf("socket-%d.sock", i))
+		if tc.marker != "none" {
+			body := socket
+			if tc.marker == "foreign" {
+				body = filepath.Join(dir, "other.sock")
+			}
+			if err := os.MkdirAll(filepath.Dir(marker), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(marker, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.marker == "stale" {
+				if err := os.Chtimes(marker, started.Add(-time.Second), started.Add(-time.Second)); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		got := make(chan string, 1)
+		if tc.frame != "" {
+			fakeModule(t, socket, tc.answer, got)
+		}
+		err := Claude{}.Perform(context.Background(), registry.Chat{ChatID: "c1", Wake: socket, HostStart: hostStart}, tc.kind, tc.arg)
+		if gotErr := fmt.Sprint(err); (tc.err == "" && err != nil) || (tc.err != "" && gotErr != tc.err) {
+			t.Errorf("%s: Perform error = %v; want %q", tc.name, err, tc.err)
+		}
+		if err := os.RemoveAll(marker); err != nil {
+			t.Fatal(err)
+		}
+		if tc.frame == "" {
+			continue
+		}
+		select {
+		case line := <-got:
+			if line != tc.frame {
+				t.Errorf("%s: frame content = %q; want %q", tc.name, line, tc.frame)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("%s: no frame read within 5s", tc.name)
+		}
+	}
+	left, err := os.ReadDir(filepath.Join(dir, "state", "claude-module"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(left) != 0 {
+		t.Errorf("ack files left in %s = %d; want 0: an answered op removes its ack", filepath.Join(dir, "state", "claude-module"), len(left))
+	}
+}
+
+func TestClaudeRetuneRefusesBeforeAnyRoute(t *testing.T) {
+	for _, tc := range []struct{ model, effort, err string }{
+		{"", "", "claude retune: no model or effort"},
+		{"opus 4", "", `claude retune: "opus 4" is no model or effort name`},
+		{"", "high\n/exit", `claude retune: "high\n/exit" is no model or effort name`},
+		{"opus", "high", "claude cannot retune chat c1: it has no running screen"},
+	} {
+		err := Claude{}.Retune(context.Background(), registry.Chat{ChatID: "c1"}, tc.model, tc.effort)
+		if fmt.Sprint(err) != tc.err {
+			t.Errorf("Retune(%q, %q) error = %v; want %q", tc.model, tc.effort, err, tc.err)
+		}
 	}
 }

@@ -3,6 +3,7 @@
 // chain of ancestors.
 //
 //   - Alive, Start, Ancestors, Process: this file.
+//   - signal.go: Signal, the checked signal door; WaitGone.
 //   - proc_darwin.go: the facts from sysctl (kern.proc.pid, kern.procargs2).
 //   - proc_linux.go: the facts from /proc.
 //   - proc_exe_darwin.go, proc_exe_linux.go: Executable, the path of the program a pid runs.

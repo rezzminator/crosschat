@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -46,6 +47,11 @@ type resumerEngine struct {
 }
 
 func (r resumerEngine) Resumed(proc.Process) string { return r.session }
+
+// noPerform is a Perform for a test that queues no op.
+func noPerform(_ context.Context, c registry.Chat, kind, _ string) error {
+	return fmt.Errorf("unexpected op %s for chat %s", kind, c.ChatID)
+}
 
 func self(t *testing.T) proc.Process {
 	t.Helper()
@@ -107,7 +113,7 @@ func TestRunDeliversEachMessageExactlyOnceWhileAHookDrainRaces(t *testing.T) {
 			}
 			note(text)
 			return nil
-		})
+		}, noPerform)
 	}()
 	const total = 200
 	drainDone := make(chan error, 1)
@@ -184,7 +190,7 @@ func TestRunRecordsTheResumedSessionAndDeliversItsQueuedMail(t *testing.T) {
 		done <- Run(ctx, reg, resumerEngine{fakeEngine{name: "codex"}, "thread-1"}, host, func(_ context.Context, c registry.Chat, text string) error {
 			got <- c.ChatID + "|" + c.State + "|" + strings.SplitN(text, "\n", 2)[0]
 			return nil
-		})
+		}, noPerform)
 	}()
 	select {
 	case line := <-got:
@@ -222,7 +228,7 @@ func TestPassRefreshesThenDeliversOrReleases(t *testing.T) {
 	}
 	eng := fakeEngine{name: "claude", refresh: registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "p1", Name: "renamed", NameSource: "user"}}
 	refused := func(context.Context, registry.Chat, string) error { return fmt.Errorf("socket refused") }
-	if err := Pass(ctx, reg, eng, host, refused, true); err == nil || err.Error() != "socket refused" {
+	if err := Pass(ctx, reg, eng, host, refused, noPerform, true); err == nil || err.Error() != "socket refused" {
 		t.Fatalf("Pass(refusing inject) = %v; want socket refused", err)
 	}
 	m, err := reg.Message(ctx, id)
@@ -236,7 +242,7 @@ func TestPassRefreshesThenDeliversOrReleases(t *testing.T) {
 	if err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, func(_ context.Context, c registry.Chat, text string) error {
 		got = append(got, c.SessionID+": "+text)
 		return nil
-	}, false); err != nil {
+	}, noPerform, false); err != nil {
 		t.Fatal(err)
 	}
 	want := "p1: one\n\n— crosschat message from a shell (tester); it has no reply address."
@@ -248,5 +254,102 @@ func TestPassRefreshesThenDeliversOrReleases(t *testing.T) {
 	}
 	if m, err := reg.Message(ctx, elsewhere); err != nil || m.ClaimedAt != 0 || m.DeliveredAt != 0 || m.Attempts != 0 {
 		t.Fatalf("other host's message = %+v, %v; want untouched", m, err)
+	}
+}
+
+func TestPassPerformsOpsInterruptsFiresSchedulesAndLeavesHeadlessMail(t *testing.T) {
+	ctx := context.Background()
+	defer func(w, p time.Duration) { interruptWait, interruptPoll = w, p }(interruptWait, interruptPoll)
+	interruptWait, interruptPoll = 200*time.Millisecond, 10*time.Millisecond
+	for _, row := range []struct {
+		name        string
+		performErr  error
+		wantPerform string
+		wantNote    string
+		eventIdle   bool // the engine reports idle through an event line, not Refresh
+	}{
+		{"interrupted", nil, "interrupt,rename x", "", false},
+		{"idle recorded by the engine's own event", nil, "interrupt,rename x", "", true},
+		{"no route", fmt.Errorf("no route"), "interrupt,rename x", "not interrupted: no route; no terminal: \"\"", false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+			host := self(t)
+			pane, err := reg.Record(ctx, registry.Event{Kind: registry.Prompt, Engine: "claude", SessionID: "pane", HostPID: host.PID, HostStart: host.Start})
+			if err != nil {
+				t.Fatal(err)
+			}
+			headless, err := reg.Mint(ctx, registry.Chat{Engine: "claude", Hosting: registry.HostingHeadless})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reg.Record(ctx, registry.Event{Kind: registry.Prompt, Engine: "claude", SessionID: "hl", ChatID: headless.ChatID, HostPID: host.PID, HostStart: host.Start}); err != nil {
+				t.Fatal(err)
+			}
+			urgent, err := reg.Post(ctx, registry.Mail{To: pane, FromLabel: "tester", Body: "stop that", Interrupt: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			kept, err := reg.Post(ctx, registry.Mail{To: headless, FromLabel: "tester", Body: "for the runner"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reg.AddSchedule(ctx, registry.Schedule{ToChat: pane.ChatID, Body: "tick", NextAt: 1}); err != nil {
+				t.Fatal(err)
+			}
+			var performed []string
+			perform := func(_ context.Context, c registry.Chat, kind, arg string) error {
+				performed = append(performed, strings.TrimSpace(kind+" "+arg))
+				if kind == "interrupt" {
+					if row.eventIdle {
+						if _, err := reg.Record(ctx, registry.Event{Kind: registry.Stop, Engine: "claude", SessionID: "pane"}); err != nil {
+							return err
+						}
+					}
+					return row.performErr
+				}
+				return nil
+			}
+			asked := make(chan error, 1)
+			go func() { asked <- reg.Ask(ctx, pane.ChatID, "rename", "x") }()
+			eng := fakeEngine{name: "claude", refresh: registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "pane", State: registry.StateIdle}}
+			if row.eventIdle {
+				eng.refresh = registry.Event{}
+			}
+			var injected []string
+			inject := func(_ context.Context, c registry.Chat, text string) error {
+				injected = append(injected, c.SessionID+": "+strings.ReplaceAll(text, "\n", " "))
+				return nil
+			}
+			var askErr error
+			waitFor(t, "the rename op answered", func() bool {
+				if err := Pass(ctx, reg, eng, host, inject, perform, false); err != nil {
+					t.Fatal(err)
+				}
+				select {
+				case askErr = <-asked:
+					return true
+				default:
+					return false
+				}
+			})
+			if askErr != nil {
+				t.Fatalf("Ask(rename) = %v; want nil", askErr)
+			}
+			slices.Sort(performed)
+			if got := strings.Join(performed, ","); got != row.wantPerform {
+				t.Fatalf("performed %q; want %q", got, row.wantPerform)
+			}
+			want := "pane: stop that  — crosschat message from a shell (tester); it has no reply address. ----- tick  — crosschat message from a shell (schedule #1); it has no reply address."
+			if len(injected) != 1 || injected[0] != want {
+				t.Fatalf("injected %q; want [%q]", injected, want)
+			}
+			if m, err := reg.Message(ctx, urgent); err != nil || m.DeliveredAt == 0 || m.FailedReason != row.wantNote {
+				t.Fatalf("interrupt row = delivered %d note %q, %v; want delivered, note %q", m.DeliveredAt, m.FailedReason, err, row.wantNote)
+			}
+			if m, err := reg.Message(ctx, kept); err != nil || m.ClaimedAt != 0 || m.DeliveredAt != 0 {
+				t.Fatalf("headless chat's message = %+v, %v; want untouched", m, err)
+			}
+		})
 	}
 }

@@ -1,8 +1,10 @@
 // crosschat's OpenCode adapter, the whole of it: one `crosschat watch` child
 // per OpenCode process, fed JSON lines for every session it hosts, answering
-// the child's inject lines with promptAsync, plus the six crosschat_* tools.
+// the child's inject lines with promptAsync and its do lines (interrupt, rename,
+// select, stop) with the client's own calls, plus the crosschat_* tools and the
+// chat commands of ./commands.
 // The line protocol is internal/capture/opencode.go and internal/waker/watch.go.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -13,6 +15,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const LAUNCHER = fileURLToPath(new URL("./libexec/crosschat", import.meta.url));
 const PLACEHOLDER_TITLE = "New session - ";
 const LIST_TIMEOUT_MS = 60_000;
+const IDLE_WAIT_MS = 6000; // an interrupt's wait for idle; the child's ack timeout is 10 s
+const IDLE_POLL_MS = 50;
+const COMMANDS_DIR = fileURLToPath(new URL("./commands/", import.meta.url));
 const UNSUPPORTED = /^([2-9]|\d{2,})\./; // package.json engines.opencode <2.0.0; 2.x changes the plugin interface
 
 // logDir follows the plugin logging law, as internal/paths.LogDir does:
@@ -114,22 +119,75 @@ async function zodFrom() {
   return null;
 }
 
+// typeFrom turns one JSON schema property into its zod type: enum, boolean,
+// integer with bounds, array of items, object of string values, else string.
+function typeFrom(z, prop) {
+  let t;
+  if (prop.enum) t = z.enum(prop.enum);
+  else if (prop.type === "boolean") t = z.boolean();
+  else if (prop.type === "integer") {
+    t = z.number().int();
+    if (prop.minimum !== undefined) t = t.min(prop.minimum);
+    if (prop.maximum !== undefined) t = t.max(prop.maximum);
+  } else if (prop.type === "array") {
+    t = z.array(typeFrom(z, prop.items || {}));
+    if (prop.minItems !== undefined) t = t.min(prop.minItems);
+  } else if (prop.type === "object") t = z.record(z.string(), typeFrom(z, prop.additionalProperties || {}));
+  else t = z.string();
+  return prop.description ? t.describe(prop.description) : t;
+}
+
 // argsFrom turns a tool's JSON schema (flat properties) into OpenCode's zod args.
 function argsFrom(z, schema) {
   const args = {};
   for (const [name, prop] of Object.entries(schema.properties || {})) {
-    let t;
-    if (prop.enum) t = z.enum(prop.enum);
-    else if (prop.type === "boolean") t = z.boolean();
-    else if (prop.type === "integer") {
-      t = z.number().int();
-      if (prop.minimum !== undefined) t = t.min(prop.minimum);
-      if (prop.maximum !== undefined) t = t.max(prop.maximum);
-    } else t = z.string();
-    if (prop.description) t = t.describe(prop.description);
+    const t = typeFrom(z, prop);
     args[name] = (schema.required || []).includes(name) ? t : t.optional();
   }
   return args;
+}
+
+// commandsFrom reads ./commands/*.md (a frontmatter with description, then the
+// body) as OpenCode command templates named crosschat-{file}; no directory is no commands.
+// The bodies name the binary as Claude Code's "${CLAUDE_PLUGIN_ROOT}/libexec/crosschat",
+// which OpenCode never fills in: each becomes this plugin's absolute LAUNCHER.
+function commandsFrom(dir) {
+  const commands = {};
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((f) => f.endsWith(".md")).sort();
+  } catch (e) {
+    if (e.code !== "ENOENT") log("error", "read the chat commands", { dir, error: String(e) });
+  }
+  for (const f of files) {
+    const m = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(fs.readFileSync(path.join(dir, f), "utf8"));
+    if (!m) {
+      log("error", "a chat command has no frontmatter", { file: f });
+      continue;
+    }
+    const description = /^description:\s*(.*)$/m.exec(m[1])?.[1].trim().replace(/^(["'])(.*)\1$/, "$2");
+    const template = m[2].trim().replaceAll("${CLAUDE_PLUGIN_ROOT}/libexec/crosschat", LAUNCHER);
+    commands[`crosschat-${f.slice(0, -3)}`] = { template, ...(description ? { description } : {}) };
+  }
+  return commands;
+}
+
+// ownArgs is this process's command line: argv, or when the TUI runs the plugin in a worker whose argv
+// holds none of it, the process's own line from ps.
+function ownArgs() {
+  if (process.argv.length > 2) return process.argv;
+  const ps = spawnSync("ps", ["-o", "args=", "-p", String(process.pid)], { encoding: "utf8" });
+  return ps.status === 0 ? ps.stdout.trim().split(/\s+/) : [];
+}
+
+// resumedSession is the session `-s ID` or `--session ID` names in argv, "" for none or a fork of it.
+function resumedSession(argv) {
+  if (argv.includes("--fork")) return "";
+  for (let i = 0; i < argv.length; i++) {
+    if ((argv[i] === "-s" || argv[i] === "--session") && /^ses_/.test(argv[i + 1] || "")) return argv[i + 1];
+    if (argv[i].startsWith("--session=")) return argv[i].slice("--session=".length);
+  }
+  return "";
 }
 
 // textOf joins the text parts of a message.
@@ -165,6 +223,7 @@ async function toolsFrom(z) {
 }
 
 export const CrosschatPlugin = async ({ client }) => {
+  if (process.env.CROSSCHAT_OFF === "1") return {}; // a process crosschat runs for its own ends records and serves nothing
   if (typeof client?.session?.promptAsync !== "function" || typeof client.session.messages !== "function") {
     log("error", "the OpenCode client has no session.promptAsync or session.messages: crosschat stays off");
     return {};
@@ -172,6 +231,14 @@ export const CrosschatPlugin = async ({ client }) => {
   let off = false;
   const children = new Set(); // sub-agent sessions: never chats
   const titles = new Map(); // last title seen per session
+  const status = new Map(); // session -> busy | retry | idle
+  let chat = process.env.CROSSCHAT_CHAT || ""; // the pending chat crosschat minted for this process, bound once
+  const bound = (line) => {
+    if (!chat) return line;
+    const l = { ...line, chat };
+    chat = "";
+    return l;
+  };
 
   const watch = spawn(LAUNCHER, ["watch", "--engine", "opencode", "--host-pid", String(process.pid)], { stdio: ["pipe", "pipe", "ignore"] });
   let watchUp = true;
@@ -189,6 +256,11 @@ export const CrosschatPlugin = async ({ client }) => {
     watch.stdin.write(JSON.stringify(line) + "\n");
   };
 
+  // A process crosschat opened on an existing session (`-s SESSION`, not a fork) sees no session.created for it:
+  // its start line is sent now, which also binds the process to its chat.
+  const resumed = resumedSession(ownArgs());
+  if (chat && resumed) send(bound({ op: "start", session: resumed }));
+
   readline.createInterface({ input: watch.stdout }).on("line", async (raw) => {
     let line;
     try {
@@ -197,17 +269,72 @@ export const CrosschatPlugin = async ({ client }) => {
       log("error", "malformed line from crosschat watch", { error: String(e) });
       return;
     }
-    if (line.op !== "inject") return;
     try {
-      // The SDK reports an HTTP failure as { error }, not by throwing: that is no delivery.
-      const res = await client.session.promptAsync({ path: { id: line.session }, body: { parts: [{ type: "text", text: line.text }] } });
-      if (res?.error) throw new Error(typeof res.error === "string" ? res.error : JSON.stringify(res.error));
+      if (line.op === "inject") await inject(line);
+      else if (line.op === "do") await perform(line);
+      else return;
       send({ op: "ack", id: line.id, ok: true });
     } catch (e) {
-      log("error", "inject failed", { session: line.session, error: String(e) });
+      log("error", `${line.op} failed`, { session: line.session, kind: line.kind, error: String(e) });
       send({ op: "ack", id: line.id, ok: false, error: String(e?.message || e) });
     }
   });
+
+  // The SDK reports an HTTP failure as { error }, not by throwing: that is no delivery.
+  const checked = (res) => {
+    if (res?.error) throw new Error(typeof res.error === "string" ? res.error : JSON.stringify(res.error));
+    return res;
+  };
+
+  // inject sends the text as a prompt, with the chat's model and variant when the line has them;
+  // a tuned prompt the server refused (an error response: nothing was queued) is sent once more
+  // without the tuning. A thrown failure may come after OpenCode took the prompt: no retry, so
+  // no message goes in twice.
+  const inject = async (line) => {
+    const body = { parts: [{ type: "text", text: line.text }] };
+    const tuned = { ...body };
+    const slash = typeof line.model === "string" ? line.model.indexOf("/") : -1;
+    if (slash > 0) tuned.model = { providerID: line.model.slice(0, slash), modelID: line.model.slice(slash + 1) };
+    if (line.variant) tuned.variant = line.variant;
+    const res = await client.session.promptAsync({ path: { id: line.session }, body: tuned });
+    if (!res?.error || (!tuned.model && !tuned.variant)) {
+      checked(res);
+      return;
+    }
+    log("error", "tuned inject refused; sent without the tuning", { session: line.session, error: JSON.stringify(res.error) });
+    checked(await client.session.promptAsync({ path: { id: line.session }, body }));
+  };
+
+  const idleWithin = async (session, ms) => {
+    for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, IDLE_POLL_MS))) {
+      if ((status.get(session) ?? "idle") === "idle") return true;
+    }
+    return (status.get(session) ?? "idle") === "idle";
+  };
+
+  // perform runs one do line; abort drops what OpenCode had queued, so the ack comes once the session is idle.
+  const perform = async (line) => {
+    switch (line.kind) {
+      case "interrupt":
+        // a session whose status never reached this plugin (busy before it loaded) is aborted all the same
+        if (status.get(line.session) === "idle") return;
+        checked(await client.session.abort({ path: { id: line.session } }));
+        if (!(await idleWithin(line.session, IDLE_WAIT_MS))) throw new Error(`the session was still busy ${IDLE_WAIT_MS / 1000}s after the abort`);
+        return;
+      case "rename":
+        checked(await client.session.update({ path: { id: line.session }, body: { title: line.arg } }));
+        return;
+      case "select":
+        checked(await client.tui.publish({ body: { type: "tui.session.select", properties: { sessionID: line.session } } }));
+        return;
+      case "stop":
+        // the exit takes this process, so the ack goes out first
+        setTimeout(() => client.tui.publish({ body: { type: "tui.command.execute", properties: { command: "app.exit" } } }).catch((e) => log("error", "app.exit failed", { error: String(e) })), 100);
+        return;
+      default:
+        throw new Error(`unknown op kind ${JSON.stringify(line.kind)}`);
+    }
+  };
 
   // checkVersion turns the plugin off once a session reports OpenCode 2.x or later, the plugin
   // interface break; a session an older OpenCode created carries that older version and is fine.
@@ -241,11 +368,22 @@ export const CrosschatPlugin = async ({ client }) => {
           if (info.parentID) children.add(info.id);
           else {
             titles.set(info.id, info.title);
-            send({ op: "start", session: info.id, directory: info.directory, title: info.title });
+            send(bound({ op: "start", session: info.id, directory: info.directory, title: info.title }));
           }
           break;
+        case "session.status":
+          if (p.sessionID && p.status?.type) status.set(p.sessionID, p.status.type);
+          break;
         case "session.idle":
+          status.set(p.sessionID, "idle");
           if (!children.has(p.sessionID)) await onIdle(p.sessionID);
+          break;
+        case "permission.asked":
+        case "question.asked":
+        case "permission.replied":
+        case "question.replied":
+        case "question.rejected":
+          if (p.sessionID && !children.has(p.sessionID)) send({ op: "waiting", session: p.sessionID, for: event.type.endsWith(".asked") ? event.type.split(".")[0] : "" });
           break;
         case "session.updated":
           if (!info?.id || typeof info.title !== "string" || info.parentID || children.has(info.id) || titles.get(info.id) === info.title) break;
@@ -258,6 +396,7 @@ export const CrosschatPlugin = async ({ client }) => {
           if (!id) break;
           if (!children.delete(id)) send({ op: "end", session: id, reason: "deleted" });
           titles.delete(id);
+          status.delete(id);
           break;
         }
       }
@@ -265,7 +404,14 @@ export const CrosschatPlugin = async ({ client }) => {
     "chat.message": async (input, output) => {
       if (children.has(input.sessionID)) return;
       const m = input.model;
-      send({ op: "prompt", session: input.sessionID, text: textOf(output?.parts, "\n"), model: m ? `${m.providerID}/${m.modelID}` : "" });
+      send(bound({ op: "prompt", session: input.sessionID, text: textOf(output?.parts, "\n"), model: m ? `${m.providerID}/${m.modelID}` : "" }));
+    },
+    // the shell commands the model runs know their session: crosschat run from them is that chat
+    "shell.env": async (input, output) => {
+      if (input?.sessionID && !children.has(input.sessionID)) output.env.CROSSCHAT_SESSION = input.sessionID;
+    },
+    config: async (cfg) => {
+      cfg.command = { ...commandsFrom(COMMANDS_DIR), ...cfg.command };
     },
     dispose: async () => {
       watch.stdin.end();

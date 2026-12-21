@@ -1,0 +1,8 @@
+{"type":"user","timestamp":"2026-01-02T03:04:05Z","message":{"role":"user","content":"Please sketch the harbour lighthouse plan"}}
+{"type":"user","timestamp":"2026-01-02T03:04:06Z","isMeta":true,"message":{"role":"user","content":"meta row that is skipped"}}
+{"type":"user","timestamp":"2026-01-02T03:04:07Z","message":{"role":"user","content":"<system-reminder>invented reminder</system-reminder>"}}
+{"type":"future-row-type","timestamp":"2026-01-02T03:04:08Z","payload":{"x":1}}
+this line is not json
+{"type":"assistant","timestamp":"2026-01-02T03:04:09Z","message":{"role":"assistant","content":[{"type":"text","text":"Drafting the lighthouse plan now"},{"type":"tool_use","name":"Write","input":{"file_path":"plan.md","content":"a < b"}}]}}
+{"type":"assistant","timestamp":"2026-01-02T03:04:10Z","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"sub-agent chatter that is skipped"}]}}
+{"type":"user","timestamp":"2026-01-02T03:04:11Z","message":{"role":"user","content":[{"type":"text","text":"Now add a \"foghorn\" section"}]}}

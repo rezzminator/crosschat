@@ -12,11 +12,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // Codex is the Codex adapter: one thread at a time per process, named in
@@ -27,6 +30,9 @@ const (
 	// codexIndexTail is how much of the session index Refresh reads from its end.
 	codexIndexTail = 64 << 10
 )
+
+// codexSubmitPause is how long typed text rests before its Enter.
+const codexSubmitPause = time.Second
 
 // codexQueueTimeout bounds one `codex queue` run; tests shorten it.
 var codexQueueTimeout = 15 * time.Second
@@ -114,8 +120,10 @@ func (Codex) Resumed(host proc.Process) string {
 	return ""
 }
 
-// Refresh reads the thread's name from the session index; Codex does not say
-// who named it, so the source is engine. State comes from the hooks.
+// Refresh reads the thread's name from the session index (Codex does not say
+// who named it, so the source is engine) and, for a busy chat, whether its
+// rollout ends on an interrupted turn: an Escape fires no Stop hook, so the
+// rollout's turn_aborted is the only word that the turn is over.
 func (Codex) Refresh(ctx context.Context, c registry.Chat) (registry.Event, error) {
 	home := c.Home
 	if home == "" {
@@ -125,16 +133,87 @@ func (Codex) Refresh(ctx context.Context, c registry.Chat) (registry.Event, erro
 	if err != nil {
 		return registry.Event{}, fmt.Errorf("codex refresh of chat %s: %w", c.ChatID, err)
 	}
-	if name == "" || (name == c.Name && c.NameSource == "engine") {
+	var e registry.Event
+	if name != "" && !(name == c.Name && c.NameSource == "engine") {
+		e = registry.Event{Name: name, NameSource: "engine"}
+	}
+	// An Escape ends a turn, a waiting one too, with no Stop hook; a prompt
+	// typed after it is recorded before its task_started reaches the rollout.
+	if (c.State == registry.StateBusy || c.State == registry.StateWaiting) && c.TranscriptPath != "" {
+		aborted, at, err := codexTurnAborted(c.TranscriptPath)
+		if err != nil {
+			return registry.Event{}, fmt.Errorf("codex refresh of chat %s: %w", c.ChatID, err)
+		}
+		if aborted && (at == 0 || at >= c.LastPromptAt) {
+			e.State = registry.StateIdle
+		}
+	}
+	if e.Name == "" && e.State == "" {
 		return registry.Event{}, nil
 	}
-	return registry.Event{Kind: registry.Refresh, Engine: "codex", SessionID: c.SessionID, HostPID: c.HostPID, HostStart: c.HostStart, Home: home, Name: name, NameSource: "engine"}, nil
+	e.Kind, e.Engine, e.SessionID, e.HostPID, e.HostStart, e.Home = registry.Refresh, "codex", c.SessionID, c.HostPID, c.HostStart, home
+	return e, nil
+}
+
+// codexTurnAborted reports whether the rollout's last turn event, within its
+// tail, is turn_aborted rather than a task_started or task_complete, and when
+// it was written in Unix ms (0 when the line carries no timestamp).
+func codexTurnAborted(path string) (bool, int64, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, fmt.Errorf("read codex rollout: %w", err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, 0, fmt.Errorf("read codex rollout: %w", err)
+	}
+	offset := max(info.Size()-codexIndexTail, 0)
+	tail, err := io.ReadAll(io.NewSectionReader(f, offset, info.Size()-offset))
+	if err != nil {
+		return false, 0, fmt.Errorf("read codex rollout: %w", err)
+	}
+	lines := bytes.Split(tail, []byte("\n"))
+	if offset > 0 {
+		lines = lines[1:]
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		var line struct {
+			Timestamp time.Time `json:"timestamp"`
+			Payload   struct {
+				Type string `json:"type"`
+			} `json:"payload"`
+		}
+		if json.Unmarshal(lines[i], &line) != nil {
+			continue
+		}
+		switch line.Payload.Type {
+		case "turn_aborted":
+			if line.Timestamp.IsZero() {
+				return true, 0, nil
+			}
+			return true, line.Timestamp.UnixMilli(), nil
+		case "task_started", "task_complete":
+			return false, 0, nil
+		}
+	}
+	return false, 0, nil
 }
 
 // Wake queues text onto the thread: the host's own `codex queue`, run with
 // the chat's home. Exit 0 is the delivery; Codex starts the turn itself 5 to
 // 10 s later. It must run in the receiver's MCP child, outside the session's sandbox.
 func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
+	// An interrupted turn leaves every queued message waiting for a turn that
+	// ends normally (run live), so the text is typed into the pane instead.
+	if c.Terminal != "" {
+		if aborted, _, err := codexTurnAborted(c.TranscriptPath); err == nil && aborted {
+			return codexType(ctx, c, text)
+		}
+	}
 	exe, err := executableOf(c.HostPID)
 	if err != nil {
 		return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
@@ -153,6 +232,39 @@ func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
 	cmd.WaitDelay = time.Second
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("codex wake of chat %s: %s queue: %w: %s", c.ChatID, exe, err, strings.TrimSpace(stderr.String()))
+	}
+	return nil
+}
+
+// codexType types text into the chat's pane as one prompt: a line break is
+// Ctrl+J (a newline in Codex's composer; Enter would submit), then Enter.
+func codexType(ctx context.Context, c registry.Chat, text string) error {
+	backend, err := terminal.For(terminal.Ref(c.Terminal))
+	if err != nil {
+		return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
+	}
+	for i, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if i > 0 {
+			if err := backend.Keys(ctx, terminal.Ref(c.Terminal), []string{"C-j"}, false, 0); err != nil {
+				return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
+			}
+		}
+		if line == "" {
+			continue
+		}
+		if err := backend.Keys(ctx, terminal.Ref(c.Terminal), []string{line}, true, 0); err != nil {
+			return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
+		}
+	}
+	// Enter right behind typed text reads as part of a paste (run live) and
+	// adds a line break instead of submitting.
+	select {
+	case <-time.After(codexSubmitPause):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := backend.Keys(ctx, terminal.Ref(c.Terminal), []string{"Enter"}, false, 0); err != nil {
+		return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
 	}
 	return nil
 }
@@ -186,4 +298,212 @@ func (Codex) Caller(ctx context.Context, reg *registry.Registry, host proc.Proce
 		return nil, err
 	}
 	return &c, nil
+}
+
+// HomeVar is the variable naming a Codex home.
+func (Codex) HomeVar() string { return "CODEX_HOME" }
+
+// codexTuning is the model and effort flags of a chat.
+func codexTuning(c registry.Chat) []string {
+	var out []string
+	if c.Model != "" {
+		out = append(out, "-m", c.Model)
+	}
+	if c.Effort != "" {
+		out = append(out, "-c", "model_reasoning_effort="+c.Effort)
+	}
+	return out
+}
+
+// codexArgv is {bin} {crosschat's words} {tuning} {the caller's args} and the
+// text after "--", so a text starting with "-" is still the prompt. Every
+// command gets a thread UUID, never a name: Codex's name lookup is filtered
+// by folder and starts a new thread on a miss.
+func codexArgv(s launch.Spec, own []string, c registry.Chat, text string) []string {
+	argv := append([]string{s.BinOr("codex")}, own...)
+	argv = append(argv, codexTuning(c)...)
+	argv = append(argv, s.Args...)
+	if text != "" {
+		argv = append(argv, "--", text)
+	}
+	return argv
+}
+
+// codexDir is `-C DIR` for a new session: the launch spec's folder, else the chat's.
+func codexDir(c registry.Chat, s launch.Spec) []string {
+	dir := s.Dir
+	if dir == "" {
+		dir = c.Directory
+	}
+	if dir == "" {
+		return nil
+	}
+	return []string{"-C", dir}
+}
+
+// Interactive is `codex [-C DIR]` for a pending chat, whose thread id arrives
+// with its first hook (rule 8), else `codex resume {thread}`; the prompt
+// opens the first turn.
+func (Codex) Interactive(c registry.Chat, s launch.Spec, prompt string) (terminal.Command, error) {
+	if c.Pending() {
+		return terminal.Command{Argv: codexArgv(s, codexDir(c, s), c, prompt)}, nil
+	}
+	return terminal.Command{Argv: codexArgv(s, []string{"resume", c.SessionID}, c, prompt)}, nil
+}
+
+// codexExec is the flags every headless run carries: the JSON event stream,
+// and no refusal of a folder that is no git repository (a chat lives anywhere).
+var codexExec = []string{"--json", "--skip-git-repo-check"}
+
+// Turn is `codex exec --json …` for a pending chat, else `codex exec resume {thread} --json …`.
+func (Codex) Turn(c registry.Chat, s launch.Spec, text string) (terminal.Command, error) {
+	if text == "" {
+		return terminal.Command{}, errors.New("codex turn: no text")
+	}
+	if c.Pending() {
+		return terminal.Command{Argv: codexArgv(s, append(append([]string{"exec"}, codexExec...), codexDir(c, s)...), c, text)}, nil
+	}
+	return terminal.Command{Argv: codexArgv(s, append([]string{"exec", "resume", c.SessionID}, codexExec...), c, text)}, nil
+}
+
+// TurnResult reads the event stream of a headless run: the thread of
+// thread.started, the last final_answer message (else the last message), and
+// the text of a turn.failed (else of an error event) as the turn's error.
+func (Codex) TurnResult(stdout []byte) (sessionID, answer, turnError string, err error) {
+	var final, last, failed, errored string
+	for _, line := range bytes.Split(stdout, []byte("\n")) {
+		var ev struct {
+			Type     string `json:"type"`
+			ThreadID string `json:"thread_id"`
+			Message  string `json:"message"`
+			Error    struct {
+				Message string `json:"message"`
+			} `json:"error"`
+			Item struct {
+				Type  string `json:"type"`
+				Text  string `json:"text"`
+				Phase string `json:"phase"`
+			} `json:"item"`
+		}
+		if json.Unmarshal(bytes.TrimSpace(line), &ev) != nil {
+			continue // a warning line on stdout is not an event
+		}
+		switch {
+		case ev.Type == "thread.started":
+			sessionID = ev.ThreadID
+		case ev.Type == "item.completed" && ev.Item.Type == "agent_message":
+			last = ev.Item.Text
+			if ev.Item.Phase == "final_answer" {
+				final = ev.Item.Text
+			}
+		case ev.Type == "turn.failed":
+			failed = ev.Error.Message
+		case ev.Type == "error":
+			errored = ev.Message
+		case ev.Type == "turn.completed":
+			errored = "" // a retry the turn recovered from
+		}
+	}
+	if sessionID == "" {
+		return "", "", "", errors.New("codex turn result: no thread.started event in the output")
+	}
+	if failed == "" {
+		failed = errored
+	}
+	if failed != "" {
+		return sessionID, "", failed, nil
+	}
+	if final == "" {
+		final = last
+	}
+	return sessionID, final, "", nil
+}
+
+// Fork is `codex fork {from}`, as `codex exec fork {from} --json …` when headless.
+func (Codex) Fork(from, c registry.Chat, s launch.Spec, headless bool, prompt string) (terminal.Command, error) {
+	if from.Pending() {
+		return terminal.Command{}, &ErrNoRoute{Engine: "codex", What: "fork " + from.ChatID, Why: "it has no thread yet"}
+	}
+	if !headless {
+		return terminal.Command{Argv: codexArgv(s, []string{"fork", from.SessionID}, c, prompt)}, nil
+	}
+	if prompt == "" {
+		return terminal.Command{}, errors.New("codex fork: a headless fork needs a prompt")
+	}
+	return terminal.Command{Argv: codexArgv(s, append([]string{"exec", "fork", from.SessionID}, codexExec...), c, prompt)}, nil
+}
+
+// Interrupt has no native route for a thread a screen hosts: the verb sends
+// Escape through the chat's terminal; a headless turn's runner sends SIGINT
+// to its own process.
+func (Codex) Interrupt(ctx context.Context, c registry.Chat) error {
+	return &ErrNoRoute{Engine: "codex", What: "interrupt", Why: "no native route to a running thread (a shared app server would give one)"}
+}
+
+// Retune has no route: model and effort are fixed when the process starts.
+func (Codex) Retune(ctx context.Context, c registry.Chat, model, effort string) error {
+	return &ErrNoRoute{Engine: "codex", What: "retune", Why: "model and effort are fixed when the process starts"}
+}
+
+// Perform has no in-process route for Codex.
+func (Codex) Perform(ctx context.Context, c registry.Chat, kind, arg string) error {
+	return &ErrNoRoute{Engine: "codex", What: "perform " + kind, Why: "no in-process route"}
+}
+
+// Stop is SIGTERM to the host, checked by pid and start time; a headless
+// chat has no resident process.
+func (Codex) Stop(ctx context.Context, c registry.Chat) error {
+	if c.Hosting == registry.HostingHeadless || c.HostPID == 0 {
+		return nil
+	}
+	return proc.Signal(c.HostPID, c.HostStart, syscall.SIGTERM)
+}
+
+// codexIndexLockWait bounds the wait for the session index's lock.
+var codexIndexLockWait = 5 * time.Second
+
+// Rename appends one whole line, what Codex's own rename writes, to the
+// home's session index under its .lock; the thread is named by UUID.
+func (Codex) Rename(ctx context.Context, c registry.Chat, name string) error {
+	if c.Pending() {
+		return &ErrNoRoute{Engine: "codex", What: "rename", Why: "the chat has no thread yet; its first thread takes the name"}
+	}
+	home := c.Home
+	if home == "" {
+		home = Codex{}.Home()
+	}
+	line, err := json.Marshal(map[string]string{"id": c.SessionID, "thread_name": name, "updated_at": time.Now().UTC().Format(time.RFC3339Nano)})
+	if err != nil {
+		return fmt.Errorf("codex rename of chat %s: %w", c.ChatID, err)
+	}
+	index := filepath.Join(home, "session_index.jsonl")
+	lock, err := os.OpenFile(index+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("codex rename of chat %s: open the index lock: %w", c.ChatID, err)
+	}
+	defer lock.Close()
+	deadline := time.Now().Add(codexIndexLockWait)
+	for {
+		err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			break
+		}
+		if err != syscall.EWOULDBLOCK || time.Now().After(deadline) || ctx.Err() != nil {
+			return fmt.Errorf("codex rename of chat %s: lock %s.lock: %w", c.ChatID, index, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+	f, err := os.OpenFile(index, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("codex rename of chat %s: %w", c.ChatID, err)
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		f.Close()
+		return fmt.Errorf("codex rename of chat %s: write %s: %w", c.ChatID, index, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("codex rename of chat %s: %w", c.ChatID, err)
+	}
+	return nil
 }

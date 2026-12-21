@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -47,7 +48,7 @@ func connect(t *testing.T, reg *registry.Registry, eng fakeEngine, host *proc.Pr
 	ctx, cancel := context.WithCancel(context.Background())
 	serverT, clientT := mcp.NewInMemoryTransports()
 	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, reg, eng, host, hostErr, "9.9.9", serverT) }()
+	go func() { done <- Serve(ctx, reg, eng, host, hostErr, "9.9.9", serverT, Verbs{}) }()
 	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, clientT, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -156,5 +157,89 @@ func TestServeWithoutAHostStillServesToolsThatNeedNoCaller(t *testing.T) {
 	}
 	if text, isErr, _ := callTool(t, cs, "whoami", nil, nil); !isErr || text != "the calling chat is unknown: no codex ancestor" {
 		t.Fatalf("whoami = %q (error %v)", text, isErr)
+	}
+}
+
+func TestVerbToolsReachOnlyAClientThatDeclaresTheCapability(t *testing.T) {
+	ctx := context.Background()
+	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	var ran [][]string
+	verbs := Verbs{
+		List: []Verb{
+			{Name: "status", Usage: "CHAT [--json]", Flags: map[string]bool{"json": false}},
+			{Name: "reload", Usage: "[--chat CHAT] [--then PROMPT] [--force]", Flags: map[string]bool{"chat": true, "then": true, "force": false}, Repeatable: map[string]bool{"then": true}},
+		},
+		Run: func(_ context.Context, argv []string) (int, string, any) {
+			ran = append(ran, argv)
+			return 4, "crosschat: no chat matches \"x\"", map[string]any{"chat_id": "c1"}
+		},
+	}
+	names := func(cs *mcp.ClientSession) string {
+		listed, err := cs.ListTools(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, tool := range listed.Tools {
+			out = append(out, tool.Name)
+		}
+		return strings.Join(out, " ")
+	}
+	open := func(caps *mcp.ClientCapabilities) *mcp.ClientSession {
+		cctx, cancel := context.WithCancel(ctx)
+		serverT, clientT := mcp.NewInMemoryTransports()
+		done := make(chan error, 1)
+		go func() { done <- Serve(cctx, reg, nil, nil, errors.New("no engine"), "9.9.9", serverT, verbs) }()
+		cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, &mcp.ClientOptions{Capabilities: caps}).Connect(cctx, clientT, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { cs.Close(); cancel(); <-done })
+		return cs
+	}
+
+	plain := open(nil)
+	modelOnly := "ls status last call whoami name resolve capture keys new open kill exit unkill save"
+	if got := names(plain); got != modelOnly {
+		t.Errorf("tools without %s = %s; want %s", VerbsCapability, got, modelOnly)
+	}
+	if text, isErr, _ := callTool(t, plain, "reload", map[string]any{"force": true}, nil); !isErr || text != `unknown tool "reload": it is served to clients that declare crosschat/verbs` {
+		t.Errorf("reload without the capability = %q (error %v)", text, isErr)
+	}
+	if text, isErr, _ := callTool(t, plain, "status", map[string]any{"chat": "nobody"}, nil); !isErr || text != `no chat matches "nobody"` {
+		t.Errorf("status without the capability = %q (error %v); want the model tool", text, isErr)
+	}
+	if len(ran) != 0 {
+		t.Errorf("verbs run without the capability: %v", ran)
+	}
+
+	capable := open(&mcp.ClientCapabilities{Experimental: map[string]any{VerbsCapability: map[string]any{}}})
+	if got, want := names(capable), "status reload ls last call whoami name resolve capture keys new open kill exit unkill save"; got != want {
+		t.Errorf("tools with %s = %s; want %s", VerbsCapability, got, want)
+	}
+	for _, tc := range []struct {
+		tool       string
+		args       map[string]any
+		argv, text string
+		structured string
+	}{
+		{"reload", map[string]any{"chat": "x", "then": []string{"a", "b"}, "force": true, "args": []string{"--", "--verbose"}}, "reload --chat x --force --then a --then b -- --verbose", "crosschat: no chat matches \"x\"", `{"exit":4,"result":{"chat_id":"c1"}}`},
+		{"status", map[string]any{"args": []string{"x"}, "json": false}, "status x", "crosschat: no chat matches \"x\"", `{"exit":4,"result":{"chat_id":"c1"}}`},
+		{"status", map[string]any{"chat": "x"}, "", `status: unknown argument "chat"`, `{"exit":2}`},
+		{"reload", map[string]any{"then": "one"}, "", "reload: then: want a list of strings", `{"exit":2}`},
+	} {
+		ran = nil
+		text, isErr, structured := callTool(t, capable, tc.tool, tc.args, nil)
+		argv := ""
+		if len(ran) == 1 {
+			argv = strings.Join(ran[0], " ")
+		}
+		if !isErr || text != tc.text || structured != tc.structured || argv != tc.argv {
+			t.Errorf("%s %v = %q (error %v) %s, ran %q; want %q %s, ran %q", tc.tool, tc.args, text, isErr, structured, argv, tc.text, tc.structured, tc.argv)
+		}
 	}
 }

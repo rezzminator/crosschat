@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -130,22 +133,22 @@ func TestStatusLastWhoamiAndName(t *testing.T) {
 		common++
 	}
 	gammaHex := chats["gamma"].ChatID[:max(4, common+1)]
-	statusText := "address: alpha\nchat id: " + alpha.ChatID + "\nsession id: s-alpha\nengine: claude\nstate: idle\nmodel: m1\neffort: high\ndirectory: /work/one\ntranscript: -\nprompts: 1\nlast prompt: hi\nlast answer: 2026-12-21 10:03:00\nborn: 2026-12-21 10:00:00"
+	statusText := "address: alpha\nchat id: " + alpha.ChatID + "\nsession id: s-alpha\nengine: claude\nstate: idle\nmodel: m1\neffort: high\ndirectory: /work/one\ntranscript: -\nprompts: 1\nlast prompt: hi\nlast answer: 2026-12-21 10:03:00\nborn: 2026-12-21 10:00:00\nhosting: pane\nterminal: -"
 	for _, tc := range []struct {
 		tool, args string
 		caller     *registry.Chat
 		want, err  string
 	}{
 		{"status", `{"chat":"alpha"}`, nil, statusText, ""},
-		{"status", `{"chat":"gamma"}`, nil, "address: gamma\nchat id: " + chats["gamma"].ChatID + "\nsession id: s-gamma\nengine: opencode\nstate: ended\nmodel: -\neffort: -\ndirectory: /work/one\ntranscript: -\nprompts: 0\nlast prompt: -\nlast answer: -\nborn: 2026-12-21 10:02:00\nended: 2026-12-21 11:00:00 (exit)", ""},
+		{"status", `{"chat":"gamma"}`, nil, "address: gamma\nchat id: " + chats["gamma"].ChatID + "\nsession id: s-gamma\nengine: opencode\nstate: ended\nmodel: -\neffort: -\ndirectory: /work/one\ntranscript: -\nprompts: 0\nlast prompt: -\nlast answer: -\nborn: 2026-12-21 10:02:00\nhosting: pane\nterminal: -\nended: 2026-12-21 11:00:00 (exit)", ""},
 		{"status", `{}`, nil, "", "status: chat is required"},
 		{"status", `{"chat":"nobody"}`, nil, "", `no chat matches "nobody"`},
 		{"whoami", `{}`, &alpha, statusText, ""},
 		{"whoami", `{}`, nil, "", "whoami: the caller is not a chat"},
 		{"last", `{"chat":"alpha"}`, nil, "last answer of \"alpha\" at 2026-12-21 10:03:00:\n\nhello back", ""},
 		{"last", `{"chat":"beta"}`, nil, `"beta" has no answer recorded yet`, ""},
-		{"name", `{"name":"delta"}`, &alpha, `named "delta"; address "delta"`, ""},
-		{"name", `{"name":"beta","chat":"gamma"}`, nil, `named "beta"; address "beta#` + gammaHex + `"`, ""},
+		{"name", `{"name":"delta"}`, &alpha, `named "delta"; address "delta"; the engine's own title is unchanged (only the running process can, and it has no outside route)`, ""},
+		{"name", `{"name":"beta","chat":"gamma"}`, nil, `named "beta"; address "beta#` + gammaHex + `"; the engine's own title is unchanged (only a running session on a screen has a route)`, ""},
 		{"name", `{"name":"a#b"}`, &alpha, "", `name: "a#b" is not a name (no '#', ':' or line breaks, not empty)`},
 		{"name", `{"name":" "}`, &alpha, "", `name: " " is not a name (no '#', ':' or line breaks, not empty)`},
 		{"name", `{"name":"x"}`, nil, "", "name: the caller is not a chat; name one with chat"},
@@ -228,7 +231,7 @@ func TestCallDeliversQueuesAndWaits(t *testing.T) {
 		}
 		d := got.Data.(callData)
 		tc.want.MessageID = d.MessageID
-		if d != tc.want {
+		if !reflect.DeepEqual(d, tc.want) {
 			t.Errorf("%s: call = %+v; want %+v", tc.name, d, tc.want)
 		}
 		m, err := reg.Message(ctx, d.MessageID)
@@ -256,6 +259,9 @@ func TestNeedsCaller(t *testing.T) {
 	}{
 		{"whoami", `{}`, true}, {"call", `{"to":"x"}`, true}, {"name", `{"name":"x"}`, true},
 		{"name", `{"name":"x","chat":"y"}`, false}, {"ls", `{}`, false}, {"status", `{"chat":"x"}`, false}, {"last", `{"chat":"x"}`, false},
+		{"exit", `{}`, true}, {"kill", `{"chat":"x"}`, false},
+		{"branch", `{}`, true}, {"branch", `{"chat":"x"}`, false}, {"reload", `{"model":"m"}`, true}, {"reload", `{"chat":"x"}`, false},
+		{"space", `{"name":"s"}`, true}, {"space", `{"chat":"x"}`, false},
 	} {
 		if got := NeedsCaller(tc.tool, json.RawMessage(tc.args)); got != tc.want {
 			t.Errorf("NeedsCaller(%s, %s) = %v; want %v", tc.tool, tc.args, got, tc.want)
@@ -270,7 +276,22 @@ func TestNeedsCaller(t *testing.T) {
 			t.Errorf("spec %s has no implementation", s.Name)
 		}
 	}
-	if len(Specs) != len(tools) {
-		t.Errorf("%d specs for %d tools", len(Specs), len(tools))
+	// The model tools are fifteen (spec section 19); the rest are verbs.
+	var names []string
+	for _, s := range Specs {
+		names = append(names, s.Name)
+	}
+	if want := "ls status last call whoami name resolve capture keys new open kill exit unkill save"; strings.Join(names, " ") != want {
+		t.Errorf("Specs = %s; want %s", strings.Join(names, " "), want)
+	}
+	cliOnly := []string{}
+	for n := range tools {
+		if !slices.Contains(names, n) {
+			cliOnly = append(cliOnly, n)
+		}
+	}
+	slices.Sort(cliOnly)
+	if got, want := strings.Join(cliOnly, " "), "ask branch end reload schedule space switch"; got != want {
+		t.Errorf("command-line-only tools = %s; want %s", got, want)
 	}
 }

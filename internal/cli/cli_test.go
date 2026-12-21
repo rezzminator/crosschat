@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rezzminator/crosschat/internal/mcpserver"
 	"github.com/rezzminator/crosschat/internal/testjail"
 	"github.com/rezzminator/crosschat/internal/tools"
 )
@@ -31,10 +32,9 @@ func TestRunRefusesWhatItCannotParse(t *testing.T) {
 		{[]string{"ls", "--bogus"}, "crosschat ls: unknown flag --bogus\nusage: crosschat ls [--all] [--engine E] [--directory D] [--json]\n"},
 		{[]string{"ls", "--engine"}, "crosschat ls: --engine needs a value\nusage: crosschat ls [--all] [--engine E] [--directory D] [--json]\n"},
 		{[]string{"ls", "--json=yes"}, "crosschat ls: --json takes no value\nusage: crosschat ls [--all] [--engine E] [--directory D] [--json]\n"},
-		{[]string{"status"}, "crosschat status: status takes 1 argument(s), got 0\nusage: crosschat status CHAT [--json]\n"},
+		{[]string{"status"}, "crosschat status: status takes 1 argument(s), got 0\nusage: crosschat status CHAT [--json] [--summary] [--ask] [--engine claude|codex] [--model M]\n"},
 		{[]string{"call", "a", "b", "--wait", "soon"}, "crosschat call: --wait \"soon\" is not a number of seconds\n"},
-		{[]string{"whoami"}, "crosschat whoami: --chat is required (a shell is not a chat)\n"},
-		{[]string{"mcp"}, "crosschat mcp: --engine is required\n"},
+		{[]string{"whoami"}, "crosschat: this process runs inside no chat crosschat knows; name one with --chat\n"},
 		{[]string{"watch", "--engine", "vim", "--host-pid", "1"}, "crosschat watch: unknown engine \"vim\" (want claude, codex or opencode)\n"},
 		{[]string{"watch", "--engine", "opencode", "--host-pid", "x"}, "crosschat watch: --host-pid \"x\" is not a process id\n"},
 		{[]string{"tool", "--list", "ls"}, "crosschat tool --list takes no tool name\n"},
@@ -82,7 +82,7 @@ func TestHookCallAndDrainRoundTrip(t *testing.T) {
 		out   string
 	}{
 		{fixture("session-start-startup.json"), []string{"hook", "claude"}, 0, ""},
-		{"", []string{"name", "pinged", "--chat", sid}, 0, "named \"pinged\"; address \"pinged\"\n"},
+		{"", []string{"name", "pinged", "--chat", sid}, 0, "named \"pinged\"; address \"pinged\"; the engine's own title is unchanged (only the running process can, and it has no outside route)\n"},
 		{"", []string{"ls", "--engine", "codex"}, 0, "no chats\n"},
 		{`{"session_id":"` + sid + `","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}`, []string{"hook", "claude"}, 0, ""},
 		{"", []string{"call", "pinged", "are you there"}, 0, "message 1 to \"pinged\" (ended): queued: the receiver is not running; it gets the message when it is resumed\n"},
@@ -90,7 +90,7 @@ func TestHookCallAndDrainRoundTrip(t *testing.T) {
 			`{"hookSpecificOutput":{"additionalContext":"are you there\n\n— crosschat message from a shell (tester); it has no reply address.","hookEventName":"UserPromptSubmit"}}` + "\n"},
 		{"{not json", []string{"hook", "claude"}, 0, ""},
 		{`{"name":"pinged"}`, []string{"tool", "whoami", "--engine", "claude"}, 1, "crosschat: whoami needs --caller\n"},
-		{`{"chat":"nobody"}`, []string{"tool", "status", "--engine", "claude"}, 1, "crosschat: no chat matches \"nobody\"\n"},
+		{`{"chat":"nobody"}`, []string{"tool", "status", "--engine", "claude"}, 4, "crosschat: no chat matches \"nobody\"\n"},
 		{`{"chat":"pinged"}`, []string{"tool", "last", "--engine", "claude"}, 0, "\"pinged\" has no answer recorded yet\n"},
 	}
 	for _, s := range steps {
@@ -120,6 +120,57 @@ func TestToolListPrintsEverySpec(t *testing.T) {
 	for i, s := range specs {
 		if s.Name != tools.Specs[i].Name || s.Description != tools.Specs[i].Description {
 			t.Errorf("spec %d = %s; want %s", i, s.Name, tools.Specs[i].Name)
+		}
+	}
+}
+
+func TestMCPVerbsComeFromTheVerbTable(t *testing.T) {
+	served := map[string]mcpserver.Verb{}
+	for _, v := range mcpVerbs("1.2.3").List {
+		served[v.Name] = v
+	}
+	table := verbs()
+	if len(table) == 0 {
+		t.Fatal("the verb table is empty")
+	}
+	for _, v := range table {
+		if _, ok := served[v.name]; ok == unserved[v.name] {
+			t.Errorf("verb %s served %v; want %v", v.name, ok, !unserved[v.name])
+		}
+	}
+	if _, ok := served["new"].Flags["attach"]; ok || !served["new"].Flags["engine"] {
+		t.Errorf("new's served flags = %v; want engine and no attach", served["new"].Flags)
+	}
+	if got := served["reload"].Repeatable; !got["env"] || !got["then"] || len(got) != 2 {
+		t.Errorf("reload's repeatable flags = %v; want env and then", got)
+	}
+	code, text, data := mcpVerbs("1.2.3").Run(context.Background(), []string{"resolve", "nobody"})
+	if code != 4 || text != "crosschat: no chat matches \"nobody\"" || data != nil {
+		t.Errorf("resolve nobody over MCP = %d, %q, %v; want 4 and the error line", code, text, data)
+	}
+}
+
+func TestLifecycleVerbsRefuseWhatTheyCannotRun(t *testing.T) {
+	// A registry of its own: no chat here is hosted by this test process.
+	t.Setenv("CROSSCHAT_STATE", t.TempDir())
+	for _, tc := range []struct {
+		args   []string
+		code   int
+		stderr string
+	}{
+		{[]string{"new", "a", "b"}, 2, "crosschat new: takes at most one PROMPT (quote it), got 2\n"},
+		{[]string{"new", "--env", "nokey"}, 2, "crosschat new: --env \"nokey\" is not K=V\n"},
+		{[]string{"reload", "--chat", "x", "word"}, 2, "crosschat reload: takes no arguments before --; engine arguments follow --\n"},
+		{[]string{"keys", "x"}, 2, "crosschat keys: takes CHAT and at least one KEY\n"},
+		{[]string{"capture", "x", "--tail", "many"}, 2, "crosschat capture: --tail \"many\" is not a number of lines\n"},
+		{[]string{"exit"}, 2, "crosschat: this process runs inside no chat crosschat knows; name one with --chat\n"},
+		{[]string{"kill", "nobody"}, 4, "crosschat: no chat matches \"nobody\"\n"},
+		{[]string{"resolve", "nobody"}, 4, "crosschat: no chat matches \"nobody\"\n"},
+		{[]string{"work", "nap", "--chat", "x"}, 2, "crosschat work: unknown worker \"nap\"\n"},
+	} {
+		code, out, errOut := runCLI(t, "", tc.args...)
+		if code != tc.code || out != "" || errOut != tc.stderr {
+			t.Errorf("%v = %d, stdout %q, stderr %q; want %d, stderr %q", tc.args, code, out, errOut, tc.code, tc.stderr)
 		}
 	}
 }

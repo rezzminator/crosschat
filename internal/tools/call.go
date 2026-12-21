@@ -6,10 +6,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
+	"github.com/rezzminator/crosschat/internal/link"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/worker"
 )
 
 // Polls of call; tests shorten them.
@@ -22,57 +28,165 @@ var (
 // MaxWait is the longest call may wait for an answer, in seconds.
 const MaxWait = 600
 
-// callData is call's structured result.
+// callData is call's structured result for one receiver.
 type callData struct {
-	MessageID int64  `json:"message_id"`
-	To        string `json:"to"`
-	ToState   string `json:"to_state"`
-	Delivery  string `json:"delivery"` // delivered | queued
-	Reason    string `json:"reason,omitempty"`
-	Answered  bool   `json:"answered,omitempty"`
-	Answer    string `json:"answer,omitempty"`
-	TimedOut  bool   `json:"timed_out,omitempty"`
+	MessageID int64   `json:"message_id"`
+	Then      []int64 `json:"then,omitempty"` // the later rows of --then, in order
+	To        string  `json:"to"`
+	ToState   string  `json:"to_state"`
+	Delivery  string  `json:"delivery"` // delivered | queued
+	Reason    string  `json:"reason,omitempty"`
+	Answered  bool    `json:"answered,omitempty"`
+	Answer    string  `json:"answer,omitempty"`
+	TimedOut  bool    `json:"timed_out,omitempty"`
+}
+
+// callEach is call's result for several receivers: one entry each.
+type callEach struct {
+	Targets []callTarget `json:"targets"`
+}
+
+type callTarget struct {
+	Target string    `json:"target"`
+	Call   *callData `json:"call,omitempty"`
+	Error  string    `json:"error,omitempty"`
+}
+
+// PartialError is a call to several receivers some of which did not take
+// the message: Text is the full report, one line a receiver.
+type PartialError struct {
+	Text string
+	Err  error
+}
+
+func (e *PartialError) Error() string { return e.Err.Error() }
+func (e *PartialError) Unwrap() error { return e.Err }
+
+type callArgs struct {
+	To       string   `json:"to"`
+	Targets  []string `json:"targets"`
+	Message  string   `json:"message"`
+	Then     []string `json:"then"`
+	ForceNow bool     `json:"force_now"`
+	Wait     int      `json:"wait"`
 }
 
 func call(ctx context.Context, reg *registry.Registry, caller *registry.Chat, args json.RawMessage) (Result, error) {
-	var a struct {
-		To      string `json:"to"`
-		Message string `json:"message"`
-		Wait    int    `json:"wait"`
-	}
+	var a callArgs
 	if err := decode("call", args, &a); err != nil {
 		return Result{}, err
 	}
 	if a.Message == "" {
 		return Result{}, errors.New("call: message is empty")
 	}
+	if slices.Contains(a.Then, "") {
+		return Result{}, errors.New("call: a then message is empty")
+	}
 	if a.Wait < 0 || a.Wait > MaxWait {
 		return Result{}, fmt.Errorf("call: wait %d is outside 0 to %d seconds", a.Wait, MaxWait)
 	}
-	to, err := address.Resolve(ctx, reg, a.To)
-	if err != nil {
-		return Result{}, err
+	if (a.To == "") == (len(a.Targets) == 0) {
+		return Result{}, errors.New("call: give to or targets, one of them")
 	}
-	if caller != nil && caller.ChatID == to.ChatID {
-		return Result{}, errors.New("call: a chat may not call itself")
+	if err := FireDue(ctx, reg); err != nil {
+		return Result{}, err
 	}
 	label, err := fromLabel(ctx, reg, caller)
 	if err != nil {
 		return Result{}, err
 	}
+	if a.To != "" {
+		d, err := callOne(ctx, reg, caller, label, a.To, a)
+		if err != nil {
+			return Result{}, err
+		}
+		return callResult(d), nil
+	}
+	each := callEach{Targets: make([]callTarget, len(a.Targets))}
+	var wg sync.WaitGroup
+	for i, t := range a.Targets {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			each.Targets[i].Target = t
+			d, err := callOne(ctx, reg, caller, label, t, a)
+			if err != nil {
+				each.Targets[i].Error = err.Error()
+				if d.MessageID != 0 {
+					each.Targets[i].Call = &d // stored before the failure: a retry would send it twice
+				}
+				return
+			}
+			each.Targets[i].Call = &d
+		}()
+	}
+	wg.Wait()
+	var lines []string
+	failed := 0
+	for _, t := range each.Targets {
+		if t.Error != "" {
+			failed++
+			if t.Call != nil {
+				lines = append(lines, fmt.Sprintf("%s: queued as message %d, then failed: %s", t.Target, t.Call.MessageID, t.Error))
+			} else {
+				lines = append(lines, fmt.Sprintf("%s: not sent: %s", t.Target, t.Error))
+			}
+			continue
+		}
+		lines = append(lines, callResult(*t.Call).Text)
+	}
+	text := strings.Join(lines, "\n")
+	if failed > 0 {
+		return Result{Data: each}, &PartialError{Text: text, Err: fmt.Errorf("call: %d of %d receivers did not take the message", failed, len(each.Targets))}
+	}
+	return Result{Text: text, Data: each}, nil
+}
+
+// callOne sends the message and its then rows to one receiver and, with a
+// wait, blocks for the answer to the last row. An error once the first row is
+// stored comes with that row's id in MessageID.
+func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat, label, target string, a callArgs) (callData, error) {
+	to, err := address.Resolve(ctx, reg, target)
+	if err != nil {
+		return callData{}, err
+	}
+	if caller != nil && caller.ChatID == to.ChatID {
+		return callData{}, errors.New("call: a chat may not call itself")
+	}
 	toAddress, err := address.Of(ctx, reg, to)
 	if err != nil {
-		return Result{}, err
+		return callData{}, err
 	}
 	start := time.Now()
-	id, err := reg.Send(ctx, to, caller, label, a.Message, a.Wait > 0)
-	if err != nil {
-		return Result{}, err
+	bodies := append([]string{a.Message}, a.Then...)
+	var ids []int64
+	for i, body := range bodies {
+		m := registry.Mail{To: to, From: caller, FromLabel: label, Body: body, AwaitsAnswer: a.Wait > 0 && i == len(bodies)-1, Interrupt: a.ForceNow && i == 0}
+		if i > 0 {
+			m.AfterID = ids[i-1]
+		}
+		id, err := reg.Post(ctx, m)
+		if err != nil {
+			if len(ids) > 0 {
+				return callData{MessageID: ids[0], Then: ids[1:]}, fmt.Errorf("call: messages %v queued, then message %d of %d not: %w", ids, i+1, len(bodies), err)
+			}
+			return callData{}, err
+		}
+		ids = append(ids, id)
 	}
-	d := callData{MessageID: id, To: toAddress, ToState: to.State, Delivery: "queued"}
+	id, last := ids[0], ids[len(ids)-1]
+	var then []int64
+	if len(ids) > 1 {
+		then = ids[1:]
+	}
+	// A headless receiver has no resident process: its message starts a turn.
+	d := callData{MessageID: id, Then: then, To: toAddress, ToState: to.State, Delivery: "queued"}
+	if err := worker.StartTurns(ctx, reg, to.ChatID); err != nil {
+		return d, fmt.Errorf("call: message %d queued, but its turn did not start: %w", id, err)
+	}
 	if !to.Running() {
 		d.Reason = "the receiver is not running; it gets the message when it is resumed"
-		return callResult(d), nil
+		return d, nil
 	}
 	limit := deliveryWait
 	if w := time.Duration(a.Wait) * time.Second; w > limit {
@@ -80,7 +194,7 @@ func call(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 	}
 	m, err := pollDelivery(ctx, reg, id, start.Add(limit))
 	if err != nil {
-		return Result{}, err
+		return d, err
 	}
 	if m.DeliveredAt == 0 {
 		d.Reason = "the receiver is running and has not picked it up yet"
@@ -88,15 +202,25 @@ func call(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 			d.Reason += " (last attempt: " + m.FailedReason + ")"
 		}
 		d.TimedOut = a.Wait > 0
-		return callResult(d), nil
+		return d, nil
 	}
 	d.Delivery = "delivered"
 	if a.Wait == 0 {
-		return callResult(d), nil
+		return d, nil
+	}
+	if last != id {
+		// The later rows each wait for the one before to settle.
+		if m, err = pollDelivery(ctx, reg, last, start.Add(time.Duration(a.Wait)*time.Second)); err != nil {
+			return d, err
+		}
+		if m.DeliveredAt == 0 {
+			d.TimedOut = true
+			return d, nil
+		}
 	}
 	c, answered, err := pollAnswer(ctx, reg, to.ChatID, m.DeliveredAt, start.Add(time.Duration(a.Wait)*time.Second))
 	if err != nil {
-		return Result{}, err
+		return d, err
 	}
 	d.ToState = c.State
 	if answered {
@@ -104,7 +228,23 @@ func call(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 	} else {
 		d.TimedOut = true
 	}
-	return callResult(d), nil
+	return d, nil
+}
+
+// FireDue turns the schedules that came due into messages and starts the
+// turns of the headless chats they reached; every verb that reads or sends
+// mail calls it first, as there is no daemon to do it. A turn that does not
+// start is logged, not returned: its message is stored and the next pass
+// retries it, and one chat's fault never blocks the verb in hand.
+func FireDue(ctx context.Context, reg *registry.Registry) error {
+	chats, err := reg.FireDue(ctx, time.Now())
+	if err != nil {
+		return err
+	}
+	if err := worker.StartTurns(ctx, reg, chats...); err != nil {
+		jsonlog.Error("schedule", "a fired schedule's turn did not start", "chats", strings.Join(chats, ","), "error", err.Error())
+	}
+	return nil
 }
 
 // fromLabel is the reply address frozen into a message: the caller's
@@ -112,6 +252,9 @@ func call(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 func fromLabel(ctx context.Context, reg *registry.Registry, caller *registry.Chat) (string, error) {
 	if caller != nil {
 		return address.Of(ctx, reg, *caller)
+	}
+	if v, ok := link.ReplyVia(ctx); ok {
+		return v, nil
 	}
 	if user := os.Getenv("USER"); user != "" {
 		return user, nil

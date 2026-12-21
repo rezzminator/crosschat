@@ -1,0 +1,297 @@
+package tools
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/envelope"
+	"github.com/rezzminator/crosschat/internal/launch"
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
+)
+
+// Limits of the workers: one headless turn, the finisher's wait for the
+// turn to end, the reload worker's.
+const (
+	turnLimit   = 2 * time.Hour
+	finishLimit = 24 * time.Hour
+	reloadLimit = time.Hour
+	workerPoll  = 2 * time.Second
+	signalPoll  = 500 * time.Millisecond
+)
+
+// WorkTurn is `work turn`: this process takes the chat's runner slot and
+// runs one engine turn per batch of mail until none is left; a second
+// runner for the same chat exits at once.
+func WorkTurn(ctx context.Context, reg *registry.Registry, chatID string) error {
+	pid := os.Getpid()
+	start, err := proc.Start(pid)
+	if err != nil {
+		return fmt.Errorf("work turn: %w", err)
+	}
+	for {
+		won, err := reg.ClaimRunner(ctx, chatID, pid, start)
+		if err != nil || !won {
+			return err
+		}
+		err = turns(ctx, reg, chatID)
+		if rerr := reg.ReleaseRunner(context.WithoutCancel(ctx), chatID, pid); rerr != nil {
+			return errors.Join(err, rerr)
+		}
+		if err != nil {
+			return err
+		}
+		// Mail posted between the last claim and the release found the
+		// slot held and started no runner: take it here.
+		more, err := reg.Runnable(ctx, chatID)
+		if err != nil || len(more) == 0 {
+			return err
+		}
+	}
+}
+
+// turns runs a turn for each batch of claimed mail.
+func turns(ctx context.Context, reg *registry.Registry, chatID string) error {
+	for {
+		c, err := reg.Get(ctx, chatID)
+		if err != nil || !c.Running() {
+			return err
+		}
+		msgs, err := reg.Claim(ctx, chatID, registry.ByWake)
+		if err != nil || len(msgs) == 0 {
+			return err
+		}
+		if err := turn(ctx, reg, c, msgs); err != nil {
+			return err
+		}
+	}
+}
+
+// turn runs one headless engine turn over msgs and records what its hooks
+// did not: the session it bound, the prompt, the answer or the error.
+func turn(ctx context.Context, reg *registry.Registry, c registry.Chat, msgs []registry.Message) error {
+	ids := make([]int64, len(msgs))
+	for i, m := range msgs {
+		ids[i] = m.ID
+	}
+	release := func(why error) error {
+		var errs error
+		for _, id := range ids {
+			errs = errors.Join(errs, reg.Release(context.WithoutCancel(ctx), id, why.Error()))
+		}
+		_, rerr := reg.Record(context.WithoutCancel(ctx), registry.Event{Kind: registry.Refresh, Engine: c.Engine, SessionID: c.SessionID, Error: why.Error()})
+		return errors.Join(why, errs, rerr)
+	}
+	text, err := envelope.Messages(ctx, reg, msgs)
+	if err != nil {
+		return release(err)
+	}
+	_, launcher, err := launcherOf(c.Engine)
+	if err != nil {
+		return release(err)
+	}
+	spec, err := launch.Decode(c.Launch)
+	if err != nil {
+		return release(err)
+	}
+	var tc terminal.Command
+	if c.Pending() && c.ParentChat != "" {
+		parent, perr := reg.Get(ctx, c.ParentChat)
+		if perr != nil {
+			return release(perr)
+		}
+		tc, err = launcher.Fork(parent, c, spec, true, text)
+	} else {
+		tc, err = launcher.Turn(c, spec, text)
+	}
+	if err != nil {
+		return release(err)
+	}
+	tc = prepare(tc, c, spec)
+	tctx, cancel := context.WithTimeout(ctx, turnLimit)
+	defer cancel()
+	cmd := exec.CommandContext(tctx, tc.Argv[0], tc.Argv[1:]...)
+	cmd.Dir = tc.Dir
+	cmd.Env = os.Environ()
+	for k, v := range tc.Env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = killGrace
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	began := time.Now()
+	if err := cmd.Start(); err != nil {
+		return release(fmt.Errorf("start the turn of chat %s: %w", c.ChatID, err))
+	}
+	if err := reg.Delivered(ctx, ids...); err != nil {
+		return errors.Join(err, cmd.Process.Kill())
+	}
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Refresh, Engine: c.Engine, SessionID: c.SessionID, State: registry.StateBusy}); err != nil {
+		return errors.Join(err, cmd.Process.Kill())
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	runErr := waitTurn(ctx, reg, c.ChatID, cmd.Process, done)
+	return finishTurn(context.WithoutCancel(ctx), reg, c.ChatID, launcher.TurnResult, stdout.Bytes(), stderr.String(), runErr, text, began)
+}
+
+// waitTurn waits for the turn's process, sending it SIGINT once when an
+// interrupt row reaches the chat.
+func waitTurn(ctx context.Context, reg *registry.Registry, chatID string, p *os.Process, done <-chan error) error {
+	t := time.NewTicker(signalPoll)
+	defer t.Stop()
+	interrupted := false
+	for {
+		select {
+		case err := <-done:
+			return err
+		case <-t.C:
+			if interrupted {
+				continue
+			}
+			if has, err := reg.HasInterrupt(ctx, chatID); err == nil && has {
+				interrupted = true
+				_ = p.Signal(syscall.SIGINT) // a process already gone has nothing to interrupt
+			}
+		}
+	}
+}
+
+// finishTurn records a finished turn: binds a pending chat to the session
+// the turn made (rule 8), then the prompt and answer its hooks left
+// unrecorded, or the turn's error.
+func finishTurn(ctx context.Context, reg *registry.Registry, chatID string, result func([]byte) (string, string, string, error), stdout []byte, stderr string, runErr error, text string, began time.Time) error {
+	sessionID, answer, turnErr, perr := result(stdout)
+	c, err := reg.Get(ctx, chatID)
+	if err != nil {
+		return err
+	}
+	if c.Pending() && sessionID != "" {
+		if c, err = reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: c.Engine, SessionID: sessionID, ChatID: c.ChatID, Source: "startup", Directory: c.Directory}); err != nil {
+			return err
+		}
+	}
+	if turnErr == "" && perr != nil {
+		turnErr = perr.Error()
+		if runErr != nil {
+			turnErr = fmt.Sprintf("%v: %s", runErr, lastLine(stderr))
+		}
+	}
+	if turnErr != "" {
+		_, err := reg.Record(ctx, registry.Event{Kind: registry.Refresh, Engine: c.Engine, SessionID: c.SessionID, Error: turnErr})
+		return err
+	}
+	if c.LastPromptAt < began.UnixMilli() {
+		if c, err = reg.Record(ctx, registry.Event{Kind: registry.Prompt, Engine: c.Engine, SessionID: c.SessionID, Prompt: text, At: began}); err != nil {
+			return err
+		}
+	}
+	if c.LastAnswerAt < began.UnixMilli() {
+		_, err = reg.Record(ctx, registry.Event{Kind: registry.Stop, Engine: c.Engine, SessionID: c.SessionID, Answer: answer})
+		return err
+	}
+	if c.State == registry.StateBusy {
+		_, err = reg.Record(ctx, registry.Event{Kind: registry.Refresh, Engine: c.Engine, SessionID: c.SessionID, State: registry.StateIdle})
+	}
+	return err
+}
+
+func lastLine(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.LastIndexByte(s, '\n'); i >= 0 {
+		return s[i+1:]
+	}
+	return s
+}
+
+// WorkFinish is `work finish`: waits for the chat's turn to end (not with
+// now), claims the pending kill (an unkill in between wins) and stops it.
+func WorkFinish(ctx context.Context, reg *registry.Registry, chatID string, now bool) error {
+	c, err := waitIdle(ctx, reg, chatID, workerPoll, finishLimit, func(c registry.Chat) bool {
+		return !c.Running() || c.KillAt == 0 || now || (c.State == registry.StateIdle && !runnerLive(c))
+	})
+	if err != nil {
+		return err
+	}
+	if !c.Running() {
+		_, _, err := reg.ClaimKill(ctx, chatID)
+		return err
+	}
+	c, ok, err := reg.ClaimKill(ctx, chatID)
+	if err != nil || !ok {
+		return err
+	}
+	_, err = stopChat(ctx, reg, c, "killed", killGrace)
+	return err
+}
+
+// WorkReload is `work reload`: waits for the pane chat's turn to end (not
+// with force), then restarts its pane under the chat's stored launch
+// resuming its session, or, with newID, as that freshly minted chat (the
+// old one ends replaced); the then text is the restarted process's first prompt.
+func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, force bool, newID, then string) error {
+	c, err := waitIdle(ctx, reg, chatID, workerPoll, reloadLimit, func(c registry.Chat) bool {
+		return force || !c.Running() || c.State == registry.StateIdle
+	})
+	if err != nil {
+		return err
+	}
+	if !c.Running() {
+		return fmt.Errorf("reload chat %s: %w", chatID, ErrNotRunning)
+	}
+	b, ref, err := paneOf(c)
+	if err != nil {
+		return err
+	}
+	target := c
+	if newID != "" {
+		if target, err = reg.Get(ctx, newID); err != nil {
+			return err
+		}
+	}
+	_, launcher, err := launcherOf(target.Engine)
+	if err != nil {
+		return err
+	}
+	spec, err := launch.Decode(target.Launch)
+	if err != nil {
+		return err
+	}
+	// The then text is the restarted process's first prompt: mail waiting at
+	// session start reaches it as context only, never as a turn. An engine
+	// that cannot resume with a prompt gets it as mail.
+	queued := ""
+	tc, err := launcher.Interactive(target, spec, then)
+	var noRoute *engine.ErrNoRoute
+	if errors.As(err, &noRoute) && then != "" {
+		queued = then
+		tc, err = launcher.Interactive(target, spec, "")
+	}
+	if err != nil {
+		return err
+	}
+	// Respawn replaces the running process in place: stopping it first
+	// would close the pane.
+	if err := b.Respawn(ctx, ref, prepare(tc, target, spec)); err != nil {
+		return err
+	}
+	if newID != "" {
+		if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "replaced"}); err != nil {
+			return err
+		}
+	}
+	if queued != "" {
+		_, err = postTo(ctx, reg, target, nil, registry.Mail{Body: queued, FromLabel: "reload"})
+	}
+	return err
+}

@@ -16,10 +16,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/rezzminator/crosschat/internal/envelope"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // HookInput is one mapped hook call: the event to record, the engine's name
@@ -70,6 +72,7 @@ func Hook(ctx context.Context, reg *registry.Registry, engine string, stdin io.R
 	if !in.Record {
 		return nil
 	}
+	fromProcess(&in.Event, os.Getenv)
 	chat, err := reg.Record(ctx, in.Event)
 	if err != nil {
 		return fmt.Errorf("hook %s: %w", engine, err)
@@ -78,6 +81,16 @@ func Hook(ctx context.Context, reg *registry.Registry, engine string, stdin io.R
 		return nil
 	}
 	return drain(ctx, reg, chat, in, stdout)
+}
+
+// fromProcess adds what the hook's own environment, inherited from the engine
+// process, knows: the pane it runs in (rule 11) and, on a Start or Prompt,
+// the chat crosschat minted for that process (rule 8).
+func fromProcess(e *registry.Event, getenv func(string) string) {
+	e.Terminal = string(terminal.Here(getenv))
+	if e.Kind == registry.Start || e.Kind == registry.Prompt {
+		e.ChatID = getenv("CROSSCHAT_CHAT")
+	}
 }
 
 // drain claims the chat's pending mail for the hook, marks it delivered, then

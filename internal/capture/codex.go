@@ -57,7 +57,8 @@ func codexSubagent(path string) bool {
 	return len(src) > 0 && src[0] == '{'
 }
 
-// codexHook maps SessionStart, UserPromptSubmit, Stop and SessionEnd; a
+// codexHook maps SessionStart, UserPromptSubmit, Stop, PermissionRequest (the
+// chat waits on a permission) and SessionEnd; a
 // sub-agent thread's call records nothing.
 func codexHook(input []byte, ancestors []proc.Process) (HookInput, error) {
 	var in codexHookInput
@@ -75,6 +76,9 @@ func codexHook(input []byte, ancestors []proc.Process) (HookInput, error) {
 		e.Kind, e.Prompt, e.Model, e.Directory, e.TranscriptPath = registry.Prompt, in.Prompt, in.Model, in.Cwd, in.TranscriptPath
 	case "Stop":
 		e.Kind, e.Answer, e.Model = registry.Stop, in.LastAssistantMessage, in.Model
+	case "PermissionRequest":
+		// The next Stop or prompt clears the wait (rule 10); the hook prints nothing.
+		e.Kind, e.State, e.WaitingFor = registry.Refresh, registry.StateWaiting, "permission"
 	case "SessionEnd":
 		e.Kind, e.Source = registry.End, in.Reason
 	default:

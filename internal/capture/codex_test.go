@@ -46,6 +46,9 @@ func TestCodexHookMapsEachRecordedFixture(t *testing.T) {
 			e.Kind, e.Model = registry.Stop, "gpt-5.6-luna"
 			e.Answer = "```text\nQueued message 01a298ac-1c3c-7250-8feb-5bd9c6a95275 for thread 01a298a5-709d-7a62-afbd-0b1651e41b9c.\nEXIT=0\n```\n\n**Verdict:** command completed successfully with exit code 0."
 		})}},
+		{"permission-request.json", HookInput{HookEvent: "PermissionRequest", Record: true, Event: with(func(e *registry.Event) {
+			e.Kind, e.State, e.WaitingFor = registry.Refresh, registry.StateWaiting, "permission"
+		})}},
 		{"session-end.json", HookInput{HookEvent: "SessionEnd", Record: true, Event: with(func(e *registry.Event) { e.Kind, e.Source = registry.End, "other" })}},
 	} {
 		got, err := codexHook(codexFixture(t, tc.file), ancestors)
@@ -79,6 +82,32 @@ func TestCodexHookMapsEachRecordedFixture(t *testing.T) {
 		got, err := codexHook([]byte(tc.input), ancestors)
 		if got != (HookInput{}) || err == nil || err.Error() != tc.err {
 			t.Errorf("%s: codexHook = %+v, %v; want nothing, %q", tc.name, got, err, tc.err)
+		}
+	}
+}
+
+func TestCodexPermissionRequestWaitsUntilTheTurnEnds(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("CODEX_HOME", t.TempDir())
+	ancestors := []proc.Process{{PID: 4242, Start: "b", Args: []string{"codex"}}}
+	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	for _, tc := range []struct{ file, state, waitingFor string }{
+		{"session-start.json", "idle", ""},
+		{"user-prompt-submit.json", "busy", ""},
+		{"permission-request.json", "waiting", "permission"},
+		{"stop.json", "idle", ""},
+	} {
+		var out bytes.Buffer
+		if err := Hook(ctx, reg, "codex", bytes.NewReader(codexFixture(t, tc.file)), &out, ancestors); err != nil || out.Len() != 0 {
+			t.Fatalf("%s: Hook = %v, output %q; want no error and no output", tc.file, err, out.String())
+		}
+		c, found, err := reg.BySession(ctx, "codex", codexSession)
+		if err != nil || !found || c.State != tc.state || c.WaitingFor != tc.waitingFor {
+			t.Fatalf("after %s: chat = state %q waiting_for %q, %v, %v; want %q, %q", tc.file, c.State, c.WaitingFor, found, err, tc.state, tc.waitingFor)
 		}
 	}
 }

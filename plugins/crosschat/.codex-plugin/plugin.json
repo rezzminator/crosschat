@@ -18,5 +18,6 @@
     "professor"
   ],
   "mcpServers": "./mcp.json",
-  "hooks": "./hooks/codex-hooks.json"
+  "hooks": "./hooks/codex-hooks.json",
+  "skills": "./skills/"
 }

@@ -54,8 +54,8 @@ func TestOpenCreatesAPrivateDatabaseAndRefusesANewerSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := r.Schema(ctx); err != nil || n != 1 {
-		t.Fatalf("Schema() = %d, %v; want 1", n, err)
+	if n, err := r.Schema(ctx); err != nil || n != 2 {
+		t.Fatalf("Schema() = %d, %v; want 2", n, err)
 	}
 	for p, want := range map[string]os.FileMode{dir: 0o700, path: 0o600} {
 		info, err := os.Stat(p)
@@ -63,12 +63,12 @@ func TestOpenCreatesAPrivateDatabaseAndRefusesANewerSchema(t *testing.T) {
 			t.Fatalf("mode of %s = %v, %v; want %v", p, info.Mode().Perm(), err, want)
 		}
 	}
-	if _, err := r.db.Exec("UPDATE meta SET value = '2' WHERE key = 'schema'"); err != nil {
+	if _, err := r.db.Exec("UPDATE meta SET value = '3' WHERE key = 'schema'"); err != nil {
 		t.Fatal(err)
 	}
 	r.Close()
 	_, err = Open(ctx, path)
-	want := "open database " + path + ": database schema 2 is newer than this binary's schema 1; update crosschat"
+	want := "open database " + path + ": database schema 3 is newer than this binary's schema 2; update crosschat"
 	if err == nil || err.Error() != want {
 		t.Fatalf("Open(newer) error = %v; want %q", err, want)
 	}
@@ -497,4 +497,69 @@ func explain(t *testing.T, db *sql.DB, query string, args ...any) []string {
 		t.Fatalf("explain %q: no plan", query)
 	}
 	return out
+}
+
+func TestClaimHoldsAnAfterRowUntilItsTurnSettled(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	if _, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "s", At: time.UnixMilli(1000)}); err != nil {
+		t.Fatal(err)
+	}
+	c, _, err := r.BySession(ctx, "claude", "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := r.Post(ctx, Mail{To: c, Body: "first", Interrupt: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	then, err := r.Post(ctx, Mail{To: c, Body: "then", AfterID: first})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Post(ctx, Mail{To: c, Body: "last", AfterID: then}); err != nil {
+		t.Fatal(err)
+	}
+	defer func(f func() time.Time) { clock = f }(clock)
+	now := int64(2000)
+	clock = func() time.Time { return time.UnixMilli(now) }
+	claim := func() string {
+		// each delivery lands after every event recorded before it
+		now += 10
+		t.Helper()
+		ms, err := r.Claim(ctx, c.ChatID, ByWake)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, m := range ms {
+			out = append(out, fmt.Sprintf("%s interrupt=%v after=%d", m.Body, m.Interrupt, m.AfterID))
+			if err := r.Delivered(ctx, m.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return strings.Join(out, ",")
+	}
+	for _, step := range []struct {
+		name  string
+		event *Event
+		want  string
+	}{
+		{"the first only", nil, "first interrupt=true after=0"},
+		{"delivered, not answered", &Event{Kind: Prompt}, ""},
+		{"answered, idle", &Event{Kind: Stop, At: time.UnixMilli(2011)}, "then interrupt=false after=1"},
+		{"then delivered, turn running", &Event{Kind: Prompt, At: time.UnixMilli(2031)}, ""},
+		{"turn ended in an error, no answer", &Event{Kind: Refresh, Error: "overloaded", At: time.UnixMilli(2032)}, "last interrupt=false after=2"},
+	} {
+		if step.event != nil {
+			e := *step.event
+			e.Engine, e.SessionID = "claude", "s"
+			if _, err := r.Record(ctx, e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := claim(); got != step.want {
+			t.Fatalf("%s: claimed %q; want %q", step.name, got, step.want)
+		}
+	}
 }

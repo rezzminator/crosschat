@@ -26,9 +26,11 @@ type opencodeLineInput struct {
 	Model     string `json:"model"`
 	Answer    string `json:"answer"`
 	Reason    string `json:"reason"`
+	Chat      string `json:"chat"` // the pending chat crosschat minted for this process
+	For       string `json:"for"`  // waiting: what the session waits for; empty once answered
 }
 
-// opencodeLine maps the plugin lines start, prompt, stop, title and end to an
+// opencodeLine maps the plugin lines start, prompt, stop, title, waiting and end to an
 // event of host. An ack (the watcher's own) records nothing.
 func opencodeLine(line []byte, host proc.Process) (registry.Event, bool, error) {
 	var in opencodeLineInput
@@ -44,15 +46,20 @@ func opencodeLine(line []byte, host proc.Process) (registry.Event, bool, error) 
 	e := registry.Event{Engine: "opencode", SessionID: in.Session, Home: engine.OpenCode{}.Home(), HostPID: host.PID, HostStart: host.Start}
 	switch in.Op {
 	case "start":
-		e.Kind, e.Source, e.Directory = registry.Start, "startup", in.Directory
+		e.Kind, e.Source, e.Directory, e.ChatID = registry.Start, "startup", in.Directory, in.Chat
 		e.Name, e.NameSource = opencodeName(in.Title)
 	case "prompt":
-		e.Kind, e.Prompt, e.Model = registry.Prompt, in.Text, in.Model
+		e.Kind, e.Prompt, e.Model, e.ChatID = registry.Prompt, in.Text, in.Model, in.Chat
 	case "stop":
 		e.Kind, e.Answer = registry.Stop, in.Answer
 	case "title":
 		e.Kind = registry.Refresh
 		e.Name, e.NameSource = opencodeName(in.Title)
+	case "waiting":
+		e.Kind, e.State, e.WaitingFor = registry.Refresh, registry.StateBusy, ""
+		if in.For != "" {
+			e.State, e.WaitingFor = registry.StateWaiting, in.For
+		}
 	case "end":
 		e.Kind, e.Source = registry.End, in.Reason
 	default:

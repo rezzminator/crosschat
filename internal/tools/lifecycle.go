@@ -1,0 +1,567 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/launch"
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
+	"github.com/rezzminator/crosschat/internal/worker"
+)
+
+// Seams of the terminal and the worker door; tests replace them with fakes.
+var (
+	terminalFor  = terminal.For
+	terminalPick = terminal.Pick
+	terminalHere = func() terminal.Ref { return terminal.Here(os.Getenv) }
+	startWorker  = worker.Start
+)
+
+// launchData is the structured result of new, open, switch and branch.
+type launchData struct {
+	Address  string   `json:"address"`
+	ChatID   string   `json:"chat_id"`
+	Hosting  string   `json:"hosting"`
+	Terminal string   `json:"terminal,omitempty"`
+	Attach   []string `json:"attach,omitempty"` // the command the caller's terminal execs to show the chat
+	Run      []string `json:"run,omitempty"`    // open with no terminal backend: the command to run in the caller's own terminal
+	Dir      string   `json:"dir,omitempty"`
+	Env      []string `json:"env,omitempty"`
+}
+
+// launcherOf is the engine of c and its Launcher.
+func launcherOf(engineName string) (engine.Engine, engine.Launcher, error) {
+	eng, err := engine.For(engineName)
+	if err != nil {
+		return nil, nil, err
+	}
+	l, ok := eng.(engine.Launcher)
+	if !ok {
+		return nil, nil, &engine.ErrNoRoute{Engine: engineName, What: "start or resume chats", Why: "its launcher is not built"}
+	}
+	return eng, l, nil
+}
+
+// withHome stores home in s's environment under eng's home variable.
+func withHome(eng engine.Engine, s launch.Spec, home string) (launch.Spec, error) {
+	if home == "" {
+		return s, nil
+	}
+	hv, ok := eng.(engine.HomeVar)
+	if !ok {
+		return s, &engine.ErrNoRoute{Engine: eng.Name(), What: "take a home", Why: "it names no home variable"}
+	}
+	s.Env = maps.Clone(s.Env)
+	if s.Env == nil {
+		s.Env = map[string]string{}
+	}
+	s.Env[hv.HomeVar()] = home
+	return s, nil
+}
+
+// prepare finishes an engine command for c: its folder, the launch
+// environment and CROSSCHAT_CHAT, which binds the process's first session to
+// c (rule 8).
+func prepare(cmd terminal.Command, c registry.Chat, s launch.Spec) terminal.Command {
+	if cmd.Dir == "" {
+		cmd.Dir = s.Dir
+	}
+	if cmd.Dir == "" {
+		cmd.Dir = c.Directory
+	}
+	env := maps.Clone(s.Env)
+	if env == nil {
+		env = map[string]string{}
+	}
+	maps.Copy(env, cmd.Env)
+	env["CROSSCHAT_CHAT"] = c.ChatID
+	// The caller detection reads these first: one inherited from the chat
+	// that launched this one would name that chat as the caller.
+	for _, k := range callerEnv {
+		if _, set := env[k]; !set {
+			env[k] = ""
+		}
+	}
+	cmd.Env = env
+	return cmd
+}
+
+// callerEnv names the variables an engine sets in its shells to say which
+// chat a command runs in.
+var callerEnv = []string{"CROSSCHAT_SESSION", "CODEX_THREAD_ID"}
+
+// spawn runs cmd for c in a new window of backend and stores the pane; a
+// spawn that fails ends a chat that never ran.
+func spawn(ctx context.Context, reg *registry.Registry, backend terminal.Backend, c registry.Chat, cmd terminal.Command) (registry.Chat, error) {
+	ref, err := backend.Spawn(ctx, cmd, c.DisplayName(), c.Space)
+	if err != nil {
+		if c.Pending() {
+			_, endErr := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "failed"})
+			err = errors.Join(err, endErr)
+		}
+		return c, fmt.Errorf("start chat %s in %s: %w", c.ChatID, backend.Name(), err)
+	}
+	pane, t := registry.HostingPane, string(ref)
+	return reg.Set(ctx, c.ChatID, registry.Patch{Hosting: &pane, Terminal: &t})
+}
+
+// postTo stores one message to c from caller and starts c's turn runner
+// when c is headless: the step every message insert takes.
+func postTo(ctx context.Context, reg *registry.Registry, c registry.Chat, caller *registry.Chat, m registry.Mail) (int64, error) {
+	label, err := fromLabel(ctx, reg, caller)
+	if err != nil {
+		return 0, err
+	}
+	m.To, m.From = c, caller
+	if m.FromLabel == "" {
+		m.FromLabel = label
+	}
+	id, err := reg.Post(ctx, m)
+	if err != nil {
+		return 0, err
+	}
+	return id, worker.StartTurns(ctx, reg, c.ChatID)
+}
+
+// chatOrCaller is the chat named by text, else the caller.
+func chatOrCaller(ctx context.Context, reg *registry.Registry, tool, text string, caller *registry.Chat) (registry.Chat, error) {
+	if text != "" {
+		return address.Resolve(ctx, reg, text)
+	}
+	if caller == nil {
+		return registry.Chat{}, fmt.Errorf("%s: the caller is not a chat; name one with chat", tool)
+	}
+	return *caller, nil
+}
+
+// runnerLive reports whether c has a headless turn in flight.
+func runnerLive(c registry.Chat) bool {
+	return c.RunnerPID != 0 && proc.Alive(c.RunnerPID, c.RunnerStart)
+}
+
+// paneOf is the terminal backend of a pane chat; ErrNoTerminal when
+// crosschat drives none for it.
+func paneOf(c registry.Chat) (terminal.Backend, terminal.Ref, error) {
+	if c.Hosting == registry.HostingHeadless {
+		return nil, "", fmt.Errorf("chat %s is headless: %w", c.ChatID, terminal.ErrNoTerminal)
+	}
+	ref := terminal.Ref(c.Terminal)
+	if ref == "" {
+		return nil, "", fmt.Errorf("chat %s runs in a terminal crosschat does not know: %w", c.ChatID, terminal.ErrNoTerminal)
+	}
+	b, err := terminalFor(ref)
+	if err != nil {
+		return nil, "", fmt.Errorf("chat %s: %w", c.ChatID, err)
+	}
+	return b, ref, nil
+}
+
+func launchResult(ctx context.Context, reg *registry.Registry, c registry.Chat, verb string, d launchData) (Result, error) {
+	addr, err := address.Of(ctx, reg, c)
+	if err != nil {
+		return Result{}, err
+	}
+	d.Address, d.ChatID, d.Hosting, d.Terminal = addr, c.ChatID, c.Hosting, c.Terminal
+	where := "headless"
+	if c.Hosting == registry.HostingPane {
+		where = "in " + dash(c.Terminal)
+	}
+	return Result{Text: fmt.Sprintf("%s %q (%s) %s", verb, addr, c.ChatID, where), Data: d}, nil
+}
+
+type newArgs struct {
+	Engine    string            `json:"engine"`
+	Name      string            `json:"name"`
+	Directory string            `json:"directory"`
+	Model     string            `json:"model"`
+	Effort    string            `json:"effort"`
+	Home      string            `json:"home"`
+	Terminal  string            `json:"terminal"`
+	Space     string            `json:"space"`
+	Prompt    string            `json:"prompt"`
+	Env       map[string]string `json:"env"`
+	Bin       string            `json:"bin"`
+	Args      []string          `json:"args"`
+	Attach    bool              `json:"attach"`
+}
+
+// newChat is `new`: mint the chat (rule 8), store its launch, then start it
+// in a terminal, or as a headless chat whose first message is the prompt.
+func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat, args json.RawMessage) (Result, error) {
+	var a newArgs
+	if err := decode("new", args, &a); err != nil {
+		return Result{}, err
+	}
+	if a.Engine == "" {
+		a.Engine = "claude"
+	}
+	if a.Terminal == "" {
+		a.Terminal = "auto"
+	}
+	eng, launcher, err := launcherOf(a.Engine)
+	if err != nil {
+		return Result{}, err
+	}
+	if a.Directory == "" {
+		if a.Directory, err = os.Getwd(); err != nil {
+			return Result{}, fmt.Errorf("new: the folder: %w", err)
+		}
+	}
+	spec, err := withHome(eng, launch.Spec{Bin: a.Bin, Args: a.Args, Env: a.Env, Dir: a.Directory}, a.Home)
+	if err != nil {
+		return Result{}, err
+	}
+	backend, err := terminalPick(a.Terminal)
+	if err != nil {
+		return Result{}, err
+	}
+	hosting := registry.HostingHeadless
+	if backend != nil {
+		hosting = registry.HostingPane
+	}
+	c, err := reg.Mint(ctx, registry.Chat{Engine: a.Engine, Name: a.Name, Directory: a.Directory, Model: a.Model, Effort: a.Effort, Home: a.Home, Hosting: hosting, Launch: spec.Encode(), Space: a.Space})
+	if err != nil {
+		return Result{}, err
+	}
+	var d launchData
+	if backend == nil {
+		if a.Prompt != "" {
+			if _, err := postTo(ctx, reg, c, caller, registry.Mail{Body: a.Prompt}); err != nil {
+				return Result{}, err
+			}
+		}
+		return launchResult(ctx, reg, c, "started", d)
+	}
+	cmd, err := launcher.Interactive(c, spec, a.Prompt)
+	if err != nil {
+		return Result{}, err
+	}
+	if c, err = spawn(ctx, reg, backend, c, prepare(cmd, c, spec)); err != nil {
+		return Result{}, err
+	}
+	if a.Attach {
+		if d.Attach, err = backend.Show(ctx, terminal.Ref(c.Terminal), terminalHere()); err != nil {
+			return Result{}, err
+		}
+	}
+	return launchResult(ctx, reg, c, "started", d)
+}
+
+type openArgs struct {
+	Chat string `json:"chat"`
+	Here bool   `json:"here"` // the caller's own terminal can run the chat when no backend can
+}
+
+// openChat is `open`: show a running pane chat; resume a headless or ended
+// one in a new window (or, with no backend, in the caller's terminal).
+func openChat(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
+	var a openArgs
+	if err := decode("open", args, &a); err != nil {
+		return Result{}, err
+	}
+	c, err := address.Resolve(ctx, reg, a.Chat)
+	if err != nil {
+		return Result{}, err
+	}
+	return open(ctx, reg, c, a.Here, "opened")
+}
+
+func open(ctx context.Context, reg *registry.Registry, c registry.Chat, here bool, verb string) (Result, error) {
+	var d launchData
+	if c.Running() && c.Hosting == registry.HostingPane {
+		backend, ref, err := paneOf(c)
+		if err != nil {
+			return Result{}, err
+		}
+		if d.Attach, err = backend.Show(ctx, ref, terminalHere()); err != nil {
+			return Result{}, err
+		}
+		return launchResult(ctx, reg, c, verb, d)
+	}
+	if c.Running() && runnerLive(c) {
+		return Result{}, fmt.Errorf("open: chat %s is running a headless turn; open it when the turn ends", c.ChatID)
+	}
+	_, launcher, err := launcherOf(c.Engine)
+	if err != nil {
+		return Result{}, err
+	}
+	spec, err := launch.Decode(c.Launch)
+	if err != nil {
+		return Result{}, err
+	}
+	cmd, err := launcher.Interactive(c, spec, "")
+	if err != nil {
+		return Result{}, err
+	}
+	cmd = prepare(cmd, c, spec)
+	backend, err := terminalPick("auto")
+	if err != nil {
+		return Result{}, err
+	}
+	if backend == nil {
+		if !here {
+			return Result{}, fmt.Errorf("open: no terminal backend to resume chat %s in: %w", c.ChatID, terminal.ErrNoTerminal)
+		}
+		d.Run, d.Dir = cmd.Argv, cmd.Dir
+		for _, k := range slices.Sorted(maps.Keys(cmd.Env)) {
+			d.Env = append(d.Env, k+"="+cmd.Env[k])
+		}
+		return launchResult(ctx, reg, c, verb, d)
+	}
+	if c, err = spawn(ctx, reg, backend, c, cmd); err != nil {
+		return Result{}, err
+	}
+	if d.Attach, err = backend.Show(ctx, terminal.Ref(c.Terminal), terminalHere()); err != nil {
+		return Result{}, err
+	}
+	return launchResult(ctx, reg, c, verb, d)
+}
+
+// switchChat is `switch`: the engine's Selector for a running chat, else open.
+func switchChat(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
+	var a openArgs
+	if err := decode("switch", args, &a); err != nil {
+		return Result{}, err
+	}
+	c, err := address.Resolve(ctx, reg, a.Chat)
+	if err != nil {
+		return Result{}, err
+	}
+	eng, err := engine.For(c.Engine)
+	if err != nil {
+		return Result{}, err
+	}
+	if s, ok := eng.(engine.Selector); ok && c.Running() {
+		err := s.Select(ctx, c)
+		var noRoute *engine.ErrNoRoute
+		if err == nil {
+			return launchResult(ctx, reg, c, "switched to", launchData{})
+		}
+		if !errors.As(err, &noRoute) {
+			return Result{}, err
+		}
+	}
+	return open(ctx, reg, c, a.Here, "opened")
+}
+
+type branchArgs struct {
+	Chat      string `json:"chat"`
+	Name      string `json:"name"`
+	Directory string `json:"directory"`
+	Terminal  string `json:"terminal"`
+	Space     string `json:"space"`
+	Home      string `json:"home"`
+	Prompt    string `json:"prompt"`
+}
+
+// branch is `branch`: a new chat whose first session is a fork of the
+// source chat's conversation.
+func branch(ctx context.Context, reg *registry.Registry, caller *registry.Chat, args json.RawMessage) (Result, error) {
+	var a branchArgs
+	if err := decode("branch", args, &a); err != nil {
+		return Result{}, err
+	}
+	from, err := chatOrCaller(ctx, reg, "branch", a.Chat, caller)
+	if err != nil {
+		return Result{}, err
+	}
+	if a.Terminal == "" {
+		a.Terminal = "auto"
+	}
+	eng, launcher, err := launcherOf(from.Engine)
+	if err != nil {
+		return Result{}, err
+	}
+	spec, err := launch.Decode(from.Launch)
+	if err != nil {
+		return Result{}, err
+	}
+	if a.Directory != "" {
+		spec.Dir = a.Directory
+	}
+	if spec.Dir == "" {
+		spec.Dir = from.Directory
+	}
+	home := from.Home
+	if a.Home != "" {
+		home = a.Home
+		if spec, err = withHome(eng, spec, a.Home); err != nil {
+			return Result{}, err
+		}
+	}
+	backend, err := terminalPick(a.Terminal)
+	if err != nil {
+		return Result{}, err
+	}
+	hosting := registry.HostingHeadless
+	if backend != nil {
+		hosting = registry.HostingPane
+	}
+	c, err := reg.Mint(ctx, registry.Chat{Engine: from.Engine, Name: a.Name, Directory: spec.Dir, Model: from.Model, Effort: from.Effort, Home: home, Hosting: hosting, Launch: spec.Encode(), ParentChat: from.ChatID, Space: a.Space})
+	if err != nil {
+		return Result{}, err
+	}
+	if backend == nil {
+		if a.Prompt != "" {
+			if _, err := postTo(ctx, reg, c, caller, registry.Mail{Body: a.Prompt}); err != nil {
+				return Result{}, err
+			}
+		}
+		return launchResult(ctx, reg, c, "branched", launchData{})
+	}
+	cmd, err := launcher.Fork(from, c, spec, false, a.Prompt)
+	if err != nil {
+		return Result{}, err
+	}
+	if c, err = spawn(ctx, reg, backend, c, prepare(cmd, c, spec)); err != nil {
+		return Result{}, err
+	}
+	return launchResult(ctx, reg, c, "branched", launchData{})
+}
+
+type reloadArgs struct {
+	Chat   string            `json:"chat"`
+	Model  string            `json:"model"`
+	Effort string            `json:"effort"`
+	Home   string            `json:"home"`
+	Env    map[string]string `json:"env"`
+	Args   []string          `json:"args"`
+	New    bool              `json:"new"`
+	Then   string            `json:"then"`
+	Force  bool              `json:"force"`
+}
+
+// reload is `reload`: retune in place where the engine can; a headless chat
+// takes the new spec at its next turn; a pane chat is restarted in its pane
+// by the reload worker.
+func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, args json.RawMessage) (Result, error) {
+	var a reloadArgs
+	if err := decode("reload", args, &a); err != nil {
+		return Result{}, err
+	}
+	c, err := chatOrCaller(ctx, reg, "reload", a.Chat, caller)
+	if err != nil {
+		return Result{}, err
+	}
+	eng, _, err := launcherOf(c.Engine)
+	if err != nil {
+		return Result{}, err
+	}
+	tuneOnly := (a.Model != "" || a.Effort != "") && a.Home == "" && a.Env == nil && a.Args == nil && !a.New
+	if r, ok := eng.(engine.Retuner); ok && tuneOnly && c.Running() && c.Hosting == registry.HostingPane {
+		err := r.Retune(ctx, c, a.Model, a.Effort)
+		var noRoute *engine.ErrNoRoute
+		if err == nil {
+			if c, err = reg.Set(ctx, c.ChatID, registry.Patch{Model: nonEmpty(a.Model), Effort: nonEmpty(a.Effort)}); err != nil {
+				return Result{}, err
+			}
+			return launchResult(ctx, reg, c, "retuned", launchData{})
+		}
+		if !errors.As(err, &noRoute) {
+			return Result{}, err
+		}
+	}
+	spec, err := launch.Decode(c.Launch)
+	if err != nil {
+		return Result{}, err
+	}
+	if a.Args != nil {
+		spec.Args = a.Args
+	}
+	if a.Env != nil {
+		spec.Env = maps.Clone(spec.Env)
+		if spec.Env == nil {
+			spec.Env = map[string]string{}
+		}
+		maps.Copy(spec.Env, a.Env)
+	}
+	if spec, err = withHome(eng, spec, a.Home); err != nil {
+		return Result{}, err
+	}
+	raw := spec.Encode()
+	p := registry.Patch{Launch: &raw, Model: nonEmpty(a.Model), Effort: nonEmpty(a.Effort)}
+	if c.Hosting == registry.HostingPane && c.Running() {
+		if _, _, err := paneOf(c); err != nil {
+			return Result{}, err
+		}
+	}
+	if c, err = reg.Set(ctx, c.ChatID, p); err != nil {
+		return Result{}, err
+	}
+	target := c
+	if a.New {
+		home := c.Home
+		if a.Home != "" {
+			home = a.Home
+		}
+		if target, err = reg.Mint(ctx, registry.Chat{Engine: c.Engine, Directory: c.Directory, Model: c.Model, Effort: c.Effort, Home: home, Hosting: c.Hosting, Terminal: c.Terminal, Launch: raw, Space: c.Space}); err != nil {
+			return Result{}, err
+		}
+	}
+	if c.Hosting == registry.HostingHeadless || !c.Running() {
+		if a.New {
+			if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "replaced"}); err != nil {
+				return Result{}, err
+			}
+		}
+		if a.Then != "" {
+			if _, err := postTo(ctx, reg, target, caller, registry.Mail{Body: a.Then}); err != nil {
+				return Result{}, err
+			}
+		}
+		return launchResult(ctx, reg, target, "reloaded", launchData{})
+	}
+	w := []string{"--chat", c.ChatID}
+	if a.Force {
+		w = append(w, "--force")
+	}
+	if a.New {
+		w = append(w, "--new", target.ChatID)
+	}
+	if a.Then != "" {
+		w = append(w, "--then", a.Then)
+	}
+	if err := startWorker(ctx, "reload", w...); err != nil {
+		return Result{}, err
+	}
+	res, err := launchResult(ctx, reg, target, "reloading", launchData{})
+	if err == nil && !a.Force {
+		res.Text += " once its turn ends"
+	}
+	return res, err
+}
+
+func nonEmpty(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// waitIdle polls chatID every poll until it is idle with no turn in flight,
+// ended, or limit passes; it returns the chat as last read.
+func waitIdle(ctx context.Context, reg *registry.Registry, chatID string, poll, limit time.Duration, until func(registry.Chat) bool) (registry.Chat, error) {
+	deadline := time.Now().Add(limit)
+	for {
+		c, err := reg.Get(ctx, chatID)
+		if err != nil {
+			return c, err
+		}
+		if until(c) || !time.Now().Before(deadline) {
+			return c, nil
+		}
+		if err := sleep(ctx, poll); err != nil {
+			return c, err
+		}
+	}
+}

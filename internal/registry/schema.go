@@ -9,7 +9,7 @@ import (
 )
 
 // SchemaVersion is the schema this binary writes.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 const schemaV1 = `
 CREATE TABLE chat (
@@ -71,8 +71,52 @@ CREATE INDEX message_pending ON message(to_chat) WHERE delivered_at = 0;
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 `
 
+// schemaV2 adds hosting, terminals, launch specs, forks, spaces, waiting
+// and error facts, pending kills and headless runners to chat; ordering,
+// interrupt and schedule origin to message; the schedule and op tables.
+const schemaV2 = `
+ALTER TABLE chat ADD COLUMN hosting       TEXT NOT NULL DEFAULT 'pane';
+ALTER TABLE chat ADD COLUMN terminal      TEXT NOT NULL DEFAULT '';
+ALTER TABLE chat ADD COLUMN launch        TEXT NOT NULL DEFAULT '';
+ALTER TABLE chat ADD COLUMN parent_chat   TEXT NOT NULL DEFAULT '';
+ALTER TABLE chat ADD COLUMN space         TEXT NOT NULL DEFAULT '';
+ALTER TABLE chat ADD COLUMN waiting_for   TEXT NOT NULL DEFAULT '';
+ALTER TABLE chat ADD COLUMN last_error    TEXT NOT NULL DEFAULT '';
+ALTER TABLE chat ADD COLUMN last_error_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE chat ADD COLUMN kill_at       INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE chat ADD COLUMN runner_pid    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE chat ADD COLUMN runner_start  TEXT NOT NULL DEFAULT '';
+
+ALTER TABLE message ADD COLUMN after_id    INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE message ADD COLUMN interrupt   INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE message ADD COLUMN schedule_id INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE schedule (
+  schedule_id INTEGER PRIMARY KEY AUTOINCREMENT,
+  to_chat     TEXT NOT NULL REFERENCES chat(chat_id),
+  from_chat   TEXT NOT NULL DEFAULT '',
+  body        TEXT NOT NULL,
+  next_at     INTEGER NOT NULL,
+  every_ms    INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX schedule_due ON schedule(next_at);
+
+CREATE TABLE op (
+  op_id      INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id    TEXT NOT NULL REFERENCES chat(chat_id),
+  kind       TEXT NOT NULL,
+  arg        TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  claimed_at INTEGER NOT NULL DEFAULT 0,
+  done_at    INTEGER NOT NULL DEFAULT 0,
+  error      TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX op_pending ON op(chat_id) WHERE done_at = 0;
+`
+
 // migrations[n] takes a database at schema n to n+1; schema 0 is an empty file.
-var migrations = []string{schemaV1}
+var migrations = []string{schemaV1, schemaV2}
 
 // Schema is the schema number the database holds (0 when empty).
 func (r *Registry) Schema(ctx context.Context) (int, error) {

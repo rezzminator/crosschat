@@ -22,12 +22,16 @@ print(f"release: version {version} moves past main's {base}")
 endef
 export VERSION_PAST
 
-.PHONY: release-check check build dev-install leak release
+.PHONY: release-check check build dev-install leak release skills
 
 release-check: check release
 
 build:
 	go build ./...
+
+# Codex's plugin skills, built from plugins/crosschat/commands/ (the one source).
+skills:
+	scripts/build-skills.sh
 
 dev-install:
 	go build -o $(DEV_BIN) ./cmd/crosschat
@@ -39,8 +43,10 @@ check:
 	unformatted=$$(sh -c '"$$(go env GOROOT)/bin/gofmt" -l .'); \
 	test -z "$$unformatted" || { printf '%s\n' "$$unformatted"; exit 1; }
 	go build ./... && go vet ./... && go test ./...
-	CGO_ENABLED=1 go test -race ./internal/registry ./internal/waker
+	CGO_ENABLED=1 go test -race ./internal/registry ./internal/waker ./internal/worker ./internal/tools
 	@if [ -f plugins/crosschat/opencode.test.mjs ]; then $(NODE) node --test plugins/crosschat/opencode.test.mjs; else echo "check: plugins/crosschat/opencode.test.mjs absent, Node test skipped"; fi
+	$(NODE) node --test tests/claude-module.test.mjs
+	scripts/build-skills.sh --check
 	claude plugin validate --strict plugins/crosschat
 	scripts/release-check.sh
 	$(MAKE) --no-print-directory leak

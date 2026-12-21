@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rezzminator/crosschat/internal/capture"
 	"github.com/rezzminator/crosschat/internal/proc"
@@ -116,6 +117,60 @@ func TestInjectWithoutAnAckIsAnError(t *testing.T) {
 	}
 	if len(w.acks) != 0 {
 		t.Fatalf("acks left waiting = %v; want none", w.acks)
+	}
+}
+
+// ackWriter answers each line written to it with the ack ok/errText says.
+type ackWriter struct {
+	w       *watcher
+	lines   []string
+	ok      bool
+	errText string
+}
+
+func (a *ackWriter) Write(p []byte) (int, error) {
+	a.lines = append(a.lines, strings.TrimSuffix(string(p), "\n"))
+	var l line
+	if err := json.Unmarshal(p, &l); err != nil {
+		return 0, err
+	}
+	go a.w.ack(line{Op: "ack", ID: l.ID, OK: a.ok, Error: a.errText})
+	return len(p), nil
+}
+
+func TestWatcherWritesTunedInjectAndDoLines(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		run     func(w *watcher) error
+		ok      bool
+		errText string
+		line    string
+		wantErr string
+	}{
+		{"inject tuned", func(w *watcher) error {
+			return w.inject(context.Background(), registry.Chat{SessionID: "s1", Model: "anthropic/opus", Effort: "high"}, "hi")
+		}, true, "", `{"op":"inject","id":1,"session":"s1","text":"hi","model":"anthropic/opus","variant":"high"}`, ""},
+		{"inject model without provider is not sent", func(w *watcher) error {
+			return w.inject(context.Background(), registry.Chat{SessionID: "s1", Model: "opus"}, "hi")
+		}, true, "", `{"op":"inject","id":1,"session":"s1","text":"hi"}`, ""},
+		{"do rename", func(w *watcher) error {
+			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "rename", "Plan")
+		}, true, "", `{"op":"do","id":1,"session":"s1","kind":"rename","arg":"Plan"}`, ""},
+		{"do refused", func(w *watcher) error {
+			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "stop", "")
+		}, false, "no tui", `{"op":"do","id":1,"session":"s1","kind":"stop"}`, "do 1 into session s1: no tui"},
+	} {
+		w := &watcher{acks: map[int64]chan line{}, timeout: 2 * time.Second}
+		aw := &ackWriter{w: w, ok: tc.ok, errText: tc.errText}
+		w.out = aw
+		err := tc.run(w)
+		got := ""
+		if err != nil {
+			got = err.Error()
+		}
+		if got != tc.wantErr || len(aw.lines) != 1 || aw.lines[0] != tc.line {
+			t.Errorf("%s: error %q, lines %q; want error %q, line %q", tc.name, got, aw.lines, tc.wantErr, tc.line)
+		}
 	}
 }
 

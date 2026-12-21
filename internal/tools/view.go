@@ -12,7 +12,10 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/oneshot"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/transcript"
 )
 
 // endedListed is how many ended chats ls with all adds, newest first.
@@ -44,6 +47,9 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 	}
 	if a.Engine != "" && !slices.Contains(registry.Engines, a.Engine) {
 		return Result{}, fmt.Errorf("ls: unknown engine %q (want claude, codex or opencode)", a.Engine)
+	}
+	if err := FireDue(ctx, reg); err != nil {
+		return Result{}, err
 	}
 	if err := reg.Reap(ctx); err != nil {
 		return Result{}, err
@@ -101,14 +107,99 @@ type statusData struct {
 	BornAt         int64  `json:"born_at"`
 	EndedAt        int64  `json:"ended_at"`
 	EndReason      string `json:"end_reason"`
+	Hosting        string `json:"hosting"`
+	Terminal       string `json:"terminal"`
+	WaitingFor     string `json:"waiting_for"`
+	LastError      string `json:"last_error"`
+	LastErrorAt    int64  `json:"last_error_at"`
+	KillAt         int64  `json:"kill_at"`
+	Summary        string `json:"summary,omitempty"`
+	Ask            string `json:"ask,omitempty"`
 }
 
 func status(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
-	c, err := chatArgument(ctx, reg, "status", args)
+	var a struct {
+		Chat    string `json:"chat"`
+		Summary bool   `json:"summary"`
+		Ask     bool   `json:"ask"`
+		Engine  string `json:"engine"`
+		Model   string `json:"model"`
+	}
+	if err := decode("status", args, &a); err != nil {
+		return Result{}, err
+	}
+	if a.Chat == "" {
+		return Result{}, errors.New("status: chat is required")
+	}
+	c, err := address.Resolve(ctx, reg, a.Chat)
 	if err != nil {
 		return Result{}, err
 	}
-	return statusResult(ctx, reg, c)
+	res, err := statusResult(ctx, reg, c)
+	if err != nil {
+		return Result{}, err
+	}
+	if a.Engine == "" {
+		a.Engine = oneshot.DefaultEngine
+	}
+	if a.Model == "" && a.Engine == oneshot.DefaultEngine {
+		a.Model = oneshot.DefaultModel
+	}
+	d := res.Data.(statusData)
+	if a.Summary {
+		prompt, err := summaryPrompt(c)
+		if err != nil {
+			return Result{}, fmt.Errorf("status: summary: %w", err)
+		}
+		if d.Summary, err = oneshot.Run(ctx, a.Engine, a.Model, prompt); err != nil {
+			return Result{}, fmt.Errorf("status: summary: %w", err)
+		}
+		res.Text += "\nsummary: " + d.Summary
+	}
+	if a.Ask {
+		b, ref, err := paneOf(c)
+		if err != nil {
+			return Result{}, fmt.Errorf("status: ask: %w", err)
+		}
+		screen, err := b.Capture(ctx, ref, 0)
+		if err != nil {
+			return Result{}, fmt.Errorf("status: ask: %w", err)
+		}
+		if d.Ask, err = oneshot.Run(ctx, a.Engine, a.Model, askPrompt+"\n\nLast prompt: "+c.LastPrompt+"\n\nLive pane capture:\n"+screen); err != nil {
+			return Result{}, fmt.Errorf("status: ask: %w", err)
+		}
+		res.Text += "\nask: " + d.Ask
+	}
+	res.Data = d
+	return res, nil
+}
+
+// Prompts of status --summary and --ask.
+const (
+	summaryInstruction = "Summarize this exchange in <= 40 words: what was asked, what was delivered or is still in flight."
+	askPrompt          = "State this chat's CURRENT status in <= 40 words: what it is doing right now, and whether it is working, waiting on input, blocked, finished, or errored. Ground the answer in the live pane capture; use the last human exchange only as background context."
+	summaryEntries     = 20
+)
+
+// summaryPrompt is the instruction, the chat's last prompt and answer and its
+// last summaryEntries transcript entries.
+func summaryPrompt(c registry.Chat) (string, error) {
+	reader, err := transcript.For(c.Engine)
+	if err != nil {
+		return "", err
+	}
+	src, err := reader.Open(c)
+	if err != nil {
+		return "", err
+	}
+	entries, _, err := src.Entries(0)
+	if err != nil {
+		return "", err
+	}
+	if len(entries) > summaryEntries {
+		entries = entries[len(entries)-summaryEntries:]
+	}
+	return summaryInstruction + "\n\nLast prompt: " + c.LastPrompt + "\n\nLast answer: " + c.LastAnswer + "\n\nLast entries:\n" + transcript.Render(entries), nil
 }
 
 func whoami(ctx context.Context, reg *registry.Registry, caller *registry.Chat, args json.RawMessage) (Result, error) {
@@ -130,7 +221,7 @@ func statusResult(ctx context.Context, reg *registry.Registry, c registry.Chat) 
 	if len(prompt) > lastPromptShown {
 		prompt = strings.ToValidUTF8(prompt[:lastPromptShown], "")
 	}
-	d := statusData{addr, c.ChatID, c.SessionID, c.Engine, c.DisplayName(), c.State, c.Model, c.Effort, c.Directory, c.TranscriptPath, c.PromptCount, prompt, c.LastAnswerAt, c.BornAt, c.EndedAt, c.EndReason}
+	d := statusData{addr, c.ChatID, c.SessionID, c.Engine, c.DisplayName(), c.State, c.Model, c.Effort, c.Directory, c.TranscriptPath, c.PromptCount, prompt, c.LastAnswerAt, c.BornAt, c.EndedAt, c.EndReason, c.Hosting, c.Terminal, c.WaitingFor, c.LastError, c.LastErrorAt, c.KillAt, "", ""}
 	lines := []string{
 		"address: " + d.Address,
 		"chat id: " + d.ChatID,
@@ -145,6 +236,17 @@ func statusResult(ctx context.Context, reg *registry.Registry, c registry.Chat) 
 		"last prompt: " + dash(d.LastPrompt),
 		"last answer: " + when(d.LastAnswerAt),
 		"born: " + when(d.BornAt),
+		"hosting: " + dash(d.Hosting),
+		"terminal: " + dash(d.Terminal),
+	}
+	if d.WaitingFor != "" {
+		lines = append(lines, "waiting for: "+d.WaitingFor)
+	}
+	if d.LastErrorAt != 0 {
+		lines = append(lines, "last error: "+when(d.LastErrorAt)+": "+d.LastError)
+	}
+	if d.KillAt != 0 {
+		lines = append(lines, "kill pending since: "+when(d.KillAt))
 	}
 	if d.EndedAt != 0 {
 		lines = append(lines, "ended: "+when(d.EndedAt)+" ("+dash(d.EndReason)+")")
@@ -200,7 +302,34 @@ func name(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{Text: fmt.Sprintf("named %q; address %q", newName, addr), Data: map[string]any{"address": addr, "name": newName, "chat_id": c.ChatID}}, nil
+	pushed, err := pushName(ctx, c, newName)
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{Text: fmt.Sprintf("named %q; address %q; %s", newName, addr, pushed), Data: map[string]any{"address": addr, "name": newName, "chat_id": c.ChatID, "engine_title": pushed}}, nil
+}
+
+// pushName writes the name into the engine's own title through its
+// Renamer and says which happened; the registry name is the address either
+// way.
+func pushName(ctx context.Context, c registry.Chat, newName string) (string, error) {
+	eng, err := engine.For(c.Engine)
+	if err != nil {
+		return "", err
+	}
+	rn, ok := eng.(engine.Renamer)
+	if !ok {
+		return "the engine's own title is unchanged (it has no rename route)", nil
+	}
+	err = rn.Rename(ctx, c, newName)
+	var noRoute *engine.ErrNoRoute
+	if errors.As(err, &noRoute) {
+		return "the engine's own title is unchanged (" + noRoute.Why + ")", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("name: the registry holds the name; the engine's title: %w", err)
+	}
+	return "the engine's own title is set too", nil
 }
 
 // chatArgument resolves the required chat argument of tool.

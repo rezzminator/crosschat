@@ -12,6 +12,8 @@ Records each chat: engine, session, folder, name, state (`busy` or `idle`), last
 
 `ls`, `status`, `last`, `call` (with `wait` to get the answer), `whoami` and `name`. Claude Code and Codex get them as an MCP server named `crosschat`; OpenCode gets them as `crosschat_ls`, `crosschat_status`, `crosschat_last`, `crosschat_call`, `crosschat_whoami` and `crosschat_name`. The same verbs run on the command line: `crosschat ls`, `crosschat call TO MESSAGE --wait 120`.
 
+Claude Code also gets the commands `/crosschat:reload`, `/crosschat:schedule`, `/crosschat:space` and `/crosschat:branch`. Started with `CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1`, a Claude Code chat loads the plugin's function-hook module, and crosschat then renames, retunes (model, effort), interrupts and stops that running chat inside its own process (a retune leaves the home's default model and effort as they were); without it, a running chat keeps its title, a retune restarts the chat, an interrupt is an Escape keypress in its terminal, and a stop ends the process.
+
 ## Install
 
 - Claude Code: `claude plugin marketplace add rezzminator/crosschat`, then `claude plugin install crosschat@professor`.

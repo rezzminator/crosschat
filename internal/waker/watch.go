@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,10 @@ type line struct {
 	ID      int64  `json:"id,omitempty"`
 	Session string `json:"session,omitempty"`
 	Text    string `json:"text,omitempty"`
+	Kind    string `json:"kind,omitempty"`
+	Arg     string `json:"arg,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Variant string `json:"variant,omitempty"`
 	OK      bool   `json:"ok,omitempty"`
 	Error   string `json:"error,omitempty"`
 }
@@ -50,7 +55,7 @@ func Watch(ctx context.Context, reg *registry.Registry, eng engine.Engine, host 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- Run(ctx, reg, eng, host, w.inject) }()
+	go func() { done <- Run(ctx, reg, eng, host, w.inject, w.do) }()
 
 	reader := bufio.NewReaderSize(in, 64<<10)
 	var readErr error
@@ -132,14 +137,30 @@ func endAll(ctx context.Context, reg *registry.Registry, engineName string, host
 	return errs
 }
 
-// inject writes one inject line and waits for its ack.
+// inject writes one inject line, carrying the row's model and effort, and
+// waits for its ack. A model with no provider/model slash is not sent.
 func (w *watcher) inject(ctx context.Context, c registry.Chat, text string) error {
+	l := line{Op: "inject", Session: c.SessionID, Text: text, Variant: c.Effort}
+	if strings.Contains(c.Model, "/") {
+		l.Model = c.Model
+	}
+	return w.roundTrip(ctx, l)
+}
+
+// do writes one do line (interrupt, rename, select, stop) and waits for its ack.
+func (w *watcher) do(ctx context.Context, c registry.Chat, kind, arg string) error {
+	return w.roundTrip(ctx, line{Op: "do", Session: c.SessionID, Kind: kind, Arg: arg})
+}
+
+// roundTrip writes l with a fresh id and waits for the plugin's ack of it.
+func (w *watcher) roundTrip(ctx context.Context, l line) error {
 	w.mu.Lock()
 	w.next++
 	id := w.next
+	l.ID = id
 	ch := make(chan line, 1)
 	w.acks[id] = ch
-	raw, err := json.Marshal(line{Op: "inject", ID: id, Session: c.SessionID, Text: text})
+	raw, err := json.Marshal(l)
 	if err == nil {
 		_, err = w.out.Write(append(raw, '\n'))
 	}
@@ -149,8 +170,9 @@ func (w *watcher) inject(ctx context.Context, c registry.Chat, text string) erro
 		delete(w.acks, id)
 		w.mu.Unlock()
 	}()
+	what := fmt.Sprintf("%s %d into session %s", l.Op, id, l.Session)
 	if err != nil {
-		return fmt.Errorf("inject %d into session %s: %w", id, c.SessionID, err)
+		return fmt.Errorf("%s: %w", what, err)
 	}
 	timer := time.NewTimer(w.timeout)
 	defer timer.Stop()
@@ -160,13 +182,13 @@ func (w *watcher) inject(ctx context.Context, c registry.Chat, text string) erro
 			if a.Error == "" {
 				a.Error = "refused without a reason"
 			}
-			return fmt.Errorf("inject %d into session %s: %s", id, c.SessionID, a.Error)
+			return fmt.Errorf("%s: %s", what, a.Error)
 		}
 		return nil
 	case <-timer.C:
-		return fmt.Errorf("inject %d into session %s: no ack in %s", id, c.SessionID, w.timeout)
+		return fmt.Errorf("%s: no ack in %s", what, w.timeout)
 	case <-ctx.Done():
-		return fmt.Errorf("inject %d into session %s: %w", id, c.SessionID, ctx.Err())
+		return fmt.Errorf("%s: %w", what, ctx.Err())
 	}
 }
 

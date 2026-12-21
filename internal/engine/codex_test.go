@@ -2,14 +2,20 @@ package engine
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
@@ -99,6 +105,79 @@ func TestCodexRefreshReadsTheLastNameOfTheSessionIndex(t *testing.T) {
 		if err != nil || got != tc.want {
 			t.Errorf("%s: Refresh = %+v, %v; want %+v", tc.name, got, err, tc.want)
 		}
+	}
+}
+
+func TestCodexRefreshEndsABusyChatWhoseRolloutEndsInterrupted(t *testing.T) {
+	home := t.TempDir()
+	ev := func(typ string) string { return `{"type":"event_msg","payload":{"type":"` + typ + `"}}` + "\n" }
+	abortedAt := `{"timestamp":"2026-01-02T10:00:00.000Z","type":"event_msg","payload":{"type":"turn_aborted"}}` + "\n"
+	at := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC).UnixMilli()
+	for _, tc := range []struct {
+		name     string
+		rollout  string // "" = no rollout file
+		state    string
+		promptAt int64
+		want     string
+	}{
+		{"interrupted turn", ev("task_started") + ev("turn_aborted"), registry.StateBusy, 0, registry.StateIdle},
+		{"interrupted while waiting on a permission", ev("task_started") + ev("turn_aborted"), registry.StateWaiting, 0, registry.StateIdle},
+		{"interrupt after the last prompt", ev("task_started") + abortedAt, registry.StateBusy, at, registry.StateIdle},
+		{"a prompt typed after the interrupt, its turn not in the rollout yet", ev("task_started") + abortedAt, registry.StateBusy, at + 1, ""},
+		{"a new turn after the interrupt", ev("turn_aborted") + ev("task_started"), registry.StateBusy, 0, ""},
+		{"completed turn", ev("task_started") + ev("task_complete"), registry.StateBusy, 0, ""},
+		{"torn last line is skipped", ev("task_started") + ev("turn_aborted") + `{"type":"event_ms`, registry.StateBusy, 0, registry.StateIdle},
+		{"no rollout file", "", registry.StateBusy, 0, ""},
+		{"idle chat is never read", ev("turn_aborted"), registry.StateIdle, 0, ""},
+	} {
+		path := filepath.Join(home, "rollout.jsonl")
+		os.Remove(path)
+		if tc.rollout != "" {
+			if err := os.WriteFile(path, []byte(tc.rollout), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := registry.Chat{ChatID: "c1", SessionID: "t1", Home: home, HostPID: 500, HostStart: "x", State: tc.state, LastPromptAt: tc.promptAt, TranscriptPath: path}
+		got, err := Codex{}.Refresh(context.Background(), c)
+		if err != nil || got.State != tc.want {
+			t.Errorf("%s: Refresh state = %q, %v; want %q", tc.name, got.State, err, tc.want)
+		}
+		if tc.want != "" && (got.Kind != registry.Refresh || got.SessionID != "t1" || got.HostPID != 500) {
+			t.Errorf("%s: Refresh = %+v; want a refresh of t1", tc.name, got)
+		}
+	}
+}
+
+func TestCodexWakeTypesIntoThePaneAfterAnInterruptedTurn(t *testing.T) {
+	name := fmt.Sprintf("cc-codex-%d", os.Getpid())
+	t.Setenv("CROSSCHAT_TMUX_SOCKET", name)
+	t.Cleanup(func() { exec.Command("tmux", "-L", name, "kill-server").Run() })
+	tmux, err := terminal.Pick("tmux")
+	if err != nil {
+		t.Fatalf("tmux is required: %v", err)
+	}
+	dir := t.TempDir()
+	typed := filepath.Join(dir, "typed")
+	ref, err := tmux.Spawn(context.Background(), terminal.Command{Argv: []string{"sh", "-c", "cat > " + typed}}, "chat", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rollout := filepath.Join(dir, "rollout.jsonl")
+	if err := os.WriteFile(rollout, []byte(`{"type":"event_msg","payload":{"type":"turn_aborted"}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	chat := registry.Chat{ChatID: "c1", SessionID: "t1", Terminal: string(ref), TranscriptPath: rollout}
+	if err := (Codex{}).Wake(context.Background(), chat, "line one\n\nline -three"); err != nil {
+		t.Fatalf("Wake = %v; want typed", err)
+	}
+	var got []byte
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if got, _ = os.ReadFile(typed); strings.HasSuffix(string(got), "-three\n") {
+			break
+		}
+	}
+	if want := "line one\n\nline -three\n"; string(got) != want {
+		t.Errorf("typed text in %s = %q; want %q", typed, got, want)
 	}
 }
 
@@ -212,5 +291,127 @@ func TestCodexCallerIsTheThreadOfTheToolCallsMeta(t *testing.T) {
 		if c, err := (Codex{}).Caller(ctx, reg, host, meta, nil); err == nil || err.Error() != "codex caller: the tool call's _meta has no threadId" {
 			t.Errorf("Caller(meta %v) = %+v, %v; want the no-threadId error", meta, c, err)
 		}
+	}
+}
+
+func TestCodexLauncherCommandLines(t *testing.T) {
+	const id = "01a29966-5e24-7c02-b0ec-b3c051c34cdd"
+	const thread = "01a29999-e416-70e2-ac69-01475838b635"
+	pending := registry.Chat{ChatID: id, SessionID: registry.PendingSession(id), Directory: "/work/demo", Model: "gpt-5.6-luna", Effort: "low"}
+	resumed := registry.Chat{ChatID: id, SessionID: thread}
+	spec := launch.Spec{Bin: "/opt/codex", Args: []string{"--add-dir", "/x"}, Dir: "/spec/dir"}
+	c := Codex{}
+	for _, row := range []struct {
+		name string
+		run  func() (terminal.Command, error)
+		want string
+	}{
+		{"new", func() (terminal.Command, error) { return c.Interactive(pending, launch.Spec{}, "") }, "codex -C /work/demo -m gpt-5.6-luna -c model_reasoning_effort=low"},
+		{"new in the spec's folder with args and a prompt", func() (terminal.Command, error) { return c.Interactive(pending, spec, "-hi") }, "/opt/codex -C /spec/dir -m gpt-5.6-luna -c model_reasoning_effort=low --add-dir /x -- -hi"},
+		{"resume", func() (terminal.Command, error) { return c.Interactive(resumed, spec, "") }, "/opt/codex resume " + thread + " --add-dir /x"},
+		{"resume with a prompt", func() (terminal.Command, error) { return c.Interactive(resumed, launch.Spec{}, "hi") }, "codex resume " + thread + " -- hi"},
+		{"first turn", func() (terminal.Command, error) { return c.Turn(pending, spec, "do it") }, "/opt/codex exec --json --skip-git-repo-check -C /spec/dir -m gpt-5.6-luna -c model_reasoning_effort=low --add-dir /x -- do it"},
+		{"next turn", func() (terminal.Command, error) { return c.Turn(resumed, spec, "again") }, "/opt/codex exec resume " + thread + " --json --skip-git-repo-check --add-dir /x -- again"},
+		{"empty turn", func() (terminal.Command, error) { return c.Turn(resumed, spec, "") }, "error: codex turn: no text"},
+		{"fork", func() (terminal.Command, error) { return c.Fork(resumed, pending, spec, false, "") }, "/opt/codex fork " + thread + " -m gpt-5.6-luna -c model_reasoning_effort=low --add-dir /x"},
+		{"fork with a prompt", func() (terminal.Command, error) { return c.Fork(resumed, resumed, launch.Spec{}, false, "go") }, "codex fork " + thread + " -- go"},
+		{"headless fork", func() (terminal.Command, error) { return c.Fork(resumed, resumed, launch.Spec{}, true, "go") }, "codex exec fork " + thread + " --json --skip-git-repo-check -- go"},
+		{"headless fork without a prompt", func() (terminal.Command, error) { return c.Fork(resumed, resumed, launch.Spec{}, true, "") }, "error: codex fork: a headless fork needs a prompt"},
+		{"fork of a pending chat", func() (terminal.Command, error) { return c.Fork(pending, pending, spec, false, "") }, "error: codex cannot fork " + id + ": it has no thread yet"},
+	} {
+		cmd, err := row.run()
+		got := strings.Join(cmd.Argv, " ")
+		if err != nil {
+			got = "error: " + err.Error()
+		}
+		if got != row.want {
+			t.Errorf("%s: %q; want %q", row.name, got, row.want)
+		}
+	}
+}
+
+func TestCodexTurnResult(t *testing.T) {
+	const started = `{"type":"thread.started","thread_id":"01a29999-e416-70e2-ac69-01475838b635"}` + "\n"
+	for _, row := range []struct {
+		name, stdout                       string
+		session, answer, turnError, errMsg string
+	}{
+		{"answer", started + `{"type":"turn.started"}` + "\n" + `{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"alpha","phase":"final_answer"}}` + "\n" + `{"type":"turn.completed","usage":{"input_tokens":1}}`, "01a29999-e416-70e2-ac69-01475838b635", "alpha", "", ""},
+		{"final answer after a commentary message", started + `{"type":"item.completed","item":{"type":"agent_message","text":"working","phase":"commentary"}}` + "\n" + `{"type":"item.completed","item":{"type":"agent_message","text":"done","phase":"final_answer"}}` + "\n" + `{"type":"item.completed","item":{"type":"error","message":"a notice"}}`, "01a29999-e416-70e2-ac69-01475838b635", "done", "", ""},
+		{"message without a phase", started + `{"type":"item.completed","item":{"type":"agent_message","text":"plain"}}`, "01a29999-e416-70e2-ac69-01475838b635", "plain", "", ""},
+		{"failed turn", started + `{"type":"item.completed","item":{"type":"error","message":"fallback metadata"}}` + "\n" + `{"type":"error","message":"model not supported"}` + "\n" + `{"type":"turn.failed","error":{"message":"The 'x' model is not supported"}}`, "01a29999-e416-70e2-ac69-01475838b635", "", "The 'x' model is not supported", ""},
+		{"error event alone", started + `{"type":"error","message":"stream closed"}`, "01a29999-e416-70e2-ac69-01475838b635", "", "stream closed", ""},
+		{"error event the turn recovered from", started + `{"type":"error","message":"Reconnecting... 1/5"}` + "\n" + `{"type":"item.completed","item":{"type":"agent_message","text":"done","phase":"final_answer"}}` + "\n" + `{"type":"turn.completed","usage":{"input_tokens":1}}`, "01a29999-e416-70e2-ac69-01475838b635", "done", "", ""},
+		{"stray text lines are skipped", "WARNING: x\n" + started + `{"type":"item.completed","item":{"type":"agent_message","text":"ok","phase":"final_answer"}}`, "01a29999-e416-70e2-ac69-01475838b635", "ok", "", ""},
+		{"no thread", `oops`, "", "", "", "codex turn result: no thread.started event in the output"},
+	} {
+		s, a, te, err := Codex{}.TurnResult([]byte(row.stdout))
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		if s != row.session || a != row.answer || te != row.turnError || msg != row.errMsg {
+			t.Errorf("%s: TurnResult = %q %q %q %q; want %q %q %q %q", row.name, s, a, te, msg, row.session, row.answer, row.turnError, row.errMsg)
+		}
+	}
+}
+
+func TestCodexRenameAppendsOneLineUnderTheIndexLock(t *testing.T) {
+	home := t.TempDir()
+	index := filepath.Join(home, "session_index.jsonl")
+	const old = `{"id":"other","thread_name":"keep","updated_at":"2026-12-21T10:00:00Z"}` + "\n"
+	if err := os.WriteFile(index, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := registry.Chat{ChatID: "c1", SessionID: "01a29999-e416-70e2-ac69-01475838b635", Home: home}
+	if err := (Codex{}).Rename(context.Background(), c, "worker one"); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(index)
+	lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+	if len(lines) != 2 || lines[0]+"\n" != old || !strings.HasPrefix(lines[1], `{"id":"01a29999-e416-70e2-ac69-01475838b635","thread_name":"worker one","updated_at":"20`) || !strings.HasSuffix(string(raw), "Z\"}\n") {
+		t.Fatalf("session index after the rename = %q; want the old line then one whole new line", raw)
+	}
+	if name, err := CodexName(home, c.SessionID); err != nil || name != "worker one" {
+		t.Fatalf("CodexName after the rename = %q, %v; want worker one", name, err)
+	}
+
+	// A held lock is waited for, then reported with the index named.
+	lock, err := os.OpenFile(index+".lock", os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	codexIndexLockWait = 100 * time.Millisecond
+	defer func() { codexIndexLockWait = 5 * time.Second }()
+	err = (Codex{}).Rename(context.Background(), c, "blocked")
+	if err == nil || !strings.HasPrefix(err.Error(), "codex rename of chat c1: lock "+index+".lock: ") {
+		t.Fatalf("Rename under a held lock = %v; want the lock named", err)
+	}
+	if after, _ := os.ReadFile(index); string(after) != string(raw) {
+		t.Fatalf("a refused rename changed the index: %q", after)
+	}
+
+	pending := registry.Chat{ChatID: "c2", SessionID: registry.PendingSession("c2")}
+	var noRoute *ErrNoRoute
+	if err := (Codex{}).Rename(context.Background(), pending, "x"); !errors.As(err, &noRoute) {
+		t.Fatalf("Rename of a pending chat = %v; want ErrNoRoute", err)
+	}
+}
+
+func TestCodexHasNoRouteToInterruptOrRetune(t *testing.T) {
+	var noRoute *ErrNoRoute
+	c := registry.Chat{ChatID: "c1", SessionID: "s"}
+	if err := (Codex{}).Interrupt(context.Background(), c); !errors.As(err, &noRoute) || noRoute.What != "interrupt" {
+		t.Errorf("Interrupt = %v; want ErrNoRoute for interrupt", err)
+	}
+	if err := (Codex{}).Retune(context.Background(), c, "m", "e"); !errors.As(err, &noRoute) || noRoute.What != "retune" {
+		t.Errorf("Retune = %v; want ErrNoRoute for retune", err)
+	}
+	if err := (Codex{}).Stop(context.Background(), registry.Chat{Hosting: registry.HostingHeadless, HostPID: 1}); err != nil {
+		t.Errorf("Stop of a headless chat = %v; want nothing to do", err)
 	}
 }

@@ -63,6 +63,9 @@ func TestClaudeHookMapsEachRecordedFixture(t *testing.T) {
 		{"stop.json", HookInput{HookEvent: "Stop", Record: true, Event: with(func(e *registry.Event) {
 			e.Kind, e.SessionID, e.Answer, e.Model, e.Effort, e.Name, e.NameSource = registry.Stop, sid, "pong", "claude-haiku-5-5", "medium", "auto-name", "auto"
 		})}},
+		{"stop-failure.json", HookInput{HookEvent: "StopFailure", Record: true, Event: with(func(e *registry.Event) {
+			e.Kind, e.SessionID, e.Error, e.Model, e.Name, e.NameSource = registry.Stop, sid, "rate_limit", "claude-haiku-5-5", "auto-name", "auto"
+		})}},
 		// The sessions file names another session: its name is not this session's.
 		{"session-end-exit.json", HookInput{HookEvent: "SessionEnd", Record: true, Event: with(func(e *registry.Event) {
 			e.Kind, e.SessionID, e.Source = registry.End, cleared, "prompt_input_exit"
@@ -151,4 +154,28 @@ func quote(s string) string {
 	}
 	b.WriteByte('"')
 	return b.String()
+}
+
+func TestHookEventsCarryTheProcessChatAndTerminal(t *testing.T) {
+	env := map[string]string{"CROSSCHAT_CHAT": "c1", "TMUX": "/tmp/tmux-1/default,99,0", "TMUX_PANE": "%3"}
+	for _, row := range []struct {
+		kind               registry.Kind
+		wantChat, wantTerm string
+	}{
+		{registry.Start, "c1", "tmux:/tmp/tmux-1/default:%3"},
+		{registry.Prompt, "c1", "tmux:/tmp/tmux-1/default:%3"},
+		{registry.Stop, "", "tmux:/tmp/tmux-1/default:%3"},
+		{registry.End, "", "tmux:/tmp/tmux-1/default:%3"},
+	} {
+		e := registry.Event{Kind: row.kind}
+		fromProcess(&e, func(k string) string { return env[k] })
+		if e.ChatID != row.wantChat || e.Terminal != row.wantTerm {
+			t.Errorf("%s: chat %q terminal %q; want %q %q", row.kind, e.ChatID, e.Terminal, row.wantChat, row.wantTerm)
+		}
+	}
+	e := registry.Event{Kind: registry.Start}
+	fromProcess(&e, func(string) string { return "" })
+	if e.ChatID != "" || e.Terminal != "" {
+		t.Errorf("no environment: chat %q terminal %q; want none", e.ChatID, e.Terminal)
+	}
 }

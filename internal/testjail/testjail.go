@@ -34,9 +34,29 @@ func Run(m *testing.M) int {
 		"OPENCODE_CONFIG_DIR":          "",
 		"BASH_ENV":                     "",
 		"USER":                         "tester",
+		"CROSSCHAT_WORKER_BIN":         "/usr/bin/true", // a worker never re-runs the test binary
+		"CROSSCHAT_CHAT":               "",
+		"CROSSCHAT_SESSION":            "",
+		"CROSSCHAT_OFF":                "",
+		"CODEX_THREAD_ID":              "",
+		"TMUX":                         "",
+		"TMUX_PANE":                    "",
+		"PATH":                         filepath.Join(root, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
 	} {
 		if err := os.Setenv(name, value); err != nil {
 			fmt.Fprintln(os.Stderr, "testjail:", name, err)
+			return 1
+		}
+	}
+	// A test that reaches an engine binary by its bare name fails loudly
+	// instead of starting a real session.
+	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o700); err != nil {
+		fmt.Fprintln(os.Stderr, "testjail:", err)
+		return 1
+	}
+	for _, eng := range []string{"claude"} { // the doctor reads codex on PATH as installed
+		if err := WriteExecutable(filepath.Join(root, "bin", eng), []byte("#!/bin/sh\necho \"testjail: a test ran the real "+eng+" binary\" >&2\nexit 97\n"), 0o755); err != nil {
+			fmt.Fprintln(os.Stderr, "testjail:", err)
 			return 1
 		}
 	}

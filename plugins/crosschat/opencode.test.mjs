@@ -12,6 +12,7 @@ const SID = "ses_d675f771affeo06NNe1Y2MB2V1";
 const SPECS = [
   { name: "ls", description: "List chats.", input_schema: { type: "object", properties: { all: { type: "boolean", description: "Also ended." }, engine: { type: "string", enum: ["claude", "codex", "opencode"] } } } },
   { name: "call", description: "Send a message.", input_schema: { type: "object", properties: { to: { type: "string", description: "Receiver." }, wait: { type: "integer", minimum: 0, maximum: 600 } }, required: ["to"] } },
+  { name: "new", description: "Start a chat.", input_schema: { type: "object", properties: { argv: { type: "array", items: { type: "string" }, minItems: 1, description: "Engine arguments." }, env: { type: "object", additionalProperties: { type: "string" } } } } },
   { name: "whoami", description: "Who am I.", input_schema: { type: "object", properties: {} } },
 ];
 
@@ -31,6 +32,7 @@ process.stdin.on("data", (d) => {
       log({ argv, line });
       if (line.op === "prompt" && line.text === "trigger") process.stdout.write(JSON.stringify({ op: "inject", id: 7, session: line.session, text: "mail" }) + "\\n");
       if (line.op === "prompt" && line.text === "trigger-fail") process.stdout.write(JSON.stringify({ op: "inject", id: 8, session: line.session, text: "boom" }) + "\\n");
+      if (line.op === "prompt" && line.text.startsWith("emit:")) process.stdout.write(line.text.slice(5) + "\\n");
       if (line.op === "prompt" && line.text === "trigger-refused") process.stdout.write(JSON.stringify({ op: "inject", id: 9, session: line.session, text: "refused" }) + "\\n");
     }
   }
@@ -49,7 +51,8 @@ const FAKE_ZOD = `
 const mk = (type, o = {}) => ({ type, ...o,
   describe: (desc) => mk(type, { ...o, desc }), optional: () => mk(type, { ...o, opt: true }),
   int: () => mk(type, { ...o, isInt: true }), min: (lo) => mk(type, { ...o, lo }), max: (hi) => mk(type, { ...o, hi }) });
-exports.z = { string: () => mk("string"), boolean: () => mk("boolean"), number: () => mk("number"), enum: (values) => mk("enum", { values }) };
+exports.z = { string: () => mk("string"), boolean: () => mk("boolean"), number: () => mk("number"), enum: (values) => mk("enum", { values }),
+  array: (item) => mk("array", { item }), record: (key, value) => mk("record", { key, value }) };
 `;
 
 let dir, logFile, plugin;
@@ -88,10 +91,13 @@ async function waitFor(what, cond) {
 const reset = () => fs.rmSync(logFile, { force: true });
 
 function fakeClient(over = {}) {
-  const calls = { promptAsync: [], messages: [] };
+  const calls = { promptAsync: [], messages: [], abort: [], update: [], publish: [] };
   return {
     calls,
+    tui: { publish: async (a) => void calls.publish.push(a) },
     session: {
+      abort: async (a) => void calls.abort.push(a),
+      update: async (a) => void calls.update.push(a),
       promptAsync: over.promptAsync || (async (a) => void calls.promptAsync.push(a)),
       messages: async (a) => {
         calls.messages.push(a);
@@ -162,7 +168,7 @@ test("an inject line is answered by promptAsync and an ack, a refused one by a f
 test("the tools come from tool --list and run the tool entry with the caller", async () => {
   reset();
   const hooks = await load({ client: fakeClient() });
-  assert.deepEqual(Object.keys(hooks.tool), ["crosschat_ls", "crosschat_call", "crosschat_whoami"]);
+  assert.deepEqual(Object.keys(hooks.tool), ["crosschat_ls", "crosschat_call", "crosschat_new", "crosschat_whoami"]);
   assert.equal(hooks.tool.crosschat_call.description, "Send a message.");
   const { args } = hooks.tool.crosschat_call;
   assert.equal(args.to.type, "string");
@@ -171,6 +177,9 @@ test("the tools come from tool --list and run the tool entry with the caller", a
   assert.deepEqual([args.wait.type, args.wait.isInt, args.wait.lo, args.wait.hi, args.wait.opt], ["number", true, 0, 600, true]);
   assert.deepEqual(hooks.tool.crosschat_ls.args.engine.values, ["claude", "codex", "opencode"]);
   assert.equal(hooks.tool.crosschat_ls.args.all.opt, true);
+  const { argv, env } = hooks.tool.crosschat_new.args;
+  assert.deepEqual([argv.type, argv.item.type, argv.lo, argv.desc, argv.opt], ["array", "string", 1, "Engine arguments.", true]);
+  assert.deepEqual([env.type, env.key.type, env.value.type, env.opt], ["record", "string", "string", true]);
   const out = await hooks.tool.crosschat_call.execute({ to: "a", message: "m" }, { sessionID: SID });
   assert.equal(out, `ran call --engine opencode --caller ${SID} stdin={"to":"a","message":"m"}`);
   await assert.rejects(hooks.tool.crosschat_whoami.execute({}, { sessionID: SID }), { message: "crosschat: no chat recorded for this session" });
@@ -207,4 +216,173 @@ test("a client without promptAsync leaves the plugin off", async () => {
   reset();
   assert.deepEqual(await load({ client: { session: {} } }), {});
   assert.deepEqual(fakeLines(), []);
+});
+
+const emit = (hooks, line) => hooks["chat.message"](fixture("chat.message.json").inp, { parts: [{ type: "text", text: "emit:" + JSON.stringify({ session: SID, ...line }) }] });
+const acks = () => watchLines().filter((l) => l.op === "ack").sort((a, b) => a.id - b.id); // lines are answered concurrently
+
+test("an inject line carries the chat's model and variant, is sent once more untuned when the server refuses that, and never after a thrown failure", async () => {
+  reset();
+  const client = fakeClient({
+    promptAsync: async (a) => {
+      client.calls.promptAsync.push(a);
+      if (a.body.model?.modelID === "bad") return { error: "unknown model" };
+      if (a.body.model?.modelID === "lost") throw new Error("socket hang up");
+    },
+  });
+  const hooks = await load({ client });
+  await emit(hooks, { op: "inject", id: 1, text: "mail", model: "anthropic/claude-x", variant: "high" });
+  await emit(hooks, { op: "inject", id: 2, text: "mail2", model: "p/bad", variant: "low" });
+  await emit(hooks, { op: "inject", id: 3, text: "mail3" });
+  await emit(hooks, { op: "inject", id: 4, text: "mail4", model: "p/lost" });
+  await waitFor("four acks", () => acks().length === 4);
+  // the lines are handled concurrently: compare by text, the tuned try before its untuned retry
+  const sent = client.calls.promptAsync.map((a) => a.body).sort((x, y) => (x.parts[0].text + (x.model ? "~" : "")).localeCompare(y.parts[0].text + (y.model ? "~" : "")));
+  assert.deepEqual(sent, [
+    { parts: [{ type: "text", text: "mail" }], model: { providerID: "anthropic", modelID: "claude-x" }, variant: "high" },
+    { parts: [{ type: "text", text: "mail2" }] },
+    { parts: [{ type: "text", text: "mail2" }], model: { providerID: "p", modelID: "bad" }, variant: "low" },
+    { parts: [{ type: "text", text: "mail3" }] },
+    { parts: [{ type: "text", text: "mail4" }], model: { providerID: "p", modelID: "lost" } },
+  ]);
+  assert.deepEqual(acks(), [{ op: "ack", id: 1, ok: true }, { op: "ack", id: 2, ok: true }, { op: "ack", id: 3, ok: true }, { op: "ack", id: 4, ok: false, error: "socket hang up" }]);
+  await hooks.dispose();
+});
+
+test("do lines run the client's own calls and are acked, interrupt only once the session is idle", async () => {
+  reset();
+  const client = fakeClient();
+  const hooks = await load({ client });
+  // a session whose status never reached the plugin may be busy: it is aborted
+  await emit(hooks, { op: "do", id: 0, kind: "interrupt" });
+  await waitFor("ack of the interrupt of a session of unknown status", () => acks().length === 1);
+  assert.deepEqual(client.calls.abort, [{ path: { id: SID } }]);
+  client.calls.abort.length = 0;
+  reset();
+  await hooks.event({ event: { type: "session.status", properties: { sessionID: SID, status: { type: "idle" } } } });
+  await emit(hooks, { op: "do", id: 1, kind: "interrupt" });
+  await waitFor("ack of the interrupt of an idle session", () => acks().length === 1);
+  assert.deepEqual(client.calls.abort, []);
+  await hooks.event({ event: { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } } });
+  await emit(hooks, { op: "do", id: 2, kind: "interrupt" });
+  await waitFor("abort", () => client.calls.abort.length === 1);
+  assert.equal(acks().length, 1, "acked before the session went idle");
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID: SID } } });
+  await waitFor("ack of the interrupt", () => acks().length === 2);
+  await emit(hooks, { op: "do", id: 3, kind: "rename", arg: "Plan" });
+  await emit(hooks, { op: "do", id: 4, kind: "select" });
+  await emit(hooks, { op: "do", id: 5, kind: "bogus" });
+  await emit(hooks, { op: "do", id: 6, kind: "stop" });
+  await waitFor("six acks", () => acks().length === 6);
+  assert.deepEqual(acks(), [
+    { op: "ack", id: 1, ok: true },
+    { op: "ack", id: 2, ok: true },
+    { op: "ack", id: 3, ok: true },
+    { op: "ack", id: 4, ok: true },
+    { op: "ack", id: 5, ok: false, error: 'unknown op kind "bogus"' },
+    { op: "ack", id: 6, ok: true },
+  ]);
+  assert.deepEqual(client.calls.abort, [{ path: { id: SID } }]);
+  assert.deepEqual(client.calls.update, [{ path: { id: SID }, body: { title: "Plan" } }]);
+  await waitFor("app.exit", () => client.calls.publish.length === 2);
+  assert.deepEqual(client.calls.publish, [
+    { body: { type: "tui.session.select", properties: { sessionID: SID } } },
+    { body: { type: "tui.command.execute", properties: { command: "app.exit" } } },
+  ]);
+  await hooks.dispose();
+});
+
+test("a permission or question the session waits on is a waiting line, its answer the end of it, a sub-agent's none", async () => {
+  reset();
+  const hooks = await load({ client: fakeClient() });
+  await hooks.event({ event: { type: "session.created", properties: { info: { id: "ses_child", parentID: SID, directory: "/w", title: "sub" } } } });
+  for (const [type, sessionID] of [["permission.asked", SID], ["permission.replied", SID], ["question.asked", SID], ["question.rejected", SID], ["question.asked", "ses_child"], ["question.replied", SID]]) {
+    await hooks.event({ event: { type, properties: { sessionID } } });
+  }
+  await waitFor("five waiting lines", () => watchLines().length === 5);
+  await hooks.dispose();
+  assert.deepEqual(watchLines(), [
+    { op: "waiting", session: SID, for: "permission" },
+    { op: "waiting", session: SID, for: "" },
+    { op: "waiting", session: SID, for: "question" },
+    { op: "waiting", session: SID, for: "" },
+    { op: "waiting", session: SID, for: "" },
+  ]);
+});
+
+test("the shell of a session knows it, the first lines of a crosschat-made process bind its chat once, CROSSCHAT_OFF stops it all", async () => {
+  reset();
+  process.env.CROSSCHAT_CHAT = "chat-1";
+  const hooks = await load({ client: fakeClient() });
+  delete process.env.CROSSCHAT_CHAT;
+  await hooks.event({ event: { type: "session.created", properties: { info: { id: "ses_child", parentID: SID, directory: "/w", title: "sub" } } } });
+  const env = {};
+  await hooks["shell.env"]({ sessionID: SID }, { env });
+  const childEnv = {};
+  await hooks["shell.env"]({ sessionID: "ses_child" }, { env: childEnv });
+  await hooks["shell.env"]({}, { env: childEnv });
+  assert.deepEqual([env, childEnv], [{ CROSSCHAT_SESSION: SID }, {}]);
+  await hooks.event({ event: fixture("session.created.json") });
+  await hooks["chat.message"](fixture("chat.message.json").inp, { parts: [{ type: "text", text: "say" }] });
+  await waitFor("start and prompt lines", () => watchLines().length === 2);
+  await hooks.dispose();
+  assert.deepEqual(watchLines().map((l) => [l.op, l.chat]), [["start", "chat-1"], ["prompt", undefined]]);
+  reset();
+  process.env.CROSSCHAT_OFF = "1";
+  try {
+    assert.deepEqual(await load({ client: fakeClient() }), {});
+  } finally {
+    delete process.env.CROSSCHAT_OFF;
+  }
+  assert.deepEqual(fakeLines(), []);
+});
+
+test("the config hook registers each commands/*.md as a crosschat-{name} command with its body as template", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "crosschat-oc-cmd-"));
+  try {
+    fs.mkdirSync(path.join(home, "commands"));
+    fs.writeFileSync(path.join(home, "commands", "branch.md"), '---\ndescription: "Forks this chat."\nargument-hint: "[x]"\n---\n\n# Branch\n\nArguments: $ARGUMENTS\n\n"${CLAUDE_PLUGIN_ROOT}/libexec/crosschat" branch\n');
+    fs.writeFileSync(path.join(home, "commands", "plain.md"), "no frontmatter\n");
+    fs.copyFileSync(fileURLToPath(new URL("./opencode.js", import.meta.url)), path.join(home, "opencode.js"));
+    const { CrosschatPlugin } = await import(path.join(home, "opencode.js"));
+    const hooks = await CrosschatPlugin({ client: fakeClient() });
+    const cfg = { command: { mine: { template: "keep" } } };
+    await hooks.config(cfg);
+    await hooks.dispose();
+    assert.deepEqual(cfg.command, { "crosschat-branch": { template: `# Branch\n\nArguments: $ARGUMENTS\n\n"${path.join(fs.realpathSync(home), "libexec", "crosschat")}" branch`, description: "Forks this chat." }, mine: { template: "keep" } });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  // the commands this repository ships: every file becomes a command with a description and a template
+  const shipped = fs.readdirSync(fileURLToPath(new URL("./commands/", import.meta.url))).filter((f) => f.endsWith(".md"));
+  assert.notEqual(shipped.length, 0);
+  const hooks = await load({ client: fakeClient() });
+  const cfg = {};
+  await hooks.config(cfg);
+  assert.deepEqual(Object.keys(cfg.command).sort(), shipped.map((f) => "crosschat-" + f.slice(0, -3)).sort());
+  for (const c of Object.values(cfg.command)) assert.ok(c.description && c.template.includes("$ARGUMENTS") && !c.template.includes("CLAUDE_PLUGIN_ROOT"), JSON.stringify(c));
+  await hooks.dispose();
+});
+
+test("a process crosschat opened on a session starts it at once, one that forks it or no crosschat chat does not", async () => {
+  const argv = process.argv;
+  const startsFor = async (args, chat) => {
+    reset();
+    process.argv = [...argv, ...args];
+    if (chat) process.env.CROSSCHAT_CHAT = chat;
+    try {
+      const hooks = await load({ client: fakeClient() });
+      await hooks["chat.message"](fixture("chat.message.json").inp, { parts: [{ type: "text", text: "say" }] });
+      await waitFor("the prompt line", () => watchLines().some((l) => l.op === "prompt"));
+      await hooks.dispose();
+      return watchLines().map((l) => [l.op, l.session, l.chat]);
+    } finally {
+      process.argv = argv;
+      delete process.env.CROSSCHAT_CHAT;
+    }
+  };
+  assert.deepEqual(await startsFor(["-s", "ses_resumed"], "c1"), [["start", "ses_resumed", "c1"], ["prompt", SID, undefined]]);
+  assert.deepEqual(await startsFor(["--session=ses_resumed"], "c1"), [["start", "ses_resumed", "c1"], ["prompt", SID, undefined]]);
+  assert.deepEqual(await startsFor(["-s", "ses_resumed", "--fork"], "c1"), [["prompt", SID, "c1"]]);
+  assert.deepEqual(await startsFor(["-s", "ses_resumed"], ""), [["prompt", SID, undefined]]);
 });

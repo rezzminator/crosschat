@@ -36,6 +36,14 @@ func TestOpencodeLineMapsEachPluginLine(t *testing.T) {
 		}), true},
 		{"title named", `{"op":"title","session":"` + sid + `","title":"Greeting"}`, with(func(e *registry.Event) { e.Kind, e.Name, e.NameSource = registry.Refresh, "Greeting", "engine" }), true},
 		{"end", `{"op":"end","session":"` + sid + `","reason":"deleted"}`, with(func(e *registry.Event) { e.Kind, e.Source = registry.End, "deleted" }), true},
+		{"start bound", `{"op":"start","session":"` + sid + `","directory":"/work/demo","chat":"c-1"}`, with(func(e *registry.Event) {
+			e.Kind, e.Source, e.Directory, e.ChatID = registry.Start, "startup", "/work/demo", "c-1"
+		}), true},
+		{"prompt bound", `{"op":"prompt","session":"` + sid + `","text":"hi","chat":"c-1"}`, with(func(e *registry.Event) { e.Kind, e.Prompt, e.ChatID = registry.Prompt, "hi", "c-1" }), true},
+		{"waiting permission", `{"op":"waiting","session":"` + sid + `","for":"permission"}`, with(func(e *registry.Event) {
+			e.Kind, e.State, e.WaitingFor = registry.Refresh, registry.StateWaiting, "permission"
+		}), true},
+		{"waiting answered", `{"op":"waiting","session":"` + sid + `","for":""}`, with(func(e *registry.Event) { e.Kind, e.State = registry.Refresh, registry.StateBusy }), true},
 		{"ack", `{"op":"ack","id":3,"ok":true}`, registry.Event{}, false},
 	} {
 		got, record, err := opencodeLine([]byte(tc.line), host)
@@ -87,6 +95,17 @@ func TestLineRecordsAnOpencodeSessionThroughTheDoor(t *testing.T) {
 	}
 	if o, found, err := reg.BySession(ctx, "opencode", "ses_other"); err != nil || !found || o.State != registry.StateBusy {
 		t.Fatalf("adopted chat = %+v, %v, %v; want busy", o, found, err)
+	}
+	for _, tc := range []struct{ line, state, waitingFor string }{
+		{`{"op":"waiting","session":"ses_other","for":"question"}`, registry.StateWaiting, "question"},
+		{`{"op":"waiting","session":"ses_other","for":""}`, registry.StateBusy, ""},
+	} {
+		if err := Line(ctx, reg, "opencode", host, []byte(tc.line)); err != nil {
+			t.Fatal(err)
+		}
+		if o, _, _ := reg.BySession(ctx, "opencode", "ses_other"); o.State != tc.state || o.WaitingFor != tc.waitingFor {
+			t.Fatalf("after %s chat = %s/%q; want %s/%q", tc.line, o.State, o.WaitingFor, tc.state, tc.waitingFor)
+		}
 	}
 	if err := Line(ctx, reg, "opencode", host, []byte(`{"op":"end","session":"`+sid+`","reason":"deleted"}`)); err != nil {
 		t.Fatal(err)

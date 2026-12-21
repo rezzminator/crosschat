@@ -3,6 +3,7 @@ package registry
 import (
 	"database/sql"
 	"path/filepath"
+	"strings"
 )
 
 // Chat is one row of the chat table: a main session of an engine, which keeps
@@ -32,7 +33,35 @@ type Chat struct {
 	UpdatedAt      int64  `json:"updated_at"`
 	EndedAt        int64  `json:"ended_at"`
 	EndReason      string `json:"end_reason"`
+	Hosting        string `json:"hosting"`  // pane | headless
+	Terminal       string `json:"terminal"` // a terminal.Ref, "" unknown
+	// Launch is the JSON launch.Spec; it may hold secrets in its environment,
+	// so it is never printed or logged.
+	Launch      string `json:"-"`
+	ParentChat  string `json:"parent_chat"`
+	Space       string `json:"space"`
+	WaitingFor  string `json:"waiting_for"`
+	LastError   string `json:"last_error"`
+	LastErrorAt int64  `json:"last_error_at"`
+	KillAt      int64  `json:"kill_at"` // a pending kill, 0 none
+	RunnerPID   int    `json:"runner_pid"`
+	RunnerStart string `json:"runner_start"`
 }
+
+// Hostings of a chat.
+const (
+	HostingPane     = "pane"
+	HostingHeadless = "headless"
+)
+
+// PendingSession is the session id of a chat crosschat minted before its
+// engine named a session.
+func PendingSession(chatID string) string { return pendingPrefix + chatID }
+
+const pendingPrefix = "pending:"
+
+// Pending reports whether the chat's engine has not named its session yet.
+func (c Chat) Pending() bool { return strings.HasPrefix(c.SessionID, pendingPrefix) }
 
 // States of a chat.
 const (
@@ -67,13 +96,13 @@ func (c Chat) LastActivity() int64 {
 	return max(c.BornAt, c.LastPromptAt, c.LastAnswerAt, c.EndedAt)
 }
 
-const chatColumns = `chat_id, engine, session_id, home, name, name_source, directory, transcript_path, model, effort, origin, host_pid, host_start, wake, state, prompt_count, last_prompt, last_prompt_at, last_answer, last_answer_at, born_at, updated_at, ended_at, end_reason`
+const chatColumns = `chat_id, engine, session_id, home, name, name_source, directory, transcript_path, model, effort, origin, host_pid, host_start, wake, state, prompt_count, last_prompt, last_prompt_at, last_answer, last_answer_at, born_at, updated_at, ended_at, end_reason, hosting, terminal, launch, parent_chat, space, waiting_for, last_error, last_error_at, kill_at, runner_pid, runner_start`
 
 type scanner interface{ Scan(...any) error }
 
 func scanChat(row scanner) (Chat, error) {
 	var c Chat
-	err := row.Scan(&c.ChatID, &c.Engine, &c.SessionID, &c.Home, &c.Name, &c.NameSource, &c.Directory, &c.TranscriptPath, &c.Model, &c.Effort, &c.Origin, &c.HostPID, &c.HostStart, &c.Wake, &c.State, &c.PromptCount, &c.LastPrompt, &c.LastPromptAt, &c.LastAnswer, &c.LastAnswerAt, &c.BornAt, &c.UpdatedAt, &c.EndedAt, &c.EndReason)
+	err := row.Scan(&c.ChatID, &c.Engine, &c.SessionID, &c.Home, &c.Name, &c.NameSource, &c.Directory, &c.TranscriptPath, &c.Model, &c.Effort, &c.Origin, &c.HostPID, &c.HostStart, &c.Wake, &c.State, &c.PromptCount, &c.LastPrompt, &c.LastPromptAt, &c.LastAnswer, &c.LastAnswerAt, &c.BornAt, &c.UpdatedAt, &c.EndedAt, &c.EndReason, &c.Hosting, &c.Terminal, &c.Launch, &c.ParentChat, &c.Space, &c.WaitingFor, &c.LastError, &c.LastErrorAt, &c.KillAt, &c.RunnerPID, &c.RunnerStart)
 	return c, err
 }
 

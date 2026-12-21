@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,10 +15,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/launch"
+	"github.com/rezzminator/crosschat/internal/paths"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // Claude is Claude Code: one session per process, each running process
@@ -27,8 +34,9 @@ type ClaudeSession struct {
 	SessionID           string `json:"sessionId"`
 	Name                string `json:"name"`
 	NameSource          string `json:"nameSource"` // derived | auto | user
-	Status              string `json:"status"`     // idle | busy
+	Status              string `json:"status"`     // idle | busy | waiting
 	MessagingSocketPath string `json:"messagingSocketPath"`
+	WaitingFor          string `json:"waitingFor"`
 }
 
 // wakeTimeout bounds one socket write.
@@ -110,14 +118,17 @@ func (Claude) Refresh(ctx context.Context, c registry.Chat) (registry.Event, err
 	if name != "" && (name != c.Name || source != c.NameSource) {
 		e.Name, e.NameSource = name, source
 	}
-	if s.Status == registry.StateIdle || s.Status == registry.StateBusy {
+	if s.Status == registry.StateIdle || s.Status == registry.StateBusy || s.Status == registry.StateWaiting {
 		e.State = s.Status
+	}
+	if e.State == registry.StateWaiting {
+		e.WaitingFor = s.WaitingFor
 	}
 	if s.SessionID != "" && s.SessionID != c.SessionID {
 		e.Kind, e.SessionID, e.Source, e.State = registry.Start, s.SessionID, "clear", ""
 		return e, nil
 	}
-	if e.Name == "" && (e.State == "" || e.State == c.State) && (e.Wake == "" || e.Wake == c.Wake) {
+	if e.Name == "" && (e.State == "" || e.State == c.State) && (e.Wake == "" || e.Wake == c.Wake) && e.WaitingFor == c.WaitingFor {
 		return registry.Event{}, nil
 	}
 	return e, nil
@@ -128,38 +139,44 @@ func (Claude) Refresh(ctx context.Context, c registry.Chat) (registry.Event, err
 // complete write is the delivery. It must run in the receiver's own MCP
 // child; a frame from another process waits behind a dialog.
 func (Claude) Wake(ctx context.Context, c registry.Chat, text string) error {
+	return claudeSend(ctx, c, "wake", text)
+}
+
+// claudeSend is the one writer of a frame to a chat's messaging socket; what
+// names the caller in its errors.
+func claudeSend(ctx context.Context, c registry.Chat, what, text string) error {
 	socket := c.Wake
 	if socket == "" {
 		socket = os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")
 	}
 	if socket == "" {
-		return fmt.Errorf("claude wake of chat %s: no messaging socket recorded", c.ChatID)
+		return fmt.Errorf("claude %s of chat %s: no messaging socket recorded", what, c.ChatID)
 	}
 	frame, err := json.Marshal(map[string]any{"type": "user", "message": map[string]any{"role": "user", "content": text}})
 	if err != nil {
-		return fmt.Errorf("claude wake of chat %s: %w", c.ChatID, err)
+		return fmt.Errorf("claude %s of chat %s: %w", what, c.ChatID, err)
 	}
 	ctx, cancel := context.WithTimeout(ctx, wakeTimeout)
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
 	if err != nil {
-		return fmt.Errorf("claude wake of chat %s: %w", c.ChatID, err)
+		return fmt.Errorf("claude %s of chat %s: %w", what, c.ChatID, err)
 	}
 	defer conn.Close()
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := conn.SetWriteDeadline(deadline); err != nil {
-			return fmt.Errorf("claude wake of chat %s: %w", c.ChatID, err)
+			return fmt.Errorf("claude %s of chat %s: %w", what, c.ChatID, err)
 		}
 	}
 	if _, err := conn.Write(append(frame, '\n')); err != nil {
-		return fmt.Errorf("claude wake of chat %s: write %s: %w", c.ChatID, socket, err)
+		return fmt.Errorf("claude %s of chat %s: write %s: %w", what, c.ChatID, socket, err)
 	}
 	// Claude Code verifies the sender's pid on the open connection; a frame
 	// whose sender already hung up arrives "from an unidentified session" and
 	// a bypass-mode receiver holds it behind a dialog. Stay connected until
 	// Claude Code closes or wakeLinger passes; it never sends a byte.
 	if err := conn.SetReadDeadline(time.Now().Add(wakeLinger)); err != nil {
-		return fmt.Errorf("claude wake of chat %s: %w", c.ChatID, err)
+		return fmt.Errorf("claude %s of chat %s: %w", what, c.ChatID, err)
 	}
 	_, _ = io.Copy(io.Discard, conn) // ends on EOF or the deadline; neither is a delivery failure
 	return nil
@@ -223,4 +240,317 @@ func (Claude) RunningSessions(home string) ([]string, error) {
 		out = append(out, s.SessionID)
 	}
 	return out, nil
+}
+
+// HomeVar is the variable naming a Claude Code home.
+func (Claude) HomeVar() string { return "CLAUDE_CONFIG_DIR" }
+
+// claudeTuning is the model and effort flags of a chat.
+func claudeTuning(c registry.Chat) []string {
+	var out []string
+	if c.Model != "" {
+		out = append(out, "--model", c.Model)
+	}
+	if c.Effort != "" {
+		out = append(out, "--effort", c.Effort)
+	}
+	return out
+}
+
+// claudeSession is the flags naming c's session: a new one (the chat id is a
+// UUID, so it is the session id) while pending, else that session resumed.
+func claudeSession(c registry.Chat) []string {
+	if !c.Pending() {
+		return []string{"--resume", c.SessionID}
+	}
+	out := []string{"--session-id", c.ChatID}
+	if c.Name != "" {
+		out = append(out, "-n", c.Name)
+	}
+	return out
+}
+
+// claudeArgv is {bin} {crosschat's flags} {tuning} {the caller's args} and
+// the text after "--", so a text starting with "-" or following a variadic
+// flag (--add-dir) is still the prompt.
+func claudeArgv(s launch.Spec, own []string, c registry.Chat, text string) []string {
+	argv := append([]string{s.BinOr("claude")}, own...)
+	argv = append(argv, claudeTuning(c)...)
+	argv = append(argv, s.Args...)
+	if text != "" {
+		argv = append(argv, "--", text)
+	}
+	return argv
+}
+
+// Interactive is `claude --session-id {chat id} [-n NAME]` for a pending chat,
+// else `claude --resume {session}`; the prompt opens a pending chat's first turn.
+func (Claude) Interactive(c registry.Chat, s launch.Spec, prompt string) (terminal.Command, error) {
+	return terminal.Command{Argv: claudeArgv(s, claudeSession(c), c, prompt)}, nil
+}
+
+// Turn is `claude -p --output-format json {session} ... -- TEXT`.
+func (Claude) Turn(c registry.Chat, s launch.Spec, text string) (terminal.Command, error) {
+	if text == "" {
+		return terminal.Command{}, errors.New("claude turn: no text")
+	}
+	return terminal.Command{Argv: claudeArgv(s, append([]string{"-p", "--output-format", "json"}, claudeSession(c)...), c, text)}, nil
+}
+
+// claudeResult is the JSON `claude -p --output-format json` prints.
+type claudeResult struct {
+	Result    string `json:"result"`
+	SessionID string `json:"session_id"`
+	IsError   bool   `json:"is_error"`
+	Subtype   string `json:"subtype"`
+}
+
+// TurnResult reads the result JSON: its session, its answer, and the answer
+// as the turn's error when is_error is set.
+func (Claude) TurnResult(stdout []byte) (sessionID, answer, turnError string, err error) {
+	var r claudeResult
+	if err := json.Unmarshal(bytes.TrimSpace(stdout), &r); err != nil {
+		return "", "", "", fmt.Errorf("claude turn result: %w", err)
+	}
+	if r.IsError {
+		why := r.Result
+		if why == "" {
+			why = r.Subtype
+		}
+		if why == "" {
+			why = "the turn ended in an error"
+		}
+		return r.SessionID, "", why, nil
+	}
+	return r.SessionID, r.Result, "", nil
+}
+
+// Fork is `claude --resume {from} --fork-session --session-id {chat id}`, as
+// a headless turn on prompt when headless.
+func (Claude) Fork(from, c registry.Chat, s launch.Spec, headless bool, prompt string) (terminal.Command, error) {
+	if from.Pending() {
+		return terminal.Command{}, &ErrNoRoute{Engine: "claude", What: "fork " + from.ChatID, Why: "it has no session yet"}
+	}
+	own := []string{"--resume", from.SessionID, "--fork-session", "--session-id", c.ChatID}
+	if c.Name != "" {
+		own = append(own, "-n", c.Name)
+	}
+	if headless {
+		if prompt == "" {
+			return terminal.Command{}, errors.New("claude fork: a headless fork needs a prompt")
+		}
+		own = append([]string{"-p", "--output-format", "json"}, own...)
+	}
+	return terminal.Command{Argv: claudeArgv(s, own, c, prompt)}, nil
+}
+
+// claudeModuleMarker is the file the plugin's function-hook module
+// (hooks/claude-module.mjs) writes at session start in the state directory:
+// claude-module/socket-{the messaging socket's base name}, holding the socket's
+// path. One written since the host started says the module runs in the
+// process behind that socket. (An environment variable set at session start
+// does not reach an MCP child started beside it: run live.)
+func claudeModuleMarker(state, socket string) string {
+	return filepath.Join(state, "claude-module", "socket-"+filepath.Base(socket))
+}
+
+// claudeModuleLoaded reports whether the module's marker for socket was
+// written by the process that started at hostStart (seconds, as proc
+// records it; "" skips the age check).
+func claudeModuleLoaded(state, socket, hostStart string) bool {
+	if socket == "" {
+		return false
+	}
+	path := claudeModuleMarker(state, socket)
+	raw, err := os.ReadFile(path)
+	if err != nil || string(raw) != socket {
+		return false
+	}
+	if hostStart == "" {
+		return true
+	}
+	started, err := strconv.ParseFloat(hostStart, 64)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && float64(info.ModTime().UnixNano())/1e9 >= started
+}
+
+// claudeOpPrefix opens an op frame; the module consumes a delivery that is
+// this prefix and one JSON object on one line, and passes every other on.
+const claudeOpPrefix = "crosschat-op "
+
+// claudeAckWait bounds the wait for the module's answer; it stays under
+// registry.Ask's 10 s so an op's own error reaches the asker.
+var claudeAckWait = 7 * time.Second
+
+// claudeOp is an op frame's JSON: the op and the file the module answers in.
+type claudeOp struct {
+	Kind string `json:"kind"`
+	Arg  string `json:"arg"`
+	Ack  string `json:"ack"`
+}
+
+// claudeAck is the module's answer: "" done (or queued behind a running
+// turn), else why the op failed.
+type claudeAck struct {
+	Error *string `json:"error"`
+}
+
+// Perform runs interrupt, rename, retune and stop through the function-hook
+// module: an op frame on the chat's own messaging socket that the module's
+// session.receive consumes before it becomes a turn, answered in a file
+// under the state directory. Without the module (function hooks off) every
+// op has no route: SIGINT would end an interactive Claude Code process
+// rather than its turn (run live), so an interrupt falls back to Escape
+// through the chat's terminal and the rest to their callers' fallbacks.
+func (Claude) Perform(ctx context.Context, c registry.Chat, kind, arg string) error {
+	switch kind {
+	case "interrupt", "rename", "retune", "stop":
+	default:
+		return &ErrNoRoute{Engine: "claude", What: "perform " + kind, Why: "no in-process route"}
+	}
+	state, err := paths.StateDir()
+	if err != nil {
+		return err
+	}
+	socket := c.Wake
+	if socket == "" {
+		socket = os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")
+	}
+	if !claudeModuleLoaded(state, socket, c.HostStart) {
+		return &ErrNoRoute{Engine: "claude", What: "perform " + kind, Why: "the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"}
+	}
+	dir := filepath.Join(state, "claude-module")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("claude op %s of chat %s: %w", kind, c.ChatID, err)
+	}
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		return fmt.Errorf("claude op %s of chat %s: %w", kind, c.ChatID, err)
+	}
+	ack := filepath.Join(dir, hex.EncodeToString(nonce))
+	frame, err := json.Marshal(claudeOp{Kind: kind, Arg: arg, Ack: ack})
+	if err != nil {
+		return fmt.Errorf("claude op %s of chat %s: %w", kind, c.ChatID, err)
+	}
+	if err := claudeSend(ctx, c, "op "+kind, claudeOpPrefix+string(frame)); err != nil {
+		return err
+	}
+	return claudeAwaitAck(ctx, c, kind, ack)
+}
+
+// claudeAwaitAck waits up to claudeAckWait for the module's answer at ack,
+// read whole (a reader can find it part written), then removes it.
+func claudeAwaitAck(ctx context.Context, c registry.Chat, kind, ack string) error {
+	deadline := time.Now().Add(claudeAckWait)
+	for {
+		if raw, err := os.ReadFile(ack); err == nil {
+			var a claudeAck
+			if json.Unmarshal(raw, &a) == nil && a.Error != nil {
+				if err := os.Remove(ack); err != nil {
+					return fmt.Errorf("claude op %s of chat %s: %w", kind, c.ChatID, err)
+				}
+				if *a.Error != "" {
+					return fmt.Errorf("claude op %s of chat %s: %s", kind, c.ChatID, *a.Error)
+				}
+				return nil
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("claude op %s of chat %s: %w", kind, c.ChatID, err)
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("claude op %s of chat %s: the function-hook module did not answer in %s", kind, c.ChatID, claudeAckWait)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// claudeModuleOn reports whether c's running process runs the module, so an
+// op asked of it has a route; any failure to tell is no.
+func claudeModuleOn(c registry.Chat) bool {
+	state, err := paths.StateDir()
+	return err == nil && claudeModuleLoaded(state, c.Wake, c.HostStart)
+}
+
+// claudeAsk runs an op in a running pane chat's own process; any failure
+// (no module, no waker, the op refused) is no route, so the caller falls
+// back.
+func claudeAsk(ctx context.Context, c registry.Chat, kind, arg string) error {
+	if !c.Running() || c.Hosting != registry.HostingPane || c.HostPID == 0 {
+		return &ErrNoRoute{Engine: "claude", What: kind + " chat " + c.ChatID, Why: "it has no running screen"}
+	}
+	if !claudeModuleOn(c) {
+		return &ErrNoRoute{Engine: "claude", What: kind + " chat " + c.ChatID, Why: "the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"}
+	}
+	if err := ask(ctx, c.ChatID, kind, arg); err != nil {
+		return &ErrNoRoute{Engine: "claude", What: kind + " chat " + c.ChatID, Why: err.Error()}
+	}
+	return nil
+}
+
+// Interrupt aborts a running pane chat's turn through the module.
+func (Claude) Interrupt(ctx context.Context, c registry.Chat) error {
+	return claudeAsk(ctx, c, "interrupt", "")
+}
+
+// Retune runs /model and /effort in a running pane chat through the module;
+// without it the caller restarts the chat.
+func (Claude) Retune(ctx context.Context, c registry.Chat, model, effort string) error {
+	if model == "" && effort == "" {
+		return errors.New("claude retune: no model or effort")
+	}
+	for _, v := range []string{model, effort} {
+		if strings.ContainsAny(v, " \t\r\n") {
+			return fmt.Errorf("claude retune: %q is no model or effort name", v)
+		}
+	}
+	arg, err := json.Marshal(struct {
+		Model  string `json:"model,omitempty"`
+		Effort string `json:"effort,omitempty"`
+	}{model, effort})
+	if err != nil {
+		return fmt.Errorf("claude retune: %w", err)
+	}
+	return claudeAsk(ctx, c, "retune", string(arg))
+}
+
+// Stop runs /exit in a running pane chat through the module, else SIGTERM
+// to the host, checked by pid and start time; a headless chat has no
+// resident process.
+func (Claude) Stop(ctx context.Context, c registry.Chat) error {
+	if c.Hosting == registry.HostingHeadless || c.HostPID == 0 {
+		return nil
+	}
+	if err := claudeAsk(ctx, c, "stop", ""); err == nil {
+		return nil
+	}
+	return proc.Signal(c.HostPID, c.HostStart, syscall.SIGTERM)
+}
+
+// Rename writes the name into the session's own record: a running pane chat
+// runs /rename through the module; while no process holds the session (an
+// ended chat or an idle headless one), `claude -p --resume {session}
+// /rename NAME` (no model call).
+func (Claude) Rename(ctx context.Context, c registry.Chat, name string) error {
+	if c.Pending() {
+		return &ErrNoRoute{Engine: "claude", What: "rename", Why: "the chat has no session yet; its first session takes the name"}
+	}
+	if c.Running() && c.Hosting == registry.HostingPane && claudeModuleOn(c) {
+		return claudeAsk(ctx, c, "rename", name)
+	}
+	held := c.Running() && (c.Hosting != registry.HostingHeadless || c.State != registry.StateIdle || (c.RunnerPID != 0 && proc.Alive(c.RunnerPID, c.RunnerStart)))
+	if held {
+		return &ErrNoRoute{Engine: "claude", What: "rename a running session", Why: "only the running process can, and it has no outside route"}
+	}
+	s, err := launch.Decode(c.Launch)
+	if err != nil {
+		return err
+	}
+	return runQuiet(ctx, s, c, []string{s.BinOr("claude"), "-p", "--output-format", "json", "--resume", c.SessionID, "/rename " + name})
 }

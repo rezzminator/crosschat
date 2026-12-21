@@ -1,0 +1,126 @@
+package registry
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strconv"
+	"time"
+)
+
+// Schedule is one row of the schedule table: a message that fires at NextAt,
+// once (EveryMS 0) or every EveryMS.
+type Schedule struct {
+	ID        int64  `json:"schedule_id"`
+	ToChat    string `json:"to_chat"`
+	FromChat  string `json:"from_chat"`
+	Body      string `json:"body"`
+	NextAt    int64  `json:"next_at"`
+	EveryMS   int64  `json:"every_ms"`
+	CreatedAt int64  `json:"created_at"`
+}
+
+// ErrNoSchedule is returned for a schedule id the registry does not hold.
+var ErrNoSchedule = errors.New("no such schedule")
+
+const scheduleColumns = "schedule_id, to_chat, from_chat, body, next_at, every_ms, created_at"
+
+// AddSchedule stores a schedule and returns its id.
+func (r *Registry) AddSchedule(ctx context.Context, s Schedule) (int64, error) {
+	if s.Body == "" || len(s.Body) > MaxBody {
+		return 0, fmt.Errorf("schedule: the message is %d bytes; it must be 1 to %d", len(s.Body), MaxBody)
+	}
+	if s.EveryMS < 0 || s.NextAt <= 0 {
+		return 0, fmt.Errorf("schedule: next %d, every %d ms", s.NextAt, s.EveryMS)
+	}
+	res, err := r.db.ExecContext(ctx, "INSERT INTO schedule(to_chat, from_chat, body, next_at, every_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)", s.ToChat, s.FromChat, s.Body, s.NextAt, s.EveryMS, clock().UnixMilli())
+	if err != nil {
+		return 0, fmt.Errorf("add a schedule for chat %s: %w", s.ToChat, err)
+	}
+	return res.LastInsertId()
+}
+
+// Schedules lists every schedule, soonest first.
+func (r *Registry) Schedules(ctx context.Context) ([]Schedule, error) {
+	rows, err := r.db.QueryContext(ctx, "SELECT "+scheduleColumns+" FROM schedule ORDER BY next_at, schedule_id")
+	if err != nil {
+		return nil, fmt.Errorf("list schedules: %w", err)
+	}
+	out, err := scanSchedules(rows)
+	if err != nil {
+		return nil, fmt.Errorf("list schedules: %w", err)
+	}
+	return out, nil
+}
+
+// RemoveSchedule deletes one schedule.
+func (r *Registry) RemoveSchedule(ctx context.Context, id int64) error {
+	res, err := r.db.ExecContext(ctx, "DELETE FROM schedule WHERE schedule_id = ?", id)
+	if err != nil {
+		return fmt.Errorf("remove schedule %d: %w", id, err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return errors.Join(fmt.Errorf("remove schedule %d: %w", id, ErrNoSchedule), err)
+	}
+	return nil
+}
+
+// FireDue turns every schedule due at now into a message, in one transaction:
+// a once schedule is deleted, a repeating one moves to its first time after
+// now. It returns the chats that got mail, once each.
+func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error) {
+	ms := now.UnixMilli()
+	var chats []string
+	err := r.write(ctx, func(tx *sql.Tx) error {
+		rows, err := tx.QueryContext(ctx, "SELECT "+scheduleColumns+" FROM schedule WHERE next_at <= ? ORDER BY next_at, schedule_id", ms)
+		if err != nil {
+			return err
+		}
+		due, err := scanSchedules(rows)
+		if err != nil {
+			return err
+		}
+		seen := map[string]bool{}
+		for _, s := range due {
+			var from *Chat
+			if s.FromChat != "" {
+				from = &Chat{ChatID: s.FromChat}
+			}
+			if _, err := post(ctx, tx, Mail{To: Chat{ChatID: s.ToChat}, From: from, FromLabel: "schedule #" + strconv.FormatInt(s.ID, 10), Body: s.Body, ScheduleID: s.ID}, ms); err != nil {
+				return fmt.Errorf("fire schedule %d: %w", s.ID, err)
+			}
+			if s.EveryMS == 0 {
+				_, err = tx.ExecContext(ctx, "DELETE FROM schedule WHERE schedule_id = ?", s.ID)
+			} else {
+				next := s.NextAt + ((ms-s.NextAt)/s.EveryMS+1)*s.EveryMS
+				_, err = tx.ExecContext(ctx, "UPDATE schedule SET next_at = ? WHERE schedule_id = ?", next, s.ID)
+			}
+			if err != nil {
+				return fmt.Errorf("move schedule %d on: %w", s.ID, err)
+			}
+			if !seen[s.ToChat] {
+				seen[s.ToChat] = true
+				chats = append(chats, s.ToChat)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("fire due schedules: %w", err)
+	}
+	return chats, nil
+}
+
+func scanSchedules(rows *sql.Rows) ([]Schedule, error) {
+	defer rows.Close()
+	var out []Schedule
+	for rows.Next() {
+		var s Schedule
+		if err := rows.Scan(&s.ID, &s.ToChat, &s.FromChat, &s.Body, &s.NextAt, &s.EveryMS, &s.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}

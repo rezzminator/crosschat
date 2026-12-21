@@ -27,9 +27,11 @@ type claudeHookInput struct {
 		Level string `json:"level"`
 	} `json:"effort"`
 	AgentID string `json:"agent_id"`
+	Error   string `json:"error"`
 }
 
-// claudeHook maps SessionStart, UserPromptSubmit, Stop and SessionEnd. A
+// claudeHook maps SessionStart, UserPromptSubmit, Stop, StopFailure (a turn
+// that ended in an error) and SessionEnd. A
 // sub-agent's call (agent_id set) and the SessionEnd a /clear sends before
 // its SessionStart record nothing. The host's sessions file, when readable,
 // adds the socket and, for this session, the engine's name.
@@ -55,6 +57,11 @@ func claudeHook(input []byte, ancestors []proc.Process) (HookInput, error) {
 		e.Kind, e.Prompt, e.Directory, e.TranscriptPath = registry.Prompt, in.Prompt, in.Cwd, in.TranscriptPath
 	case "Stop":
 		e.Kind, e.Answer, e.Model, e.Effort = registry.Stop, in.LastAssistantMessage, in.Model, in.Effort.Level
+	case "StopFailure":
+		e.Kind, e.Error, e.Model = registry.Stop, in.Error, in.Model
+		if e.Error == "" {
+			e.Error = "the turn ended in an error"
+		}
 	case "SessionEnd":
 		if in.Reason == "clear" {
 			return HookInput{}, nil

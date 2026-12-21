@@ -23,6 +23,21 @@ type Message struct {
 	Attempts     int    `json:"attempts"`
 	DeliveredAt  int64  `json:"delivered_at"`
 	FailedReason string `json:"failed_reason"`
+	AfterID      int64  `json:"after_id"`    // delivered only once that message's turn settled
+	Interrupt    bool   `json:"interrupt"`   // stop the running turn before delivering
+	ScheduleID   int64  `json:"schedule_id"` // the schedule that fired it
+}
+
+// Mail is one message to store: Post's input.
+type Mail struct {
+	To           Chat
+	From         *Chat // nil when the sender is not a chat
+	FromLabel    string
+	Body         string
+	AwaitsAnswer bool
+	Interrupt    bool
+	AfterID      int64
+	ScheduleID   int64
 }
 
 // MaxBody bounds a message body.
@@ -38,25 +53,51 @@ const (
 	ByHook = "hook"
 )
 
-const messageColumns = "message_id, to_chat, from_chat, from_label, body, awaits_answer, created_at, claimed_at, claimed_by, attempts, delivered_at, failed_reason"
+const messageColumns = "message_id, to_chat, from_chat, from_label, body, awaits_answer, created_at, claimed_at, claimed_by, attempts, delivered_at, failed_reason, after_id, interrupt, schedule_id"
 
 // queryClaim claims every pending message of one chat in one statement, so two
-// claimers racing for a message never both get it.
-const queryClaim = "UPDATE message SET claimed_at = ?, claimed_by = ?, attempts = attempts + 1 WHERE to_chat = ? AND delivered_at = 0 AND claimed_at = 0 AND attempts < ? RETURNING " + messageColumns
+// claimers racing for a message never both get it. A row with an after_id
+// waits until that message was delivered and its chat finished a turn after
+// the delivery, with an answer or an error, and is idle again.
+var queryClaim = `UPDATE message SET claimed_at = ?, claimed_by = ?, attempts = attempts + 1
+WHERE to_chat = ? AND delivered_at = 0 AND claimed_at = 0 AND attempts < ? AND ` + afterSettled("message") + `
+RETURNING ` + messageColumns
+
+// afterSettled is the SQL condition that the message row m may go: it has no
+// after_id, or that message was delivered and its chat is idle again after a
+// turn that ended past the delivery.
+func afterSettled(m string) string {
+	return `(` + m + `.after_id = 0 OR EXISTS (SELECT 1 FROM message p JOIN chat c ON c.chat_id = p.to_chat
+  WHERE p.message_id = ` + m + `.after_id AND p.delivered_at > 0 AND max(c.last_answer_at, c.last_error_at) > p.delivered_at AND c.state = 'idle'))`
+}
 
 // Send stores a message to a chat; from is nil when the sender is not a chat.
 func (r *Registry) Send(ctx context.Context, to Chat, from *Chat, fromLabel, body string, awaitsAnswer bool) (int64, error) {
-	if len(body) > MaxBody {
-		return 0, fmt.Errorf("message is %d bytes; the limit is %d", len(body), MaxBody)
+	return r.Post(ctx, Mail{To: to, From: from, FromLabel: fromLabel, Body: body, AwaitsAnswer: awaitsAnswer})
+}
+
+// Post stores one message, the door every message row goes through.
+func (r *Registry) Post(ctx context.Context, m Mail) (int64, error) {
+	return post(ctx, r.db, m, clock().UnixMilli())
+}
+
+type execer interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+func post(ctx context.Context, db execer, m Mail, ms int64) (int64, error) {
+	to := m.To
+	if len(m.Body) > MaxBody {
+		return 0, fmt.Errorf("message is %d bytes; the limit is %d", len(m.Body), MaxBody)
 	}
-	if body == "" {
+	if m.Body == "" {
 		return 0, errors.New("message is empty")
 	}
 	fromChat := ""
-	if from != nil {
-		fromChat = from.ChatID
+	if m.From != nil {
+		fromChat = m.From.ChatID
 	}
-	result, err := r.db.ExecContext(ctx, "INSERT INTO message(to_chat, from_chat, from_label, body, awaits_answer, created_at) VALUES (?, ?, ?, ?, ?, ?)", to.ChatID, fromChat, fromLabel, body, awaitsAnswer, clock().UnixMilli())
+	result, err := db.ExecContext(ctx, "INSERT INTO message(to_chat, from_chat, from_label, body, awaits_answer, created_at, after_id, interrupt, schedule_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", to.ChatID, fromChat, m.FromLabel, m.Body, m.AwaitsAnswer, ms, m.AfterID, m.Interrupt, m.ScheduleID)
 	if err != nil {
 		return 0, fmt.Errorf("send to chat %s: %w", to.ChatID, err)
 	}
@@ -115,6 +156,25 @@ func (r *Registry) Release(ctx context.Context, id int64, reason string) error {
 	return nil
 }
 
+// HasInterrupt reports whether chatID holds an undelivered, unclaimed
+// message asking to interrupt its running turn.
+func (r *Registry) HasInterrupt(ctx context.Context, chatID string) (bool, error) {
+	var n int
+	if err := r.db.QueryRowContext(ctx, "SELECT count(*) FROM message WHERE to_chat = ? AND interrupt = 1 AND delivered_at = 0 AND claimed_at = 0", chatID).Scan(&n); err != nil {
+		return false, fmt.Errorf("read the interrupts of chat %s: %w", chatID, err)
+	}
+	return n > 0, nil
+}
+
+// Note stores reason on a message whatever its state: a delivery that went
+// through with a caveat (not interrupted: why).
+func (r *Registry) Note(ctx context.Context, id int64, reason string) error {
+	if _, err := r.db.ExecContext(ctx, "UPDATE message SET failed_reason = ? WHERE message_id = ?", reason, id); err != nil {
+		return fmt.Errorf("note on message %d: %w", id, err)
+	}
+	return nil
+}
+
 // Message reads one message.
 func (r *Registry) Message(ctx context.Context, id int64) (Message, error) {
 	rows, err := r.db.QueryContext(ctx, "SELECT "+messageColumns+" FROM message WHERE message_id = ?", id)
@@ -150,7 +210,7 @@ func scanMessages(rows *sql.Rows) ([]Message, error) {
 	var out []Message
 	for rows.Next() {
 		var m Message
-		if err := rows.Scan(&m.ID, &m.ToChat, &m.FromChat, &m.FromLabel, &m.Body, &m.AwaitsAnswer, &m.CreatedAt, &m.ClaimedAt, &m.ClaimedBy, &m.Attempts, &m.DeliveredAt, &m.FailedReason); err != nil {
+		if err := rows.Scan(&m.ID, &m.ToChat, &m.FromChat, &m.FromLabel, &m.Body, &m.AwaitsAnswer, &m.CreatedAt, &m.ClaimedAt, &m.ClaimedBy, &m.Attempts, &m.DeliveredAt, &m.FailedReason, &m.AfterID, &m.Interrupt, &m.ScheduleID); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

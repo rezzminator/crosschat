@@ -1,0 +1,447 @@
+package tools
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
+	"github.com/rezzminator/crosschat/internal/testjail"
+)
+
+// fakeTerminal is a terminal backend that records every call; its panes
+// are refs "fake:{n}".
+type fakeTerminal struct {
+	mu    sync.Mutex
+	calls []string
+	panes int
+	dead  bool // Alive answers false
+}
+
+func (f *fakeTerminal) log(format string, a ...any) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls = append(f.calls, fmt.Sprintf(format, a...))
+}
+
+func (f *fakeTerminal) took() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := f.calls
+	f.calls = nil
+	return out
+}
+
+func envLine(env map[string]string) string {
+	var kv []string
+	for k, v := range env {
+		kv = append(kv, k+"="+v)
+	}
+	sort.Strings(kv)
+	return strings.Join(kv, " ")
+}
+
+func (f *fakeTerminal) Name() string { return "fake" }
+func (f *fakeTerminal) Spawn(_ context.Context, cmd terminal.Command, title, space string) (terminal.Ref, error) {
+	f.mu.Lock()
+	f.panes++
+	ref := terminal.Ref(fmt.Sprintf("fake:%d", f.panes))
+	f.mu.Unlock()
+	f.log("spawn %s title=%s space=%s dir=%s env=[%s] %s", ref, title, space, cmd.Dir, envLine(cmd.Env), strings.Join(cmd.Argv, " "))
+	return ref, nil
+}
+func (f *fakeTerminal) Respawn(_ context.Context, ref terminal.Ref, cmd terminal.Command) error {
+	f.log("respawn %s env=[%s] %s", ref, envLine(cmd.Env), strings.Join(cmd.Argv, " "))
+	return nil
+}
+func (f *fakeTerminal) Capture(_ context.Context, ref terminal.Ref, tail int) (string, error) {
+	f.log("capture %s %d", ref, tail)
+	return "screen of " + string(ref), nil
+}
+func (f *fakeTerminal) Keys(_ context.Context, ref terminal.Ref, keys []string, literal bool, pause time.Duration) error {
+	f.log("keys %s %v literal=%v pause=%s", ref, keys, literal, pause)
+	return nil
+}
+func (f *fakeTerminal) Show(_ context.Context, ref, caller terminal.Ref) ([]string, error) {
+	f.log("show %s from %q", ref, caller)
+	return []string{"attach", string(ref)}, nil
+}
+func (f *fakeTerminal) Place(_ context.Context, ref terminal.Ref, space string) error {
+	f.log("place %s %q", ref, space)
+	return nil
+}
+func (f *fakeTerminal) Close(_ context.Context, ref terminal.Ref) error {
+	f.log("close %s", ref)
+	return nil
+}
+func (f *fakeTerminal) Alive(context.Context, terminal.Ref) bool { return !f.dead }
+
+// withFakes installs f as every terminal (nil f: none) and records each
+// worker start.
+func withFakes(t *testing.T, f *fakeTerminal) *[]string {
+	t.Helper()
+	var workers []string
+	oldFor, oldPick, oldHere, oldStart := terminalFor, terminalPick, terminalHere, startWorker
+	terminalFor = func(ref terminal.Ref) (terminal.Backend, error) {
+		if f == nil || !strings.HasPrefix(string(ref), "fake:") {
+			return nil, fmt.Errorf("%w: %q", terminal.ErrNoTerminal, string(ref))
+		}
+		return f, nil
+	}
+	terminalPick = func(name string) (terminal.Backend, error) {
+		if f == nil || name == "none" {
+			return nil, nil
+		}
+		return f, nil
+	}
+	terminalHere = func() terminal.Ref { return "fake:caller" }
+	startWorker = func(_ context.Context, kind string, args ...string) error {
+		workers = append(workers, kind+" "+strings.Join(args, " "))
+		return nil
+	}
+	t.Cleanup(func() { terminalFor, terminalPick, terminalHere, startWorker = oldFor, oldPick, oldHere, oldStart })
+	return &workers
+}
+
+// fakeClaude writes a claude binary that appends its argv and the chat it
+// runs for to {dir}/argv and prints result as its JSON result.
+func fakeClaude(t *testing.T, result string) (bin, argvFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	bin, argvFile = filepath.Join(dir, "claude"), filepath.Join(dir, "argv")
+	script := "#!/bin/sh\necho \"$CROSSCHAT_CHAT $*\" >> '" + argvFile + "'\ncat <<'EOF'\n" + result + "\nEOF\n"
+	if err := testjail.WriteExecutable(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin, argvFile
+}
+
+func byName(t *testing.T, reg *registry.Registry, name string) registry.Chat {
+	t.Helper()
+	cs, err := reg.ByName(context.Background(), name)
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("chat %q: %v, %v", name, cs, err)
+	}
+	return cs[0]
+}
+
+func expect(t *testing.T, what string, got, want any) {
+	t.Helper()
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("%s =\n%v\nwant\n%v", what, got, want)
+	}
+}
+
+func TestPaneChatStartsShowsTakesKeysAndStops(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx := context.Background()
+	term := &fakeTerminal{}
+	workers := withFakes(t, term)
+	dir := t.TempDir()
+
+	res, err := run(t, reg, nil, "new", `{"name":"w1","directory":"`+dir+`","model":"haiku","bin":"/opt/claude","prompt":"hi","space":"lab","env":{"K":"V"},"args":["--add-dir","/x"],"attach":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w1 := byName(t, reg, "w1")
+	expect(t, "new", res.Text, `started "w1" (`+w1.ChatID+`) in fake:1`)
+	expect(t, "new terminal calls", term.took(), []string{
+		"spawn fake:1 title=w1 space=lab dir=" + dir + " env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + w1.ChatID + " CROSSCHAT_SESSION= K=V] /opt/claude --session-id " + w1.ChatID + " -n w1 --model haiku --add-dir /x -- hi",
+		`show fake:1 from "fake:caller"`,
+	})
+	expect(t, "new row", []string{w1.Hosting, w1.Terminal, w1.SessionID, w1.State, w1.Origin, w1.Space}, []string{"pane", "fake:1", "pending:" + w1.ChatID, "idle", "created", "lab"})
+	expect(t, "new attach", res.Data.(launchData).Attach, []string{"attach", "fake:1"})
+
+	for _, step := range []struct {
+		tool, args, text string
+		calls            []string
+	}{
+		{"resolve", `{"chat":"w1"}`, w1.ChatID + "\tclaude\tpending:" + w1.ChatID + "\tidle\tpane\tfake:1", nil},
+		{"capture", `{"chat":"w1","tail":5}`, "screen of fake:1", []string{"capture fake:1 5"}},
+		{"keys", `{"chat":"w1","keys":["Escape","hi"],"literal":true,"delay":20,"capture":true}`, "screen of fake:1", []string{"keys fake:1 [Escape hi] literal=true pause=20ms", "capture fake:1 0"}},
+		{"keys", `{"chat":"w1","keys":["Enter"]}`, "sent 1 key(s) to " + w1.ChatID, []string{"keys fake:1 [Enter] literal=false pause=0s"}},
+		{"space", `{"chat":"w1","name":"other"}`, "moved " + w1.ChatID + " to space other", []string{`place fake:1 "other"`}},
+		{"space", `{"chat":"w1"}`, "moved " + w1.ChatID + " to the default space", []string{`place fake:1 ""`}},
+		{"open", `{"chat":"w1"}`, `opened "w1" (` + w1.ChatID + `) in fake:1`, []string{`show fake:1 from "fake:caller"`}},
+		{"switch", `{"chat":"w1"}`, `opened "w1" (` + w1.ChatID + `) in fake:1`, []string{`show fake:1 from "fake:caller"`}},
+		{"kill", `{"chat":"w1"}`, `kill pending: "w1" (` + w1.ChatID + `) stops when its turn ends; unkill cancels it`, nil},
+		{"unkill", `{"chat":"w1"}`, `cleared the pending kill of "w1" (` + w1.ChatID + `)`, nil},
+		{"unkill", `{"chat":"w1"}`, `"w1" (` + w1.ChatID + `) had no pending kill`, nil},
+		{"kill", `{"chat":"w1","now":true}`, `killing "w1" (` + w1.ChatID + `) now`, nil},
+	} {
+		res, err := run(t, reg, nil, step.tool, step.args)
+		if err != nil {
+			t.Errorf("%s %s: %v", step.tool, step.args, err)
+			continue
+		}
+		expect(t, step.tool+" "+step.args, res.Text, step.text)
+		expect(t, step.tool+" "+step.args+" calls", term.took(), step.calls)
+	}
+	expect(t, "workers", *workers, []string{"finish --chat " + w1.ChatID, "finish --chat " + w1.ChatID + " --now"})
+	if c := byName(t, reg, "w1"); c.Space != "" || c.KillAt == 0 {
+		t.Errorf("w1 after space and kill --now: space %q kill_at %d; want \"\" and set", c.Space, c.KillAt)
+	}
+
+	// The finisher claims the kill and stops the chat: no host recorded
+	// yet, so only its window closes.
+	if err := WorkFinish(ctx, reg, w1.ChatID, true); err != nil {
+		t.Fatal(err)
+	}
+	c := byName(t, reg, "w1")
+	expect(t, "finished", []any{c.State, c.EndReason, c.KillAt}, []any{"ended", "killed", 0})
+	expect(t, "finish calls", term.took(), []string{"close fake:1"})
+
+	// end of an ended chat is "not running"; of a running one it stops it.
+	if _, err := run(t, reg, nil, "end", `{"chat":"w1"}`); !errors.Is(err, ErrNotRunning) {
+		t.Errorf("end of an ended chat = %v; want ErrNotRunning", err)
+	}
+	if _, err := run(t, reg, nil, "new", `{"name":"w2","directory":"`+dir+`","bin":"/opt/claude"}`); err != nil {
+		t.Fatal(err)
+	}
+	term.took()
+	res, err = run(t, reg, nil, "end", `{"chat":"w2"}`)
+	w2 := byName(t, reg, "w2")
+	expect(t, "end", fmt.Sprint(res.Text, err), `ended "w2" (`+w2.ChatID+`)<nil>`)
+	expect(t, "end row", []string{w2.State, w2.EndReason}, []string{"ended", "ended"})
+	expect(t, "end calls", term.took(), []string{"close fake:2"})
+
+	// open of the ended chat resumes it in a new window.
+	res, err = run(t, reg, nil, "open", `{"chat":"w2"}`)
+	expect(t, "open ended", fmt.Sprint(res.Text, err), `opened "w2" (`+w2.ChatID+`) in fake:3<nil>`)
+	expect(t, "open ended calls", term.took(), []string{
+		"spawn fake:3 title=w2 space= dir=" + dir + " env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + w2.ChatID + " CROSSCHAT_SESSION=] /opt/claude --session-id " + w2.ChatID + " -n w2",
+		`show fake:3 from "fake:caller"`,
+	})
+}
+
+func TestChatsWithoutATerminalAnswerNoTerminal(t *testing.T) {
+	reg, _ := fleet(t)
+	withFakes(t, nil)
+	if _, err := run(t, reg, nil, "new", `{"name":"h1","directory":"/work/h","terminal":"none"}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ tool, args, err string }{
+		{"capture", `{"chat":"alpha"}`, "chat " + byName(t, reg, "alpha").ChatID + " runs in a terminal crosschat does not know: no terminal"},
+		{"keys", `{"chat":"h1","keys":["Enter"]}`, "chat " + byName(t, reg, "h1").ChatID + " is headless: no terminal"},
+		{"space", `{"chat":"h1","name":"x"}`, "chat " + byName(t, reg, "h1").ChatID + " is headless: no terminal"},
+		{"open", `{"chat":"h1"}`, "open: no terminal backend to resume chat " + byName(t, reg, "h1").ChatID + " in: no terminal"},
+		{"keys", `{"chat":"h1","keys":[]}`, "keys: chat and at least one key are required"},
+		{"kill", `{"chat":"gamma"}`, "kill: chat " + byName(t, reg, "gamma").ChatID + ": the chat is not running"},
+	} {
+		_, err := run(t, reg, nil, tc.tool, tc.args)
+		if err == nil || err.Error() != tc.err {
+			t.Errorf("%s %s = %v; want %q", tc.tool, tc.args, err, tc.err)
+		}
+		if strings.HasSuffix(tc.err, "no terminal") && !errors.Is(err, terminal.ErrNoTerminal) {
+			t.Errorf("%s %s = %v; want ErrNoTerminal", tc.tool, tc.args, err)
+		}
+	}
+	// open with here: the command for this terminal instead.
+	res, err := run(t, reg, nil, "open", `{"chat":"h1","here":true}`)
+	h1 := byName(t, reg, "h1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := res.Data.(launchData)
+	expect(t, "open here", []any{d.Run, d.Dir, d.Env}, []any{[]string{"claude", "--session-id", h1.ChatID, "-n", "h1"}, "/work/h", []string{"CODEX_THREAD_ID=", "CROSSCHAT_CHAT=" + h1.ChatID, "CROSSCHAT_SESSION="}})
+}
+
+func TestHeadlessChatRunsEachTurnAndRecordsItsAnswer(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx := context.Background()
+	workers := withFakes(t, nil)
+	bin, argvFile := fakeClaude(t, `{"result":"done it","session_id":"s-head","is_error":false}`)
+	dir := t.TempDir()
+
+	res, err := run(t, reg, nil, "new", `{"name":"h2","directory":"`+dir+`","bin":"`+bin+`","prompt":"do it"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2 := byName(t, reg, "h2")
+	expect(t, "new headless", res.Text, `started "h2" (`+h2.ChatID+`) headless`)
+	expect(t, "new headless row", []string{h2.Hosting, h2.SessionID, h2.State}, []string{"headless", "pending:" + h2.ChatID, "idle"})
+	if err := WorkTurn(ctx, reg, h2.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	h2 = byName(t, reg, "h2")
+	argv, _ := os.ReadFile(argvFile)
+	expect(t, "turn argv", string(argv), h2.ChatID+" -p --output-format json --session-id "+h2.ChatID+" -n h2 -- do it\n\n— crosschat message from a shell (tester); it has no reply address.\n")
+	expect(t, "after the turn", []any{h2.SessionID, h2.State, h2.LastAnswer, h2.PromptCount, h2.RunnerPID}, []any{"s-head", "idle", "done it", 1, 0})
+
+	// The next message resumes the bound session; a turn error is stored.
+	bin2, argvFile2 := fakeClaude(t, `{"result":"","subtype":"error_max_turns","session_id":"s-head","is_error":true}`)
+	if _, err := reg.Set(ctx, h2.ChatID, registry.Patch{Launch: ptr(`{"bin":"` + bin2 + `"}`)}); err != nil {
+		t.Fatal(err)
+	}
+	started := filepath.Join(t.TempDir(), "started")
+	wbin := filepath.Join(t.TempDir(), "worker")
+	if err := testjail.WriteExecutable(wbin, []byte("#!/bin/sh\necho \"$*\" >> '"+started+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CROSSCHAT_WORKER_BIN", wbin)
+	if _, err := run(t, reg, nil, "call", `{"to":"h2","message":"again"}`); err != nil {
+		t.Fatal(err)
+	}
+	var got []byte
+	for deadline := time.Now().Add(5 * time.Second); len(got) == 0 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		got, _ = os.ReadFile(started)
+	}
+	expect(t, "call starts the headless turn ("+started+")", string(got), "work turn --chat "+h2.ChatID+"\n")
+	if err := WorkTurn(ctx, reg, h2.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	argv, _ = os.ReadFile(argvFile2)
+	h2 = byName(t, reg, "h2")
+	expect(t, "second turn argv", strings.SplitN(string(argv), "\n", 2)[0], h2.ChatID+" -p --output-format json --resume s-head -- again")
+	expect(t, "turn error", []any{h2.State, h2.LastError, h2.LastAnswer}, []any{"idle", "error_max_turns", "done it"})
+
+	// branch of the headless chat: a pending chat whose first turn forks.
+	res, err = run(t, reg, nil, "branch", `{"chat":"h2","name":"h3","terminal":"none","prompt":"fork it"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h3 := byName(t, reg, "h3")
+	expect(t, "branch", res.Text, `branched "h3" (`+h3.ChatID+`) headless`)
+	if err := WorkTurn(ctx, reg, h3.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	argv, _ = os.ReadFile(argvFile2)
+	lines := strings.Split(string(argv), "\n")
+	expect(t, "fork argv", lines[len(lines)-4], h3.ChatID+" -p --output-format json --resume s-head --fork-session --session-id "+h3.ChatID+" -n h3 -- fork it")
+	expect(t, "branch row", byName(t, reg, "h3").ParentChat, h2.ChatID)
+
+	// kill of a headless chat with no turn running ends it at once.
+	res, err = run(t, reg, nil, "kill", `{"chat":"h2"}`)
+	expect(t, "kill headless", fmt.Sprint(res.Text, err), `killed "h2" (`+h2.ChatID+`): it had no turn running<nil>`)
+	h2 = byName(t, reg, "h2")
+	expect(t, "killed headless", []string{h2.State, h2.EndReason}, []string{"ended", "killed"})
+	expect(t, "no worker", *workers, []string(nil))
+}
+
+func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx := context.Background()
+	term := &fakeTerminal{}
+	workers := withFakes(t, term)
+	if _, err := run(t, reg, nil, "new", `{"name":"r1","directory":"/work/r","bin":"/opt/claude"}`); err != nil {
+		t.Fatal(err)
+	}
+	r1 := byName(t, reg, "r1")
+	// The hooks bind the pane's session.
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s-r1", ChatID: r1.ChatID}); err != nil {
+		t.Fatal(err)
+	}
+	term.took()
+	res, err := run(t, reg, nil, "reload", `{"chat":"r1","model":"opus","env":{"A":"1"},"then":"go on"}`)
+	expect(t, "reload", fmt.Sprint(res.Text, err), `reloading "r1" (`+r1.ChatID+`) in fake:1 once its turn ends<nil>`)
+	expect(t, "reload worker", *workers, []string{"reload --chat " + r1.ChatID + " --then go on"})
+	if err := WorkReload(ctx, reg, r1.ChatID, false, "", "go on"); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + r1.ChatID + " CROSSCHAT_SESSION=] /opt/claude --resume s-r1 --model opus -- go on"})
+	msgs, err := reg.Claim(ctx, r1.ChatID, registry.ByWake)
+	expect(t, "mail after reload", fmt.Sprint(len(msgs), " ", err), "0 <nil>")
+
+	// --new: a fresh chat in the same pane; the old one ends replaced.
+	*workers = nil
+	res, err = run(t, reg, nil, "reload", `{"chat":"r1","new":true,"force":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := res.Data.(launchData).ChatID
+	expect(t, "reload --new worker", *workers, []string{"reload --chat " + r1.ChatID + " --force --new " + fresh})
+	if err := WorkReload(ctx, reg, r1.ChatID, true, fresh, ""); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "respawn new", term.took(), []string{"respawn fake:1 env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " --model opus"})
+	old, err := reg.Get(ctx, r1.ChatID)
+	expect(t, "old after --new", fmt.Sprint(old.State, " ", old.EndReason, " ", err), "ended replaced <nil>")
+	n, err := reg.Get(ctx, fresh)
+	expect(t, "new after --new", fmt.Sprint(n.Hosting, " ", n.Terminal, " ", n.State, " ", err), "pane fake:1 idle <nil>")
+}
+
+func ptr(s string) *string { return &s }
+
+// The finisher waits while the chat works and leaves it when unkilled.
+func TestFinisherYieldsToUnkill(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx := context.Background()
+	term := &fakeTerminal{}
+	withFakes(t, term)
+	if _, err := run(t, reg, nil, "new", `{"name":"f1","directory":"/work/f","bin":"/opt/claude"}`); err != nil {
+		t.Fatal(err)
+	}
+	f1 := byName(t, reg, "f1")
+	if _, err := run(t, reg, nil, "kill", `{"chat":"f1"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t, reg, nil, "unkill", `{"chat":"f1"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := WorkFinish(ctx, reg, f1.ChatID, false); err != nil {
+		t.Fatal(err)
+	}
+	c := byName(t, reg, "f1")
+	expect(t, "unkilled", []any{c.State, c.KillAt}, []any{"idle", 0})
+	if calls := term.took(); slices.Contains(calls, "close fake:1") {
+		t.Errorf("unkilled chat's window closed: %v", calls)
+	}
+}
+
+func TestStopLeavesAProcessSharedWithAnotherRunningChat(t *testing.T) {
+	ctx := context.Background()
+	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	host := exec.Command("sleep", "60")
+	if err := host.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() { host.Wait(); close(exited) }() // reaps the process, so a stopped one is gone, not a zombie
+	defer func() { host.Process.Kill(); <-exited }()
+	start, err := proc.Start(host.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var chats []registry.Chat
+	for _, s := range []string{"ses_a", "ses_b"} {
+		c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "opencode", SessionID: s, Source: "startup", HostPID: host.Process.Pid, HostStart: start})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chats = append(chats, c)
+	}
+	ended, err := stopChat(ctx, reg, chats[0], "ended", 100*time.Millisecond)
+	if err != nil || ended.State != registry.StateEnded || ended.EndReason != "ended" {
+		t.Fatalf("stopChat of one of two chats = %+v, %v; want it ended with reason ended", ended, err)
+	}
+	if !proc.Alive(host.Process.Pid, start) {
+		t.Fatalf("host process %d is gone after stopping one of two chats; want it up", host.Process.Pid)
+	}
+	if other, err := reg.Get(ctx, chats[1].ChatID); err != nil || other.State == registry.StateEnded {
+		t.Fatalf("the other chat = %+v, %v; want it still running", other, err)
+	}
+	// The last chat of the process takes the process with it.
+	if _, err := stopChat(ctx, reg, chats[1], "ended", 2*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("host process %d is up after stopping its last chat; want it gone", host.Process.Pid)
+	}
+}

@@ -1,0 +1,86 @@
+package cli
+
+import (
+	"context"
+	"fmt"
+	"os"
+
+	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+)
+
+// errNoCaller is a verb acting on the caller run where no chat is found;
+// a usage error (exit 2).
+var errNoCaller error = noCaller{}
+
+type noCaller struct{}
+
+func (noCaller) Error() string {
+	return "this process runs inside no chat crosschat knows; name one with --chat"
+}
+func (noCaller) Is(target error) bool { return target == errUsage }
+
+// callerOf is the one caller detection of every verb: --chat when given,
+// else the chat this process runs inside, from CROSSCHAT_SESSION (OpenCode
+// shells), CODEX_THREAD_ID, or the nearest ancestor process the registry
+// holds as a running chat's host. nil, nil when required is false and none is found.
+func callerOf(ctx context.Context, reg *registry.Registry, c command, required bool) (*registry.Chat, error) {
+	if text, ok := c.flags["chat"]; ok {
+		chat, err := address.Resolve(ctx, reg, text)
+		if err != nil {
+			return nil, err
+		}
+		return &chat, nil
+	}
+	chat, err := detectCaller(ctx, reg)
+	if err != nil {
+		return nil, err
+	}
+	if chat == nil && required {
+		return nil, errNoCaller
+	}
+	return chat, nil
+}
+
+func detectCaller(ctx context.Context, reg *registry.Registry) (*registry.Chat, error) {
+	if s := os.Getenv("CROSSCHAT_SESSION"); s != "" {
+		return oneSession(ctx, reg, "", s)
+	}
+	if s := os.Getenv("CODEX_THREAD_ID"); s != "" {
+		return oneSession(ctx, reg, "codex", s)
+	}
+	ancestors, err := proc.Ancestors(os.Getpid())
+	if err != nil {
+		return nil, fmt.Errorf("find the calling chat: %w", err)
+	}
+	// The registry already holds each chat's host by pid and start time:
+	// the nearest ancestor it names is the caller's engine process.
+	for _, p := range ancestors {
+		for _, name := range registry.Engines {
+			chats, err := reg.OnHost(ctx, name, p.PID, p.Start)
+			if err != nil {
+				return nil, err
+			}
+			if len(chats) == 1 {
+				return &chats[0], nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+func oneSession(ctx context.Context, reg *registry.Registry, eng, session string) (*registry.Chat, error) {
+	if eng != "" {
+		c, ok, err := reg.BySession(ctx, eng, session)
+		if err != nil || !ok {
+			return nil, err
+		}
+		return &c, nil
+	}
+	cs, err := reg.ByAnySession(ctx, session)
+	if err != nil || len(cs) != 1 {
+		return nil, err
+	}
+	return &cs[0], nil
+}

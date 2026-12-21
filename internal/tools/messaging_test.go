@@ -1,0 +1,295 @@
+package tools
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/rezzminator/crosschat/internal/link"
+	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
+	"github.com/rezzminator/crosschat/internal/testjail"
+)
+
+// receiver is a stand-in for beta's own process: it takes beta's mail the way
+// the waker does, then does each step in order.
+func receiver(t *testing.T, reg *registry.Registry, steps ...func(msgs []registry.Message)) {
+	t.Helper()
+	ctx := context.Background()
+	beta, err := reg.ByName(ctx, "beta")
+	if err != nil || len(beta) != 1 {
+		t.Fatalf("beta = %v, %v", beta, err)
+	}
+	go func() {
+		for _, step := range steps {
+			for i := 0; i < 400; i++ {
+				msgs, err := reg.Claim(ctx, beta[0].ChatID, registry.ByWake)
+				if err == nil && len(msgs) > 0 {
+					for _, m := range msgs {
+						reg.Delivered(ctx, m.ID)
+					}
+					step(msgs)
+					break
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}
+	}()
+}
+
+func betaStop(reg *registry.Registry, answer, failure string) {
+	time.Sleep(10 * time.Millisecond) // the answer comes after the delivery's millisecond
+	reg.Record(context.Background(), registry.Event{Kind: registry.Stop, Engine: "codex", SessionID: "s-beta", Answer: answer, Error: failure})
+}
+
+func TestCallFullForm(t *testing.T) {
+	ctx := context.Background()
+	reg, chats := fleet(t)
+	alpha := chats["alpha"]
+
+	res, err := run(t, reg, &alpha, "call", `{"to":"beta","message":"one","then":["two","three"],"force_now":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := res.Data.(callData)
+	if len(d.Then) != 2 {
+		t.Fatalf("then rows = %v; want 2", d.Then)
+	}
+	ids := []int64{d.MessageID, d.Then[0], d.Then[1]}
+	for i, want := range []struct {
+		body      string
+		after     int64
+		interrupt bool
+	}{{"one", 0, true}, {"two", ids[0], false}, {"three", ids[1], false}} {
+		m, err := reg.Message(ctx, ids[i])
+		if err != nil || m.Body != want.body || m.AfterID != want.after || m.Interrupt != want.interrupt {
+			t.Errorf("row %d = body %q after %d interrupt %v, %v; want %q after %d interrupt %v", i, m.Body, m.AfterID, m.Interrupt, err, want.body, want.after, want.interrupt)
+		}
+	}
+
+	// A call that crossed a link names the link's reply address, not the shell user.
+	linked := link.WithReplyVia(ctx, "far:sender")
+	if _, err := Run(linked, reg, nil, "call", json.RawMessage(`{"to":"gamma","message":"over a link"}`)); err != nil {
+		t.Fatal(err)
+	}
+	gamma, _ := reg.Message(ctx, ids[2]+1)
+	if gamma.Body != "over a link" || gamma.FromLabel != "far:sender" {
+		t.Errorf("link call row = %q from %q; want %q from %q", gamma.Body, gamma.FromLabel, "over a link", "far:sender")
+	}
+
+	// An empty then row and both ways of naming receivers are refused.
+	for _, bad := range []struct{ args, want string }{
+		{`{"to":"beta","message":"x","then":[""]}`, "call: a then message is empty"},
+		{`{"to":"beta","targets":["gamma"],"message":"x"}`, "call: give to or targets, one of them"},
+		{`{"message":"x"}`, "call: give to or targets, one of them"},
+	} {
+		if _, err := run(t, reg, &alpha, "call", bad.args); err == nil || err.Error() != bad.want {
+			t.Errorf("call %s: error %v; want %q", bad.args, err, bad.want)
+		}
+	}
+}
+
+func TestCallEveryTarget(t *testing.T) {
+	reg, chats := fleet(t)
+	alpha := chats["alpha"]
+	res, err := run(t, reg, &alpha, "call", `{"targets":["gamma","nobody"],"message":"all"}`)
+	var partial *PartialError
+	if !errors.As(err, &partial) || err.Error() != "call: 1 of 2 receivers did not take the message" {
+		t.Fatalf("error = %v; want a PartialError naming 1 of 2", err)
+	}
+	each := res.Data.(callEach)
+	id := each.Targets[0].Call.MessageID
+	want := `message ` + jsonInt(id) + ` to "gamma" (ended): queued: the receiver is not running; it gets the message when it is resumed` + "\n" + `nobody: not sent: no chat matches "nobody"`
+	if partial.Text != want {
+		t.Errorf("report = %q; want %q", partial.Text, want)
+	}
+	ok, err := run(t, reg, &alpha, "call", `{"targets":["gamma"],"message":"just one"}`)
+	if err != nil || len(ok.Data.(callEach).Targets) != 1 || ok.Text[:7] != "message" {
+		t.Errorf("all-taken call = %q, %v; want no error and one line", ok.Text, err)
+	}
+}
+
+func TestAskOutcomes(t *testing.T) {
+	reg, chats := fleet(t)
+	alpha := chats["alpha"]
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name, args string
+		steps      func(reg *registry.Registry) []func([]registry.Message)
+		outcome    string
+		answer     string
+		failure    string
+		interleave int
+		err        error
+	}{
+		{"answered", `{"to":"beta","message":"q1","settle":0}`, func(r *registry.Registry) []func([]registry.Message) {
+			return []func([]registry.Message){func([]registry.Message) { betaStop(r, "a1", "") }}
+		}, "answered", "a1", "", 0, nil},
+		{"another message delivered meanwhile", `{"to":"beta","message":"q2","settle":0}`, func(r *registry.Registry) []func([]registry.Message) {
+			return []func([]registry.Message){func([]registry.Message) {
+				time.Sleep(10 * time.Millisecond)
+				r.Post(ctx, registry.Mail{To: chats["beta"], FromLabel: "other", Body: "intruder"})
+			}, func([]registry.Message) { betaStop(r, "a2", "") }}
+		}, "superseded", "a2", "", 1, ErrAskSuperseded},
+		{"turn error", `{"to":"beta","message":"q3","settle":0}`, func(r *registry.Registry) []func([]registry.Message) {
+			return []func([]registry.Message){func([]registry.Message) { betaStop(r, "", "boom") }}
+		}, "turn_error", "", "boom", 0, ErrAskTurnFailed},
+		{"follow-on turn inside the settle", `{"to":"beta","message":"q4","settle":1}`, func(r *registry.Registry) []func([]registry.Message) {
+			return []func([]registry.Message){func([]registry.Message) {
+				betaStop(r, "first", "")
+				time.Sleep(200 * time.Millisecond)
+				r.Record(ctx, registry.Event{Kind: registry.Prompt, Engine: "codex", SessionID: "s-beta", Prompt: "follow-on"})
+				betaStop(r, "second", "")
+			}}
+		}, "answered", "second", "", 0, nil},
+		{"no answer in time", `{"to":"beta","message":"q5","timeout":1,"settle":0}`, func(r *registry.Registry) []func([]registry.Message) {
+			return []func([]registry.Message){func([]registry.Message) {}}
+		}, "timeout", "", "", 0, ErrAskTimeout},
+		{"never delivered", `{"to":"beta","message":"q6","timeout":1}`, func(*registry.Registry) []func([]registry.Message) { return nil },
+			"undelivered", "", "", 0, ErrAskUndelivered},
+	} {
+		// Mail an earlier row left behind would be claimed with this row's.
+		for _, c := range chats {
+			msgs, _ := reg.Claim(ctx, c.ChatID, registry.ByHook)
+			for _, m := range msgs {
+				reg.Delivered(ctx, m.ID)
+			}
+		}
+		receiver(t, reg, tc.steps(reg)...)
+		res, err := run(t, reg, &alpha, "ask", tc.args)
+		if !errors.Is(err, tc.err) {
+			t.Fatalf("%s: error = %v; want %v", tc.name, err, tc.err)
+		}
+		d := res.Data.(askData)
+		if d.Outcome != tc.outcome || d.Answer != tc.answer || d.Error != tc.failure || len(d.Interleaved) != tc.interleave {
+			t.Errorf("%s: ask = %+v; want outcome %s answer %q error %q and %d interleaved", tc.name, d, tc.outcome, tc.answer, tc.failure, tc.interleave)
+		}
+		if tc.err == nil && res.Text != tc.answer {
+			t.Errorf("%s: text = %q; want %q", tc.name, res.Text, tc.answer)
+		}
+	}
+	for _, bad := range []struct {
+		args string
+		want string
+	}{
+		{`{"to":"gamma","message":"x"}`, "ask: the chat is not running"},
+		{`{"to":"alpha","message":"x"}`, "ask: a chat may not ask itself"},
+		{`{"to":"beta","message":""}`, "ask: message is empty"},
+		{`{"to":"beta","message":"x","timeout":-1}`, "ask: timeout and settle are seconds, not negative"},
+	} {
+		if _, err := run(t, reg, &alpha, "ask", bad.args); err == nil || err.Error() != bad.want {
+			t.Errorf("ask %s: error %v; want %q", bad.args, err, bad.want)
+		}
+	}
+}
+
+// fakeOneshot puts a claude on PATH that keeps its stdin in the returned file
+// and answers "SAID".
+func fakeOneshot(t *testing.T) string {
+	t.Helper()
+	bin, out := t.TempDir(), filepath.Join(t.TempDir(), "stdin")
+	if err := testjail.WriteExecutable(filepath.Join(bin, "claude"), []byte("#!/bin/sh\ncat > '"+out+"'\necho '{\"result\":\"SAID\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return out
+}
+
+func TestStatusSummaryAndAsk(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := fleet(t)
+	withFakes(t, &fakeTerminal{})
+	fixture, err := filepath.Abs("../transcript/testdata/claude/projects/-work-demo/aaaaaaaa-1111-2222-3333-444444444444.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "aaaaaaaa-1111-2222-3333-444444444444", Name: "saver", NameSource: "user", Directory: "/work/demo", TranscriptPath: fixture, At: t0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin := fakeOneshot(t)
+	read := func() string { b, _ := os.ReadFile(stdin); return string(b) }
+	entries := "user: Please sketch the harbour lighthouse plan\n\nassistant: Drafting the lighthouse plan now\n\ntool Write: {\"file_path\":\"plan.md\",\"content\":\"a < b\"}\n\nuser: Now add a \"foghorn\" section\n\n"
+
+	res, err := run(t, reg, nil, "status", `{"chat":"saver","summary":true}`)
+	if d := res.Data.(statusData); err != nil || d.Summary != "SAID" || d.Ask != "" {
+		t.Fatalf("status summary = %+v, %v; want summary SAID", d, err)
+	}
+	wantSummary := "Summarize this exchange in <= 40 words: what was asked, what was delivered or is still in flight.\n\nLast prompt: \n\nLast answer: \n\nLast entries:\n" + entries
+	if got := read(); got != wantSummary {
+		t.Errorf("summary prompt = %q; want %q", got, wantSummary)
+	}
+
+	// ask reads the live screen, which only a chat in a terminal has.
+	if _, err := run(t, reg, nil, "status", `{"chat":"saver","ask":true}`); err == nil || !errors.Is(err, terminal.ErrNoTerminal) {
+		t.Errorf("status ask without a terminal: error %v; want the no-terminal error", err)
+	}
+	ref, host := "fake:1", registry.HostingPane
+	if _, err := reg.Set(ctx, chat.ChatID, registry.Patch{Terminal: &ref, Hosting: &host}); err != nil {
+		t.Fatal(err)
+	}
+	res, err = run(t, reg, nil, "status", `{"chat":"saver","ask":true}`)
+	if d := res.Data.(statusData); err != nil || d.Ask != "SAID" || d.Summary != "" {
+		t.Fatalf("status ask = %+v, %v; want ask SAID", d, err)
+	}
+	wantAsk := "State this chat's CURRENT status in <= 40 words: what it is doing right now, and whether it is working, waiting on input, blocked, finished, or errored. Ground the answer in the live pane capture; use the last human exchange only as background context.\n\nLast prompt: \n\nLive pane capture:\nscreen of fake:1"
+	if got := read(); got != wantAsk {
+		t.Errorf("ask prompt = %q; want %q", got, wantAsk)
+	}
+}
+
+func TestScheduleSetListRemove(t *testing.T) {
+	ctx := context.Background()
+	reg, chats := fleet(t)
+	alpha := chats["alpha"]
+	res, err := run(t, reg, &alpha, "schedule", `{"action":"set","every":"2h","prompt":"check in"}`)
+	row, ok := res.Data.(scheduleRow)
+	if err != nil || !ok || row.To != "alpha" || row.Every != "2h0m0s" || row.Body != "check in" {
+		t.Fatalf("schedule set = %+v, %v; want alpha every 2h0m0s", res.Data, err)
+	}
+	if _, err := run(t, reg, nil, "schedule", `{"action":"set","in":"1h","prompt":"later","chat":"beta"}`); err != nil {
+		t.Fatal(err)
+	}
+	all, err := reg.Schedules(ctx)
+	if err != nil || len(all) != 2 || all[1].EveryMS != 7200000 || all[1].ToChat != alpha.ChatID || all[1].FromChat != alpha.ChatID || all[0].EveryMS != 0 || all[0].ToChat != chats["beta"].ChatID {
+		t.Fatalf("schedules = %+v, %v; want beta once, then alpha every 7200000 ms", all, err)
+	}
+	listed, err := run(t, reg, nil, "schedule", `{"action":"ls"}`)
+	if rows := listed.Data.([]scheduleRow); err != nil || len(rows) != 2 || rows[1].ID != all[1].ID || rows[0].To != "beta" {
+		t.Fatalf("schedule ls = %+v, %v", listed.Data, err)
+	}
+
+	// A due schedule becomes mail the next verb that sends or reads mail.
+	if _, err := reg.AddSchedule(ctx, registry.Schedule{ToChat: chats["beta"].ChatID, Body: "overdue", NextAt: time.Now().Add(-time.Minute).UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t, reg, nil, "schedule", `{"action":"ls"}`); err != nil {
+		t.Fatal(err)
+	}
+	msgs, err := reg.Claim(ctx, chats["beta"].ChatID, registry.ByHook)
+	if err != nil || len(msgs) != 1 || msgs[0].Body != "overdue" || msgs[0].FromLabel != "schedule #3" {
+		t.Fatalf("fired mail = %+v, %v; want one overdue row from schedule #3", msgs, err)
+	}
+
+	if _, err := run(t, reg, nil, "schedule", `{"action":"rm","id":`+jsonInt(all[1].ID)+`}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []struct{ args, want string }{
+		{`{"action":"rm","id":999}`, "remove schedule 999: no such schedule"},
+		{`{"action":"rm"}`, "schedule: rm needs the schedule's id"},
+		{`{"action":"set","prompt":"x","chat":"beta"}`, "schedule: give one of every, in or at"},
+		{`{"action":"set","every":"1h","in":"1h","prompt":"x","chat":"beta"}`, "schedule: give one of every, in or at"},
+		{`{"action":"set","every":"1h","chat":"beta"}`, "schedule: prompt is empty"},
+		{`{"action":"set","every":"1h","prompt":"x"}`, "schedule: chat is required (a shell is not a chat)"},
+		{`{"action":"set","every":"500ms","prompt":"x","chat":"beta"}`, `schedule: every: interval "500ms" is too short: minimum 1s`},
+		{`{"action":"fly"}`, `schedule: action "fly" is not set, ls or rm`},
+	} {
+		if _, err := run(t, reg, nil, "schedule", bad.args); err == nil || err.Error() != bad.want {
+			t.Errorf("schedule %s: error %v; want %q", bad.args, err, bad.want)
+		}
+	}
+}
