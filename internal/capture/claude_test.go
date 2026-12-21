@@ -41,7 +41,7 @@ func claudeHome(t *testing.T, pid int, body string) string {
 func TestClaudeHookMapsEachRecordedFixture(t *testing.T) {
 	const sid, cleared = "3b15550b-698d-4a07-af1f-fc06ff5cfe6c", "e6b869be-75ca-4726-a5f9-2ccea9020f66"
 	home := claudeHome(t, 4242, `{"sessionId":"`+sid+`","name":"auto-name","nameSource":"auto","messagingSocketPath":"/s.sock"}`)
-	ancestors := []proc.Process{{PID: 4100, Start: "a"}, {PID: 4242, Start: "b"}}
+	ancestors := []proc.Process{{PID: 4100, Start: "a", Args: []string{"/bin/sh", "-c", "crosschat hook claude"}}, {PID: 4242, Start: "b"}}
 	base := registry.Event{Engine: "claude", Home: home, HostPID: 4242, HostStart: "b", Wake: "/s.sock"}
 	with := func(f func(*registry.Event)) registry.Event { e := base; f(&e); return e }
 	for _, tc := range []struct {

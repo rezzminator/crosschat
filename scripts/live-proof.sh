@@ -158,9 +158,13 @@ stop_all() {
   done
   started=()
   tmux -S "$root/tmux.sock" kill-server 2>/dev/null || true
-  sleep 3
-  local left
-  left=$(ps -eo pid=,args= | grep -F "$root" | grep -v grep || true)
+  # a kill's finisher (`work finish`) and a schedule runner leave within a few seconds
+  local left i
+  for i in $(seq 1 15); do
+    sleep 1
+    left=$(ps -eo pid=,args= | grep -F "$root" | grep -v grep || true)
+    [ -z "$left" ] && break
+  done
   if [ -n "$left" ]; then fail "processes still hold $root: $left"; else pass "no process left holding $root"; fi
   [ -n "${LIVE_PROOF_KEEP:-}" ] || rm -f "$root/codex/enginehome"/auth.json "$root/lifecycle/codex-home"/auth.json
 }
@@ -371,7 +375,7 @@ module() {
   cb=$(claude_bin) || { fail "module: no Claude Code under ~/.local/share/claude/versions"; return; }
   mkdir -p "$ws" && ws=$(cd "$ws" && pwd -P)
   local args=(-- --plugin-dir "$repo/plugins/crosschat" --setting-sources project --permission-mode bypassPermissions --settings '{"skipDangerousModePermissionPrompt":true}')
-  cx new --name "$mod" --directory "$ws" --terminal tmux --model "$claude_model" --bin "$cb" --env CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 "Reply with the single word MOD-READY." "${args[@]}" >>"$root/proof.log" || fail "module: new on tmux refused"
+  cx new --name "$mod" --directory "$ws" --terminal tmux --model "$claude_model" --bin "$cb" --env CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 --env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 "Reply with the single word MOD-READY." "${args[@]}" >>"$root/proof.log" || fail "module: new on tmux refused"
   check "module: the chat answers with function hooks on" answered "$mod" MOD-READY 180
   id=$(col "$mod" chat_id); pid=$(col "$mod" host_pid); home=$(col "$mod" home)
   cx call "$mod" "Reply with the single word PLAIN-OK." >>"$root/proof.log"
@@ -395,9 +399,10 @@ module() {
     sleep 3
     q "insert into message(to_chat, from_chat, from_label, body, awaits_answer, created_at, after_id, interrupt, schedule_id) values ($(sqlq "$id"), '', 'live-proof', 'The sleep was stopped. Answer with the single word MOD-INTERRUPTED.', 0, $(date +%s)000, 0, 1, 0)"
     if answered "$mod" MOD-INTERRUPTED 100; then pass "lifecycle: module: an interrupt message aborts the turn and is answered"
-      # Escape, the fallback, leaves Claude Code's interruption marker; $.turn.abort leaves none
-      out=$(cx capture "$mod" --tail 40 2>&1 || true)
-      check "module: the module, not Escape, ended the turn: $(grep -c 'Interrupted' <<<"$out") marker(s)" bash -c '! grep -q "Interrupted" <<<"$1"' _ "$out"
+      # Escape, the fallback, writes "[Request interrupted" into the transcript; $.turn.abort writes
+      # "the turn was ended to deliver the message that follows" instead (the screen labels both "Interrupted")
+      local tp; tp=$(col "$mod" transcript_path)
+      check "module: the module, not Escape, ended the turn ($tp)" bash -c 'grep -q "the turn was ended to deliver" "$1" && ! grep -q "\[Request interrupted" "$1"' _ "$tp"
     else
       fail "lifecycle: module: an interrupt message aborts the turn and is answered"
       { q "select failed_reason from message where to_chat=$(sqlq "$id") and interrupt=1"; cx capture "$mod" --tail 30; } >>"$root/proof.log" 2>&1 || true
@@ -444,11 +449,12 @@ messaging() {
   check "messaging: ask of an unknown chat exits 4" test "$code" = 4
   cx call "$m" "Reply with the single word THEN-A." --then "Reply with the single word THEN-B." >>"$root/proof.log" || fail "messaging: call --then refused"
   check "messaging: the --then row is delivered after its predecessor answered" answered "$m" THEN-B 240
-  check "messaging: the --then rows were delivered in order" test "$(q "select group_concat(delivered_at>0) from (select delivered_at from message where to_chat=(select chat_id from chat where name=$(sqlq "$m")) and body like '%THEN-%' order by id)")" = "1,1"
+  check "messaging: the --then rows were delivered in order" test "$(q "select group_concat(delivered_at>0)||':'||(max(case when after_id>0 then delivered_at end) >= max(case when after_id=0 then delivered_at end)) from (select delivered_at, after_id from message where to_chat=(select chat_id from chat where name=$(sqlq "$m")) and body like '%THEN-%' order by message_id)")" = "1,1:1"
   out=$(cx status "$m" --summary 2>>"$root/proof.log" || true)
   check "messaging: status --summary prints a summary" test -n "$out"
-  out=$(cx status "$m" --ask 2>>"$root/proof.log" || true)
-  check "messaging: status --ask prints a status" test -n "$out"
+  # --ask reads the chat's screen; a headless chat has none, the no-terminal exit
+  cx status "$m" --ask >/dev/null 2>>"$root/proof.log" && code=0 || code=$?
+  check "messaging: status --ask of a headless chat exits 9 (no terminal)" test "$code" = 9
   out=$(cx schedule set --in 5s --prompt "Reply with the single word SCHED-OK." --chat "$m" 2>>"$root/proof.log" || true)
   check "messaging: schedule set --in is armed" test -n "$out"
   check "messaging: a one-shot schedule fires and its message is answered" answered "$m" SCHED-OK 240

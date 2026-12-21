@@ -353,3 +353,32 @@ func TestPassPerformsOpsInterruptsFiresSchedulesAndLeavesHeadlessMail(t *testing
 		})
 	}
 }
+
+func TestInterruptReadsTheChatAgainBeforeJudgingItIdle(t *testing.T) {
+	ctx := context.Background()
+	defer func(w, p time.Duration) { interruptWait, interruptPoll = w, p }(interruptWait, interruptPoll)
+	interruptWait, interruptPoll = 200*time.Millisecond, 10*time.Millisecond
+	reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+	host := self(t)
+	stale, err := reg.Record(ctx, registry.Event{Kind: registry.Stop, Engine: "claude", SessionID: "pane", HostPID: host.PID, HostStart: host.Start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stale.State != registry.StateIdle {
+		t.Fatalf("snapshot state %q; want idle", stale.State)
+	}
+	// A turn starts after the pass read the chat.
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Prompt, Engine: "claude", SessionID: "pane", HostPID: host.PID, HostStart: host.Start}); err != nil {
+		t.Fatal(err)
+	}
+	var performed []string
+	perform := func(_ context.Context, _ registry.Chat, kind, _ string) error {
+		performed = append(performed, kind)
+		_, err := reg.Record(ctx, registry.Event{Kind: registry.Stop, Engine: "claude", SessionID: "pane"})
+		return err
+	}
+	why := interrupt(ctx, reg, fakeEngine{name: "claude"}, stale, perform)
+	if why != "" || strings.Join(performed, ",") != "interrupt" {
+		t.Fatalf("interrupt = %q, performed %q; want \"\", [interrupt]", why, performed)
+	}
+}

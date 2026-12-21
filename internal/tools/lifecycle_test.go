@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
@@ -263,13 +264,19 @@ func TestHeadlessChatRunsEachTurnAndRecordsItsAnswer(t *testing.T) {
 	workers := withFakes(t, nil)
 	bin, argvFile := fakeClaude(t, `{"result":"done it","session_id":"s-head","is_error":false}`)
 	dir := t.TempDir()
+	// The chat keeps the config home it was started under: a later turn may be
+	// started by a process (another engine's waker) that has none.
+	t.Setenv("CLAUDE_CONFIG_DIR", "/config/of/the/launcher")
 
 	res, err := run(t, reg, nil, "new", `{"name":"h2","directory":"`+dir+`","bin":"`+bin+`","prompt":"do it"}`)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	h2 := byName(t, reg, "h2")
 	expect(t, "new headless", res.Text, `started "h2" (`+h2.ChatID+`) headless`)
+	spec, err := launch.Decode(h2.Launch)
+	expect(t, "the launch pins the launcher's config home", []any{spec.Env["CLAUDE_CONFIG_DIR"], err}, []any{"/config/of/the/launcher", error(nil)})
 	expect(t, "new headless row", []string{h2.Hosting, h2.SessionID, h2.State}, []string{"headless", "pending:" + h2.ChatID, "idle"})
 	if err := WorkTurn(ctx, reg, h2.ChatID); err != nil {
 		t.Fatal(err)

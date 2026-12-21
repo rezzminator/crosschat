@@ -87,8 +87,11 @@ func ClaudeName(s ClaudeSession) (name, source string) {
 // Host is the nearest ancestor with a sessions file; with none, the direct
 // parent (the process that runs hooks and MCP children).
 func (Claude) Host(ancestors []proc.Process, home string) (proc.Process, error) {
+	// The walk stops at the first process that is no shell: a headless
+	// `claude -p` writes no sessions file, and walking past it would name an
+	// outer interactive chat (the one that launched it) as this chat's host.
 	for _, p := range ancestors {
-		if _, err := os.Stat(claudeSessionPath(home, p.PID)); err == nil {
+		if _, err := os.Stat(claudeSessionPath(home, p.PID)); err == nil || !shellProcess(p) {
 			return p, nil
 		}
 	}
@@ -96,6 +99,18 @@ func (Claude) Host(ancestors []proc.Process, home string) (proc.Process, error) 
 		return proc.Process{}, errors.New("claude host: this process has no parent")
 	}
 	return ancestors[0], nil
+}
+
+// shellProcess is a shell a hook command or launcher runs through, never a host.
+func shellProcess(p proc.Process) bool {
+	if len(p.Args) == 0 {
+		return false
+	}
+	switch strings.TrimPrefix(filepath.Base(p.Args[0]), "-") {
+	case "sh", "bash", "zsh", "dash", "fish", "ksh":
+		return true
+	}
+	return false
 }
 
 // Refresh reads the host's sessions file: status, a user or auto name, the

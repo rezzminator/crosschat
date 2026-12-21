@@ -9,6 +9,8 @@
 //   - call.go: call, its delivery and answer polls, FireDue.
 //   - ask.go: ask, the answer of the turn that took one message.
 //   - schedule.go: schedule, the rows that send a message later.
+//   - schedule_runner.go: WorkSchedule, the one runner firing schedules on
+//     time, and the step that starts it.
 //   - view.go: ls, status, last, whoami, name and their text.
 //   - save.go: save, a chat's transcript appended to a file.
 //   - lifecycle.go: new, open, switch, branch, reload and their shared steps

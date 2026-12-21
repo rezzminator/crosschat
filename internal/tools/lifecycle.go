@@ -52,12 +52,21 @@ func launcherOf(engineName string) (engine.Engine, engine.Launcher, error) {
 	return eng, l, nil
 }
 
-// withHome stores home in s's environment under eng's home variable.
+// withHome stores home in s's environment under eng's home variable; with
+// no home given, the launching process's own value is pinned, so every later
+// turn runs in the home the chat was born in, whichever process (another
+// engine's waker, a schedule runner) starts it.
 func withHome(eng engine.Engine, s launch.Spec, home string) (launch.Spec, error) {
+	hv, ok := eng.(engine.HomeVar)
+	if home == "" && ok {
+		if s.Env[hv.HomeVar()] != "" {
+			return s, nil // the caller's own env already names it
+		}
+		home = os.Getenv(hv.HomeVar())
+	}
 	if home == "" {
 		return s, nil
 	}
-	hv, ok := eng.(engine.HomeVar)
 	if !ok {
 		return s, &engine.ErrNoRoute{Engine: eng.Name(), What: "take a home", Why: "it names no home variable"}
 	}

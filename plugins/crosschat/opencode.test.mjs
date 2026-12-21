@@ -249,7 +249,7 @@ test("an inject line carries the chat's model and variant, is sent once more unt
   await hooks.dispose();
 });
 
-test("do lines run the client's own calls and are acked, interrupt only once the session is idle", async () => {
+test("do lines run the client's own calls and are acked, interrupt aborts and acks once the session is idle", async () => {
   reset();
   const client = fakeClient();
   const hooks = await load({ client });
@@ -260,9 +260,11 @@ test("do lines run the client's own calls and are acked, interrupt only once the
   client.calls.abort.length = 0;
   reset();
   await hooks.event({ event: { type: "session.status", properties: { sessionID: SID, status: { type: "idle" } } } });
+  // an idle status may be the last turn's, older than the prompt that started this one: aborted too
   await emit(hooks, { op: "do", id: 1, kind: "interrupt" });
-  await waitFor("ack of the interrupt of an idle session", () => acks().length === 1);
-  assert.deepEqual(client.calls.abort, []);
+  await waitFor("ack of the interrupt of a session last seen idle", () => acks().length === 1);
+  assert.deepEqual(client.calls.abort, [{ path: { id: SID } }]);
+  client.calls.abort.length = 0;
   await hooks.event({ event: { type: "session.status", properties: { sessionID: SID, status: { type: "busy" } } } });
   await emit(hooks, { op: "do", id: 2, kind: "interrupt" });
   await waitFor("abort", () => client.calls.abort.length === 1);

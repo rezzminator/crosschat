@@ -157,11 +157,18 @@ func performOps(ctx context.Context, reg *registry.Registry, chats []registry.Ch
 // c's terminal; then up to interruptWait for idle. It returns why the turn
 // was not interrupted, "" when it was or c was not busy.
 func interrupt(ctx context.Context, reg *registry.Registry, eng engine.Engine, c registry.Chat, perform Perform) string {
+	// The pass read c before the claim: a turn that began since then reads
+	// idle there, so the row is read again before deciding there is no turn.
+	if got, err := reg.Get(ctx, c.ChatID); err == nil {
+		c = got
+	}
 	if c.State != registry.StateBusy {
 		return ""
 	}
 	err := perform(ctx, c, "interrupt", "")
 	if err != nil {
+		// The in-process route's failure is kept even when Escape then works.
+		jsonlog.Info("waker", "interrupt falls back to Escape", "engine", c.Engine, "chat", c.ChatID, "error", err.Error())
 		backend, terr := terminal.For(terminal.Ref(c.Terminal))
 		if terr == nil {
 			terr = backend.Keys(ctx, terminal.Ref(c.Terminal), []string{"Escape"}, false, 0)

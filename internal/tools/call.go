@@ -244,6 +244,9 @@ func FireDue(ctx context.Context, reg *registry.Registry) error {
 	if err := worker.StartTurns(ctx, reg, chats...); err != nil {
 		jsonlog.Error("schedule", "a fired schedule's turn did not start", "chats", strings.Join(chats, ","), "error", err.Error())
 	}
+	if err := ensureScheduleRunner(ctx, reg); err != nil {
+		jsonlog.Error("schedule", "the schedule runner did not start", "error", err.Error())
+	}
 	return nil
 }
 

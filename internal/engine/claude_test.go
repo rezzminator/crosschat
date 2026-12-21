@@ -35,11 +35,12 @@ func writeSession(t *testing.T, home string, pid int, body string) {
 	}
 }
 
-func TestClaudeHostIsTheNearestAncestorWithASessionsFile(t *testing.T) {
+func TestClaudeHostIsTheNearestAncestorWithASessionsFileOrNoShell(t *testing.T) {
 	home := t.TempDir()
 	writeSession(t, home, 300, `{"sessionId":"s"}`)
 	writeSession(t, home, 400, `{"sessionId":"t"}`)
-	chain := []proc.Process{{PID: 100}, {PID: 300}, {PID: 400}}
+	shell := []string{"/bin/sh", "-c", "crosschat hook claude"}
+	chain := []proc.Process{{PID: 100, Args: shell}, {PID: 300}, {PID: 400}}
 	for _, tc := range []struct {
 		name      string
 		ancestors []proc.Process
@@ -48,6 +49,9 @@ func TestClaudeHostIsTheNearestAncestorWithASessionsFile(t *testing.T) {
 	}{
 		{"nearest with a file", chain, 300, ""},
 		{"none has a file: the direct parent", []proc.Process{{PID: 100}, {PID: 200}}, 100, ""},
+		{"a headless claude -p under an interactive chat is its own host",
+			[]proc.Process{{PID: 150, Args: []string{"/v/2.1.353", "-p"}}, {PID: 300}}, 150, ""},
+		{"a login shell is passed over", []proc.Process{{PID: 100, Args: []string{"-zsh"}}, {PID: 400}}, 400, ""},
 		{"no parent", nil, 0, "claude host: this process has no parent"},
 	} {
 		got, err := Claude{}.Host(tc.ancestors, home)

@@ -111,6 +111,9 @@ func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.C
 	if err != nil {
 		return Result{}, err
 	}
+	if err := ensureScheduleRunner(ctx, reg); err != nil {
+		return Result{}, fmt.Errorf("schedule %d is set but its runner did not start: %w", id, err)
+	}
 	addr, err := address.Of(ctx, reg, to)
 	if err != nil {
 		return Result{}, err

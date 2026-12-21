@@ -316,8 +316,8 @@ export const CrosschatPlugin = async ({ client }) => {
   const perform = async (line) => {
     switch (line.kind) {
       case "interrupt":
-        // a session whose status never reached this plugin (busy before it loaded) is aborted all the same
-        if (status.get(line.session) === "idle") return;
+        // aborted whatever status this plugin last saw: crosschat asks only for a turn its record holds
+        // busy, and the busy status event can arrive after the prompt that started that turn
         checked(await client.session.abort({ path: { id: line.session } }));
         if (!(await idleWithin(line.session, IDLE_WAIT_MS))) throw new Error(`the session was still busy ${IDLE_WAIT_MS / 1000}s after the abort`);
         return;
