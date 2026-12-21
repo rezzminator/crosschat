@@ -27,11 +27,20 @@ var (
 	refreshEvery = 15 * time.Second
 )
 
-// Run delivers the mail of every running chat of eng on host through inject,
+// Run first records the session a Resumer's host was started on, then
+// delivers the mail of every running chat of eng on host through inject,
 // once a tick, and refreshes those chats through eng every refreshEvery,
 // first at once. It returns nil when the host is gone, ctx's error when ctx
 // ends.
 func Run(ctx context.Context, reg *registry.Registry, eng engine.Engine, host proc.Process, inject Inject) error {
+	if r, ok := eng.(engine.Resumer); ok {
+		if session := r.Resumed(host); session != "" {
+			e := registry.Event{Kind: registry.Start, Engine: eng.Name(), SessionID: session, Home: engine.Home(eng.Name()), Source: "resume", HostPID: host.PID, HostStart: host.Start}
+			if _, err := reg.Record(ctx, e); err != nil {
+				jsonlog.Error("waker", "record resumed session", "engine", eng.Name(), "session", session, "error", err.Error())
+			}
+		}
+	}
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	var refreshed time.Time

@@ -37,6 +37,13 @@ type SessionLister interface {
 	RunningSessions(home string) ([]string, error)
 }
 
+// Resumer is an engine whose host can open an existing session that no hook
+// announces until its first prompt; Resumed names that session from the
+// host's command line, "" when the host resumes none.
+type Resumer interface {
+	Resumed(host proc.Process) string
+}
+
 // ErrNotBuilt marks an engine adapter whose part is not built yet.
 var ErrNotBuilt = errors.New("not built yet")
 

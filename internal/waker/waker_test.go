@@ -39,6 +39,14 @@ func (f fakeEngine) Caller(context.Context, *registry.Registry, proc.Process, ma
 	return nil, nil
 }
 
+// resumerEngine is a fakeEngine whose host resumes session.
+type resumerEngine struct {
+	fakeEngine
+	session string
+}
+
+func (r resumerEngine) Resumed(proc.Process) string { return r.session }
+
 func self(t *testing.T) proc.Process {
 	t.Helper()
 	start, err := proc.Start(os.Getpid())
@@ -150,6 +158,45 @@ func TestRunDeliversEachMessageExactlyOnceWhileAHookDrainRaces(t *testing.T) {
 	}
 	if left, err := loopReg.Claim(context.Background(), chat.ChatID, registry.ByHook); err != nil || len(left) != 0 {
 		t.Fatalf("undelivered after the race = %+v, %v; want none", left, err)
+	}
+}
+
+// A host started to resume an ended chat gets that chat's queued mail before
+// any hook announces the session.
+func TestRunRecordsTheResumedSessionAndDeliversItsQueuedMail(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "codex", SessionID: "thread-1", HostPID: 1, HostStart: "an earlier host"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chat, err = reg.Record(ctx, registry.Event{Kind: registry.End, Engine: "codex", SessionID: "thread-1", Source: "exit"}); err != nil || chat.State != "ended" {
+		t.Fatalf("end chat = %+v, %v; want state ended", chat, err)
+	}
+	if _, err := reg.Send(ctx, chat, nil, "tester", "queued while ended", false); err != nil {
+		t.Fatal(err)
+	}
+	host := self(t)
+	got := make(chan string, 4)
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, reg, resumerEngine{fakeEngine{name: "codex"}, "thread-1"}, host, func(_ context.Context, c registry.Chat, text string) error {
+			got <- c.ChatID + "|" + c.State + "|" + strings.SplitN(text, "\n", 2)[0]
+			return nil
+		})
+	}()
+	select {
+	case line := <-got:
+		if want := chat.ChatID + "|idle|queued while ended"; line != want {
+			t.Fatalf("injected %q; want %q", line, want)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("queued mail not injected within 10s of the resumed host's waker starting")
+	}
+	cancel()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("Run = %v; want context.Canceled", err)
 	}
 }
 

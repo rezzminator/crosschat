@@ -74,6 +74,30 @@ func TestOpenCreatesAPrivateDatabaseAndRefusesANewerSchema(t *testing.T) {
 	}
 }
 
+func TestOpenRacingFirstOpensAllSucceed(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "state", "crosschat.db")
+	const n = 12
+	errs := make(chan error, n)
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		go func() {
+			<-start
+			r, err := Open(ctx, path)
+			if err == nil {
+				err = r.Close()
+			}
+			errs <- err
+		}()
+	}
+	close(start)
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("Open of %s racing %d other first opens: %v; want nil", path, n-1, err)
+		}
+	}
+}
+
 func TestRecordFollowsAChatThroughItsLife(t *testing.T) {
 	ctx := context.Background()
 	r := openTemp(t)

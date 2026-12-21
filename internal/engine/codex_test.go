@@ -39,6 +39,27 @@ func TestCodexHostIsTheNearestAncestorNamedCodex(t *testing.T) {
 	}
 }
 
+func TestCodexResumedIsTheThreadAfterResumeOnTheHostsCommandLine(t *testing.T) {
+	const thread = "01a29932-2eb4-7822-8c04-c80fd2cd38f5"
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"resume THREAD after global flags", []string{"/opt/bin/codex", "--disable", "memories", "resume", thread}, thread},
+		{"flags between resume and THREAD", []string{"codex", "resume", "-m", "gpt", thread}, thread},
+		{"resume --last names no thread", []string{"codex", "resume", "--last"}, ""},
+		{"a thread id without resume", []string{"codex", thread}, ""},
+		{"a fresh start", []string{"codex", "--no-daemon"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (Codex{}).Resumed(proc.Process{PID: 9, Args: tc.args}); got != tc.want {
+				t.Fatalf("Resumed(%q) = %q; want %q", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestCodexRefreshReadsTheLastNameOfTheSessionIndex(t *testing.T) {
 	home := t.TempDir()
 	base := registry.Chat{ChatID: "c1", SessionID: "t1", Home: home, HostPID: 500, HostStart: "x"}

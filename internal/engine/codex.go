@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 )
@@ -94,6 +95,23 @@ func CodexName(home, session string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// Resumed is the thread of `codex … resume THREAD`: Codex fires no hook for
+// a resumed thread until its first prompt, so mail queued for it would wait
+// for the user without this. `resume --last` and the picker name no thread.
+func (Codex) Resumed(host proc.Process) string {
+	for i, a := range host.Args {
+		if a != "resume" {
+			continue
+		}
+		for _, b := range host.Args[i+1:] {
+			if _, err := uuid.Parse(b); err == nil {
+				return b
+			}
+		}
+	}
+	return ""
 }
 
 // Refresh reads the thread's name from the session index; Codex does not say

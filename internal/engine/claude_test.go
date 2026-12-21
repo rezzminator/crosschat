@@ -3,6 +3,8 @@ package engine
 import (
 	"bufio"
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -110,15 +112,30 @@ func TestClaudeWakeWritesOneUserFrameToTheSocket(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		line, err := bufio.NewReader(conn).ReadString('\n')
+		reader := bufio.NewReader(conn)
+		line, err := reader.ReadString('\n')
 		if err != nil {
 			got <- "read: " + err.Error()
 			return
 		}
+		// Claude Code verifies the sender on the open connection: the sender
+		// must still be connected after its frame.
+		if err := conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+			got <- "deadline: " + err.Error()
+			return
+		}
+		if _, err := reader.ReadByte(); !errors.Is(err, os.ErrDeadlineExceeded) {
+			got <- fmt.Sprintf("after the frame the sender hung up or wrote (err %v); want it connected and silent", err)
+			return
+		}
 		got <- line
 	}()
+	start := time.Now()
 	if err := (Claude{}).Wake(context.Background(), registry.Chat{ChatID: "c1", Wake: socket}, "hello \"you\""); err != nil {
 		t.Fatal(err)
+	}
+	if took := time.Since(start); took >= wakeLinger {
+		t.Fatalf("Wake took %v; want it to end when the receiver closes, before wakeLinger %v", took, wakeLinger)
 	}
 	select {
 	case line := <-got:

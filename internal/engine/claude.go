@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -32,6 +33,9 @@ type ClaudeSession struct {
 
 // wakeTimeout bounds one socket write.
 const wakeTimeout = 5 * time.Second
+
+// wakeLinger is how long Wake keeps the connection open after its frame.
+const wakeLinger = 2 * time.Second
 
 func (Claude) Name() string { return "claude" }
 
@@ -150,6 +154,14 @@ func (Claude) Wake(ctx context.Context, c registry.Chat, text string) error {
 	if _, err := conn.Write(append(frame, '\n')); err != nil {
 		return fmt.Errorf("claude wake of chat %s: write %s: %w", c.ChatID, socket, err)
 	}
+	// Claude Code verifies the sender's pid on the open connection; a frame
+	// whose sender already hung up arrives "from an unidentified session" and
+	// a bypass-mode receiver holds it behind a dialog. Stay connected until
+	// Claude Code closes or wakeLinger passes; it never sends a byte.
+	if err := conn.SetReadDeadline(time.Now().Add(wakeLinger)); err != nil {
+		return fmt.Errorf("claude wake of chat %s: %w", c.ChatID, err)
+	}
+	_, _ = io.Copy(io.Discard, conn) // ends on EOF or the deadline; neither is a delivery failure
 	return nil
 }
 

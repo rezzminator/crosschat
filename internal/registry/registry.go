@@ -18,8 +18,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
 )
 
 // Registry is an open database.
@@ -31,10 +32,43 @@ type Registry struct {
 // uriPath escapes what SQLite's URI parser would read as syntax.
 var uriPath = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
 
+// openRetry bounds how long Open retries a database another process is
+// creating or migrating at the same moment.
+const openRetry = 10 * time.Second
+
 // Open opens (creating 0700/0600 when absent) and migrates the database at
 // path. Every connection waits 5 s on a concurrent writer, runs in WAL mode,
-// and opens its write transactions with BEGIN IMMEDIATE.
+// and opens its write transactions with BEGIN IMMEDIATE. A first open racing
+// another process's (an engine starts its hooks and MCP child together) can
+// get SQLITE_BUSY with no busy-handler wait, from the WAL switch or the
+// migration; Open retries that for openRetry.
 func Open(ctx context.Context, path string) (*Registry, error) {
+	deadline := time.Now().Add(openRetry)
+	for {
+		r, err := openOnce(ctx, path)
+		if err == nil || !busy(err) || !time.Now().Before(deadline) {
+			return r, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, errors.Join(err, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// busy reports an SQLITE_BUSY or SQLITE_LOCKED result (primary codes 5 and 6).
+func busy(err error) bool {
+	var e *sqlite.Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	code := e.Code() & 0xff
+	return code == 5 || code == 6
+}
+
+// openOnce is one attempt of Open.
+func openOnce(ctx context.Context, path string) (*Registry, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("create state directory for %s: %w", path, err)
 	}
