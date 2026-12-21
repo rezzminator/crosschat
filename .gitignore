@@ -1,0 +1,5 @@
+/dist/
+/crosschat
+/scripts/leak-terms.txt
+*.test
+/tmp/

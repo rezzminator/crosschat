@@ -1,0 +1,125 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/rezzminator/crosschat/internal/testjail"
+	"github.com/rezzminator/crosschat/internal/tools"
+)
+
+func TestMain(m *testing.M) { os.Exit(testjail.Run(m)) }
+
+func runCLI(t *testing.T, stdin string, args ...string) (int, string, string) {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	code := Run(context.Background(), args, strings.NewReader(stdin), &out, &errOut, "1.0.0")
+	return code, out.String(), errOut.String()
+}
+
+func TestRunRefusesWhatItCannotParse(t *testing.T) {
+	for _, tc := range []struct {
+		args   []string
+		stderr string
+	}{
+		{[]string{"fly"}, "crosschat: unknown command \"fly\"\n" + usage() + "\n"},
+		{[]string{"ls", "--bogus"}, "crosschat ls: unknown flag --bogus\nusage: crosschat ls [--all] [--engine E] [--directory D] [--json]\n"},
+		{[]string{"ls", "--engine"}, "crosschat ls: --engine needs a value\nusage: crosschat ls [--all] [--engine E] [--directory D] [--json]\n"},
+		{[]string{"ls", "--json=yes"}, "crosschat ls: --json takes no value\nusage: crosschat ls [--all] [--engine E] [--directory D] [--json]\n"},
+		{[]string{"status"}, "crosschat status: status takes 1 argument(s), got 0\nusage: crosschat status CHAT [--json]\n"},
+		{[]string{"call", "a", "b", "--wait", "soon"}, "crosschat call: --wait \"soon\" is not a number of seconds\n"},
+		{[]string{"whoami"}, "crosschat whoami: --chat is required (a shell is not a chat)\n"},
+		{[]string{"mcp"}, "crosschat mcp: --engine is required\n"},
+		{[]string{"watch", "--engine", "vim", "--host-pid", "1"}, "crosschat watch: unknown engine \"vim\" (want claude, codex or opencode)\n"},
+		{[]string{"watch", "--engine", "opencode", "--host-pid", "x"}, "crosschat watch: --host-pid \"x\" is not a process id\n"},
+		{[]string{"tool", "--list", "ls"}, "crosschat tool --list takes no tool name\n"},
+	} {
+		code, out, errOut := runCLI(t, "", tc.args...)
+		if code != 2 || out != "" || errOut != tc.stderr {
+			t.Errorf("%v = %d, stdout %q, stderr\n%q\nwant 2, stderr\n%q", tc.args, code, out, errOut, tc.stderr)
+		}
+	}
+	if code, out, _ := runCLI(t, ""); code != 2 || out != usage()+"\n" {
+		t.Errorf("no arguments = %d, %q; want 2 and the usage", code, out)
+	}
+	if code, out, _ := runCLI(t, "", "version"); code != 0 || out != "crosschat 1.0.0\n" {
+		t.Errorf("version = %d, %q", code, out)
+	}
+}
+
+func TestParseTakesFlagsAnywhere(t *testing.T) {
+	c, err := parse([]string{"--wait", "5", "to", "--from=me", "--", "--not-a-flag"}, map[string]bool{"wait": true, "from": true})
+	if err != nil || strings.Join(c.positional, "|") != "to|--not-a-flag" || c.flags["wait"] != "5" || c.flags["from"] != "me" || len(c.flags) != 2 {
+		t.Fatalf("parse = %+v, %v", c, err)
+	}
+	if _, err := parse([]string{"--wait", "1", "--wait", "2"}, map[string]bool{"wait": true}); err == nil || err.Error() != "--wait given twice" {
+		t.Fatalf("parse(twice) error = %v", err)
+	}
+}
+
+// A chat's life through the command line: its hooks record it, a shell
+// names it and writes to it while it is ended, and its next prompt's hook
+// hands the message over.
+func TestHookCallAndDrainRoundTrip(t *testing.T) {
+	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	fixture := func(name string) string {
+		raw, err := os.ReadFile(filepath.Join("..", "capture", "testdata", "claude", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	const sid = "3b15550b-698d-4a07-af1f-fc06ff5cfe6c"
+	steps := []struct {
+		stdin string
+		args  []string
+		code  int
+		out   string
+	}{
+		{fixture("session-start-startup.json"), []string{"hook", "claude"}, 0, ""},
+		{"", []string{"name", "pinged", "--chat", sid}, 0, "named \"pinged\"; address \"pinged\"\n"},
+		{"", []string{"ls", "--engine", "codex"}, 0, "no chats\n"},
+		{`{"session_id":"` + sid + `","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}`, []string{"hook", "claude"}, 0, ""},
+		{"", []string{"call", "pinged", "are you there"}, 0, "message 1 to \"pinged\" (ended): queued: the receiver is not running; it gets the message when it is resumed\n"},
+		{fixture("user-prompt-submit.json"), []string{"hook", "claude"}, 0,
+			`{"hookSpecificOutput":{"additionalContext":"are you there\n\n— crosschat message from a shell (tester); it has no reply address.","hookEventName":"UserPromptSubmit"}}` + "\n"},
+		{"{not json", []string{"hook", "claude"}, 0, ""},
+		{`{"name":"pinged"}`, []string{"tool", "whoami", "--engine", "claude"}, 1, "crosschat: whoami needs --caller\n"},
+		{`{"chat":"nobody"}`, []string{"tool", "status", "--engine", "claude"}, 1, "crosschat: no chat matches \"nobody\"\n"},
+		{`{"chat":"pinged"}`, []string{"tool", "last", "--engine", "claude"}, 0, "\"pinged\" has no answer recorded yet\n"},
+	}
+	for _, s := range steps {
+		code, out, errOut := runCLI(t, s.stdin, s.args...)
+		if code != s.code || out != s.out {
+			t.Fatalf("%v = %d\nstdout %q\nstderr %q\nwant %d, %q", s.args, code, out, errOut, s.code, s.out)
+		}
+	}
+	code, out, _ := runCLI(t, "", "status", "pinged", "--json")
+	var status struct {
+		SessionID   string `json:"session_id"`
+		State       string `json:"state"`
+		PromptCount int    `json:"prompt_count"`
+		Directory   string `json:"directory"`
+	}
+	if err := json.Unmarshal([]byte(out), &status); code != 0 || err != nil || status.SessionID != sid || status.State != "busy" || status.PromptCount != 1 || status.Directory != "/work/demo" {
+		t.Fatalf("status --json = %d, %s; want busy, 1 prompt, /work/demo", code, out)
+	}
+}
+
+func TestToolListPrintsEverySpec(t *testing.T) {
+	code, out, _ := runCLI(t, "", "tool", "--list")
+	var specs []tools.Spec
+	if err := json.Unmarshal([]byte(out), &specs); code != 0 || err != nil || len(specs) != len(tools.Specs) || len(specs) == 0 {
+		t.Fatalf("tool --list = %d, %v; want %d specs", code, err, len(tools.Specs))
+	}
+	for i, s := range specs {
+		if s.Name != tools.Specs[i].Name || s.Description != tools.Specs[i].Description {
+			t.Errorf("spec %d = %s; want %s", i, s.Name, tools.Specs[i].Name)
+		}
+	}
+}

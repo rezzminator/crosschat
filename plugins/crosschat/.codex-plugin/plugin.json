@@ -1,0 +1,22 @@
+{
+  "name": "crosschat",
+  "version": "0.1.0",
+  "description": "One record of every chat across Claude Code, Codex and OpenCode, and messages between chats of different engines, with no terminal multiplexer. Tools: ls, status, last, call, whoami, name.",
+  "author": {
+    "name": "rezzminator · Professor",
+    "url": "https://github.com/rezzminator/professor"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/rezzminator/crosschat",
+  "homepage": "https://github.com/rezzminator/crosschat",
+  "keywords": [
+    "codex",
+    "claude-code",
+    "opencode",
+    "mcp",
+    "chat",
+    "professor"
+  ],
+  "mcpServers": "./mcp.json",
+  "hooks": "./hooks/codex-hooks.json"
+}

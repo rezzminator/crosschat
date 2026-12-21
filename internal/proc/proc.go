@@ -1,0 +1,70 @@
+// Package proc reads process facts with no exec: whether a process is alive
+// with a recorded start time (against pid reuse), its start time, and its
+// chain of ancestors.
+//
+//   - Alive, Start, Ancestors, Process: this file.
+//   - proc_darwin.go: the facts from sysctl (kern.proc.pid, kern.procargs2).
+//   - proc_linux.go: the facts from /proc.
+//   - proc_exe_darwin.go, proc_exe_linux.go: Executable, the path of the program a pid runs.
+package proc
+
+import "errors"
+
+// Process is one process: its pid, start time and arguments.
+type Process struct {
+	PID   int
+	Start string
+	Args  []string
+}
+
+// ErrNoProcess is returned for a pid no process holds.
+var ErrNoProcess = errors.New("no such process")
+
+// Alive reports whether pid runs and, when start is recorded, started then.
+// An unrecorded start (empty) is checked by existence alone. Only a pid no
+// process holds is dead: a read that fails otherwise could not look, and a
+// failure to look never ends a chat.
+func Alive(pid int, start string) bool {
+	if pid <= 0 {
+		return false
+	}
+	now, err := Start(pid)
+	if err != nil {
+		return !errors.Is(err, ErrNoProcess)
+	}
+	return start == "" || now == start
+}
+
+// Start is the start time of pid, an opaque string equal across reads for one
+// process and different for a later process reusing the pid.
+func Start(pid int) (string, error) {
+	info, err := read(pid)
+	if err != nil {
+		return "", err
+	}
+	return info.start, nil
+}
+
+// Ancestors lists pid's parent, its parent, and so on up to (not including)
+// pid 1, nearest first. A parent whose facts cannot be read ends the chain.
+func Ancestors(pid int) ([]Process, error) {
+	info, err := read(pid)
+	if err != nil {
+		return nil, err
+	}
+	var chain []Process
+	for parent := info.ppid; parent > 1 && len(chain) < 64; {
+		up, err := read(parent)
+		if err != nil {
+			break
+		}
+		chain = append(chain, Process{PID: parent, Start: up.start, Args: args(parent)})
+		parent = up.ppid
+	}
+	return chain, nil
+}
+
+type facts struct {
+	ppid  int
+	start string
+}

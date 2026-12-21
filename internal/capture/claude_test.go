@@ -1,0 +1,154 @@
+package capture
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/testjail"
+)
+
+func TestMain(m *testing.M) { os.Exit(testjail.Run(m)) }
+
+func fixture(t *testing.T, name string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("testdata", "claude", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// claudeHome makes a Claude home holding the sessions file of pid.
+func claudeHome(t *testing.T, pid int, body string) string {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	if err := os.MkdirAll(filepath.Join(home, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "sessions", strconv.Itoa(pid)+".json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return home
+}
+
+func TestClaudeHookMapsEachRecordedFixture(t *testing.T) {
+	const sid, cleared = "3b15550b-698d-4a07-af1f-fc06ff5cfe6c", "e6b869be-75ca-4726-a5f9-2ccea9020f66"
+	home := claudeHome(t, 4242, `{"sessionId":"`+sid+`","name":"auto-name","nameSource":"auto","messagingSocketPath":"/s.sock"}`)
+	ancestors := []proc.Process{{PID: 4100, Start: "a"}, {PID: 4242, Start: "b"}}
+	base := registry.Event{Engine: "claude", Home: home, HostPID: 4242, HostStart: "b", Wake: "/s.sock"}
+	with := func(f func(*registry.Event)) registry.Event { e := base; f(&e); return e }
+	for _, tc := range []struct {
+		file string
+		want HookInput
+	}{
+		{"session-start-startup.json", HookInput{HookEvent: "SessionStart", Record: true, Event: with(func(e *registry.Event) {
+			e.Kind, e.SessionID, e.Source, e.Directory, e.Model, e.Name, e.NameSource = registry.Start, sid, "startup", "/work/demo", "claude-haiku-5-5", "auto-name", "auto"
+			e.TranscriptPath = "/work/.claude/projects/-work-demo/" + sid + ".jsonl"
+		})}},
+		{"session-start-titled.json", HookInput{HookEvent: "SessionStart", Record: true, Event: with(func(e *registry.Event) {
+			e.Kind, e.SessionID, e.Source, e.Directory, e.Name, e.NameSource = registry.Start, cleared, "clear", "/work/demo", "probe-renamed", "user"
+			e.TranscriptPath = "/work/.claude/projects/-work-demo/" + cleared + ".jsonl"
+		})}},
+		{"user-prompt-submit.json", HookInput{HookEvent: "UserPromptSubmit", Record: true, Event: with(func(e *registry.Event) {
+			e.Kind, e.SessionID, e.Prompt, e.Directory, e.Name, e.NameSource = registry.Prompt, sid, "PROBE-1: reply with the single word pong", "/work/demo", "auto-name", "auto"
+			e.TranscriptPath = "/work/.claude/projects/-work-demo/" + sid + ".jsonl"
+		})}},
+		{"stop.json", HookInput{HookEvent: "Stop", Record: true, Event: with(func(e *registry.Event) {
+			e.Kind, e.SessionID, e.Answer, e.Model, e.Effort, e.Name, e.NameSource = registry.Stop, sid, "pong", "claude-haiku-5-5", "medium", "auto-name", "auto"
+		})}},
+		// The sessions file names another session: its name is not this session's.
+		{"session-end-exit.json", HookInput{HookEvent: "SessionEnd", Record: true, Event: with(func(e *registry.Event) {
+			e.Kind, e.SessionID, e.Source = registry.End, cleared, "prompt_input_exit"
+		})}},
+		{"session-end-clear.json", HookInput{}},
+	} {
+		got, err := claudeHook(fixture(t, tc.file), ancestors)
+		if err != nil || got != tc.want {
+			t.Errorf("%s: claudeHook =\n %+v, %v\nwant\n %+v", tc.file, got, err, tc.want)
+		}
+	}
+	for _, tc := range []struct{ name, input, err string }{
+		{"sub-agent", `{"session_id":"x","hook_event_name":"Stop","agent_id":"a1"}`, ""},
+		{"malformed", `{`, "decode claude hook input: unexpected end of JSON input"},
+		{"no session", `{"hook_event_name":"Stop"}`, "claude Stop hook input has no session_id"},
+		{"uncaptured hook", `{"session_id":"x","hook_event_name":"PreToolUse"}`, `claude hook "PreToolUse" is not captured`},
+	} {
+		got, err := claudeHook([]byte(tc.input), ancestors)
+		if got != (HookInput{}) || (err == nil) != (tc.err == "") || (err != nil && err.Error() != tc.err) {
+			t.Errorf("%s: claudeHook = %+v, %v; want nothing, %q", tc.name, got, err, tc.err)
+		}
+	}
+}
+
+func TestHookDrainsPendingMailIntoTheHookOutput(t *testing.T) {
+	ctx := context.Background()
+	const sid = "3b15550b-698d-4a07-af1f-fc06ff5cfe6c"
+	claudeHome(t, 4242, `{"sessionId":"`+sid+`"}`)
+	ancestors := []proc.Process{{PID: 4242, Start: "b"}}
+	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	letter := "hi\n\n— crosschat message from a shell (tester); it has no reply address."
+	for _, tc := range []struct {
+		file, mail, want string
+	}{
+		{"session-start-startup.json", "", ""},
+		{"user-prompt-submit.json", "hi", `{"hookSpecificOutput":{"additionalContext":` + quote(letter) + `,"hookEventName":"UserPromptSubmit"}}` + "\n"},
+		{"stop.json", "hi", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
+		{"session-start-startup.json", "hi", `{"hookSpecificOutput":{"additionalContext":` + quote(letter) + `,"hookEventName":"SessionStart"}}` + "\n"},
+		{"stop.json", "", ""},
+	} {
+		if tc.mail != "" {
+			c, found, err := reg.BySession(ctx, "claude", sid)
+			if err != nil || !found {
+				t.Fatalf("%s: chat of %s = %v, %v", tc.file, sid, found, err)
+			}
+			if _, err := reg.Send(ctx, c, nil, "tester", tc.mail, false); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var out bytes.Buffer
+		if err := Hook(ctx, reg, "claude", bytes.NewReader(fixture(t, tc.file)), &out, ancestors); err != nil {
+			t.Fatalf("%s: Hook = %v", tc.file, err)
+		}
+		if out.String() != tc.want {
+			t.Errorf("%s: hook output = %q; want %q", tc.file, out.String(), tc.want)
+		}
+	}
+	c, _, err := reg.BySession(ctx, "claude", sid)
+	if err != nil || c.State != registry.StateIdle || c.LastAnswer != "pong" || c.PromptCount != 1 {
+		t.Fatalf("chat after the hooks = %+v, %v; want idle, answer pong, 1 prompt", c, err)
+	}
+	if pending, err := reg.Claim(ctx, c.ChatID, registry.ByHook); err != nil || len(pending) != 0 {
+		t.Fatalf("mail left after the drains = %+v, %v; want none", pending, err)
+	}
+	if err := Hook(ctx, reg, "pane", bytes.NewReader(nil), &bytes.Buffer{}, ancestors); err == nil || err.Error() != `hook: engine "pane" has no hook command` {
+		t.Fatalf("Hook(pane) error = %v", err)
+	}
+}
+
+func quote(s string) string {
+	var b bytes.Buffer
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\n':
+			b.WriteString(`\n`)
+		case '"':
+			b.WriteString(`\"`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}

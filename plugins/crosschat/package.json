@@ -1,0 +1,17 @@
+{
+  "name": "crosschat",
+  "version": "0.1.0",
+  "description": "OpenCode plugin of crosschat: one record of every chat and messages between chats of different engines.",
+  "type": "module",
+  "main": "./opencode.js",
+  "exports": "./opencode.js",
+  "license": "MIT",
+  "engines": {
+    "opencode": ">=1.0.0 <2.0.0"
+  },
+  "files": [
+    "opencode.js",
+    "libexec",
+    ".claude-plugin/plugin.json"
+  ]
+}

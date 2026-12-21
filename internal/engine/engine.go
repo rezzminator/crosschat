@@ -1,0 +1,68 @@
+// Package engine holds everything engine-specific in Go behind one interface:
+// how to find a chat's host process, refresh what the engine knows of a
+// chat, wake a chat with text, and name the chat a tool call came from.
+//
+//   - Engine, For, Home: this file; For is the only lookup.
+//   - claude.go: Claude Code (sessions files, the messaging socket).
+//   - codex.go: Codex (session_index.jsonl names, `codex queue`).
+//   - opencode.go: OpenCode (the plugin's lines; Wake always fails, the waker injects).
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+)
+
+// Engine is one engine's adapter.
+type Engine interface {
+	Name() string
+	// Host finds the engine process hosting the session a hook or child belongs to.
+	Host(ancestors []proc.Process, home string) (proc.Process, error)
+	// Refresh reads what the engine itself knows of one running chat (name, state, wake handle).
+	// An event of Kind 0 is no change.
+	Refresh(ctx context.Context, c registry.Chat) (registry.Event, error)
+	// Wake injects text into a running chat so that it starts, or queues into, a turn.
+	Wake(ctx context.Context, c registry.Chat, text string) error
+	// Caller names the chat a tool call came from.
+	Caller(ctx context.Context, reg *registry.Registry, host proc.Process, meta map[string]any, args map[string]any) (*registry.Chat, error)
+}
+
+// SessionLister is an engine that keeps its own list of running sessions,
+// which doctor compares with the registry.
+type SessionLister interface {
+	RunningSessions(home string) ([]string, error)
+}
+
+// ErrNotBuilt marks an engine adapter whose part is not built yet.
+var ErrNotBuilt = errors.New("not built yet")
+
+var engines = map[string]Engine{
+	"claude":   Claude{},
+	"codex":    Codex{},
+	"opencode": OpenCode{},
+}
+
+// For is the engine of name.
+func For(name string) (Engine, error) {
+	if e, ok := engines[name]; ok {
+		return e, nil
+	}
+	return nil, fmt.Errorf("unknown engine %q (want claude, codex or opencode)", name)
+}
+
+// Home is the engine home this process sees for engine name: the directory
+// the engine keeps its sessions in.
+func Home(name string) string {
+	e, err := For(name)
+	if err != nil {
+		return ""
+	}
+	if h, ok := e.(interface{ Home() string }); ok {
+		return h.Home()
+	}
+	return ""
+}

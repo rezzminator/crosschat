@@ -1,0 +1,188 @@
+package waker
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+
+	"github.com/rezzminator/crosschat/internal/capture"
+	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+)
+
+// ackTimeout bounds the wait for the plugin's ack of one inject.
+var ackTimeout = 10 * time.Second
+
+// line is one JSON line either way; op names it, the rest is per op.
+type line struct {
+	Op      string `json:"op"`
+	ID      int64  `json:"id,omitempty"`
+	Session string `json:"session,omitempty"`
+	Text    string `json:"text,omitempty"`
+	OK      bool   `json:"ok,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+// watcher is one `crosschat watch`: the inject lines it writes and the acks
+// it waits for.
+type watcher struct {
+	mu      sync.Mutex // guards out, next and acks
+	out     io.Writer
+	next    int64
+	acks    map[int64]chan line
+	timeout time.Duration
+}
+
+// Watch runs the line protocol of a plugin-hosted engine on host: event lines
+// from in go to capture, ack lines to the inject waiting for them, inject
+// lines go to out. At the end of in it records End (reason exit) for every
+// running chat of host and returns.
+func Watch(ctx context.Context, reg *registry.Registry, eng engine.Engine, host proc.Process, in io.Reader, out io.Writer) error {
+	w := &watcher{out: out, acks: map[int64]chan line{}, timeout: ackTimeout}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, reg, eng, host, w.inject) }()
+
+	reader := bufio.NewReaderSize(in, 64<<10)
+	var readErr error
+	for {
+		raw, err := readLine(reader, capture.MaxHookInput)
+		if errors.Is(err, errLineTooLong) {
+			jsonlog.Error("watch", "line over the size limit dropped", "engine", eng.Name(), "limit", capture.MaxHookInput)
+			continue
+		}
+		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				readErr = err
+			}
+			break
+		}
+		var l line
+		if err := json.Unmarshal(raw, &l); err != nil {
+			jsonlog.Error("watch", "malformed line", "engine", eng.Name(), "error", err.Error())
+			continue
+		}
+		if l.Op == "ack" {
+			w.ack(l)
+			continue
+		}
+		if err := capture.Line(ctx, reg, eng.Name(), host, raw); err != nil {
+			jsonlog.Error("watch", "line not recorded", "engine", eng.Name(), "op", l.Op, "error", err.Error())
+		}
+	}
+	cancel()
+	<-done
+	endErr := endAll(context.WithoutCancel(ctx), reg, eng.Name(), host)
+	if readErr != nil {
+		readErr = fmt.Errorf("watch %s: read: %w", eng.Name(), readErr)
+	}
+	return errors.Join(readErr, endErr)
+}
+
+// errLineTooLong marks a line over the limit, read to its end and dropped.
+var errLineTooLong = errors.New("line too long")
+
+// readLine reads one line without its newline. A line over limit bytes is
+// read to its end and dropped with errLineTooLong, so one oversized line never
+// ends the protocol; io.EOF ends it (a last line with no newline still counts).
+func readLine(r *bufio.Reader, limit int) ([]byte, error) {
+	var buf []byte
+	over := false
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if !over {
+			if len(buf)+len(chunk) > limit+1 {
+				over, buf = true, nil
+			} else {
+				buf = append(buf, chunk...)
+			}
+		}
+		switch {
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case err != nil && (!errors.Is(err, io.EOF) || (len(buf) == 0 && !over)):
+			return nil, err
+		case over:
+			return nil, errLineTooLong
+		}
+		return bytes.TrimSuffix(buf, []byte("\n")), nil
+	}
+}
+
+// endAll records End with reason exit for every running chat of engine on host.
+func endAll(ctx context.Context, reg *registry.Registry, engineName string, host proc.Process) error {
+	chats, err := reg.OnHost(ctx, engineName, host.PID, host.Start)
+	if err != nil {
+		return err
+	}
+	var errs error
+	for _, c := range chats {
+		_, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: engineName, SessionID: c.SessionID, Source: "exit"})
+		errs = errors.Join(errs, err)
+	}
+	return errs
+}
+
+// inject writes one inject line and waits for its ack.
+func (w *watcher) inject(ctx context.Context, c registry.Chat, text string) error {
+	w.mu.Lock()
+	w.next++
+	id := w.next
+	ch := make(chan line, 1)
+	w.acks[id] = ch
+	raw, err := json.Marshal(line{Op: "inject", ID: id, Session: c.SessionID, Text: text})
+	if err == nil {
+		_, err = w.out.Write(append(raw, '\n'))
+	}
+	w.mu.Unlock()
+	defer func() {
+		w.mu.Lock()
+		delete(w.acks, id)
+		w.mu.Unlock()
+	}()
+	if err != nil {
+		return fmt.Errorf("inject %d into session %s: %w", id, c.SessionID, err)
+	}
+	timer := time.NewTimer(w.timeout)
+	defer timer.Stop()
+	select {
+	case a := <-ch:
+		if !a.OK {
+			if a.Error == "" {
+				a.Error = "refused without a reason"
+			}
+			return fmt.Errorf("inject %d into session %s: %s", id, c.SessionID, a.Error)
+		}
+		return nil
+	case <-timer.C:
+		return fmt.Errorf("inject %d into session %s: no ack in %s", id, c.SessionID, w.timeout)
+	case <-ctx.Done():
+		return fmt.Errorf("inject %d into session %s: %w", id, c.SessionID, ctx.Err())
+	}
+}
+
+// ack hands an ack line to the inject waiting for it; an ack nobody waits
+// for (late, or unknown id) is logged.
+func (w *watcher) ack(l line) {
+	w.mu.Lock()
+	ch := w.acks[l.ID]
+	w.mu.Unlock()
+	if ch == nil {
+		jsonlog.Error("watch", "ack for no waiting inject", "id", l.ID)
+		return
+	}
+	select {
+	case ch <- l:
+	default: // a second ack of one inject
+		jsonlog.Error("watch", "duplicate ack", "id", l.ID)
+	}
+}

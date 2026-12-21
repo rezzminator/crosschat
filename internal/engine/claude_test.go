@@ -1,0 +1,177 @@
+package engine
+
+import (
+	"bufio"
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/testjail"
+)
+
+func TestMain(m *testing.M) { os.Exit(testjail.Run(m)) }
+
+// writeSession writes {home}/sessions/{pid}.json with body.
+func writeSession(t *testing.T, home string, pid int, body string) {
+	t.Helper()
+	dir := filepath.Join(home, "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, strconv.Itoa(pid)+".json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestClaudeHostIsTheNearestAncestorWithASessionsFile(t *testing.T) {
+	home := t.TempDir()
+	writeSession(t, home, 300, `{"sessionId":"s"}`)
+	writeSession(t, home, 400, `{"sessionId":"t"}`)
+	chain := []proc.Process{{PID: 100}, {PID: 300}, {PID: 400}}
+	for _, tc := range []struct {
+		name      string
+		ancestors []proc.Process
+		want      int
+		err       string
+	}{
+		{"nearest with a file", chain, 300, ""},
+		{"none has a file: the direct parent", []proc.Process{{PID: 100}, {PID: 200}}, 100, ""},
+		{"no parent", nil, 0, "claude host: this process has no parent"},
+	} {
+		got, err := Claude{}.Host(tc.ancestors, home)
+		if got.PID != tc.want || (err == nil) != (tc.err == "") || (err != nil && err.Error() != tc.err) {
+			t.Errorf("%s: Host = %d, %v; want %d, %q", tc.name, got.PID, err, tc.want, tc.err)
+		}
+	}
+}
+
+func TestClaudeRefreshReadsTheSessionsFile(t *testing.T) {
+	home := t.TempDir()
+	base := registry.Chat{ChatID: "c1", SessionID: "s1", Home: home, HostPID: 500, HostStart: "x", State: registry.StateIdle, Wake: "/w"}
+	named := base
+	named.Name, named.NameSource = "alpha", "user"
+	for _, tc := range []struct {
+		name string
+		file string // "" = no sessions file
+		chat registry.Chat
+		want registry.Event
+	}{
+		{"no file: no change", "", base, registry.Event{}},
+		{"same state and socket: no change", `{"sessionId":"s1","status":"idle","messagingSocketPath":"/w"}`, base, registry.Event{}},
+		{"derived name is not taken", `{"sessionId":"s1","name":"derived-x","nameSource":"derived","status":"idle","messagingSocketPath":"/w"}`, base, registry.Event{}},
+		{"busy", `{"sessionId":"s1","status":"busy","messagingSocketPath":"/w"}`, base,
+			registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "s1", HostPID: 500, HostStart: "x", Home: home, Wake: "/w", State: "busy"}},
+		{"user name", `{"sessionId":"s1","name":"alpha","nameSource":"user","status":"idle","messagingSocketPath":"/w"}`, base,
+			registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "s1", HostPID: 500, HostStart: "x", Home: home, Wake: "/w", State: "idle", Name: "alpha", NameSource: "user"}},
+		{"same user name: no change", `{"sessionId":"s1","name":"alpha","nameSource":"user","status":"idle","messagingSocketPath":"/w"}`, named, registry.Event{}},
+		{"new socket", `{"sessionId":"s1","status":"idle","messagingSocketPath":"/w2"}`, base,
+			registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "s1", HostPID: 500, HostStart: "x", Home: home, Wake: "/w2", State: "idle"}},
+		{"another session: an unreported clear", `{"sessionId":"s2","status":"busy","messagingSocketPath":"/w"}`, base,
+			registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s2", Source: "clear", HostPID: 500, HostStart: "x", Home: home, Wake: "/w"}},
+	} {
+		os.RemoveAll(filepath.Join(home, "sessions"))
+		if tc.file != "" {
+			writeSession(t, home, 500, tc.file)
+		}
+		got, err := Claude{}.Refresh(context.Background(), tc.chat)
+		if err != nil || got != tc.want {
+			t.Errorf("%s: Refresh = %+v, %v; want %+v", tc.name, got, err, tc.want)
+		}
+	}
+	writeSession(t, home, 500, `{not json`)
+	if _, err := (Claude{}).Refresh(context.Background(), base); err == nil {
+		t.Errorf("Refresh(malformed sessions file) = nil error; want one")
+	}
+}
+
+func TestClaudeWakeWritesOneUserFrameToTheSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ccw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "s")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			got <- "accept: " + err.Error()
+			return
+		}
+		defer conn.Close()
+		line, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			got <- "read: " + err.Error()
+			return
+		}
+		got <- line
+	}()
+	if err := (Claude{}).Wake(context.Background(), registry.Chat{ChatID: "c1", Wake: socket}, "hello \"you\""); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case line := <-got:
+		want := `{"message":{"content":"hello \"you\"","role":"user"},"type":"user"}` + "\n"
+		if line != want {
+			t.Fatalf("frame = %q; want %q", line, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no frame read within 5s")
+	}
+
+	for _, tc := range []struct {
+		name, wake, env, err string
+	}{
+		{"no socket anywhere", "", "", "claude wake of chat c1: no messaging socket recorded"},
+		{"env socket absent", "", filepath.Join(dir, "gone"), "claude wake of chat c1: dial unix " + filepath.Join(dir, "gone") + ": connect: no such file or directory"},
+	} {
+		t.Setenv("CLAUDE_CODE_MESSAGING_SOCKET", tc.env)
+		err := Claude{}.Wake(context.Background(), registry.Chat{ChatID: "c1", Wake: tc.wake}, "x")
+		if err == nil || err.Error() != tc.err {
+			t.Errorf("%s: Wake error = %v; want %q", tc.name, err, tc.err)
+		}
+	}
+}
+
+func TestClaudeCallerNamesTheHostsChat(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", home)
+	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	start, err := proc.Start(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := proc.Process{PID: os.Getpid(), Start: start}
+
+	if _, err := (Claude{}).Caller(ctx, reg, host, nil, nil); err == nil {
+		t.Fatal("Caller with no chat and no sessions file = nil error; want one")
+	}
+	writeSession(t, home, host.PID, `{"sessionId":"adopted","name":"beta","nameSource":"user","messagingSocketPath":"/sock"}`)
+	adopted, err := Claude{}.Caller(ctx, reg, host, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.SessionID != "adopted" || adopted.Name != "beta" || adopted.NameSource != "user" || adopted.Wake != "/sock" || adopted.HostPID != host.PID || adopted.HostStart != start || adopted.Home != home {
+		t.Fatalf("adopted caller = %+v; want session adopted, name beta (user), socket /sock, host %d/%s, home %s", adopted, host.PID, start, home)
+	}
+	again, err := Claude{}.Caller(ctx, reg, host, nil, nil)
+	if err != nil || again.ChatID != adopted.ChatID {
+		t.Fatalf("second Caller = %+v, %v; want chat %s from the registry", again, err, adopted.ChatID)
+	}
+}

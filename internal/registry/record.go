@@ -1,0 +1,293 @@
+package registry
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+)
+
+// Kind is what happened to a chat.
+type Kind int
+
+// Kinds of Event; zero is no event.
+const (
+	Start Kind = iota + 1
+	Prompt
+	Stop
+	End
+	Refresh
+)
+
+func (k Kind) String() string {
+	switch k {
+	case Start:
+		return "start"
+	case Prompt:
+		return "prompt"
+	case Stop:
+		return "stop"
+	case End:
+		return "end"
+	case Refresh:
+		return "refresh"
+	}
+	return fmt.Sprintf("kind(%d)", int(k))
+}
+
+// Event is one fact about one engine session, the only input Record takes.
+type Event struct {
+	Kind           Kind
+	Engine         string // claude | codex | opencode
+	SessionID      string
+	Home           string
+	Source         string // Start: startup|resume|clear|compact|fork; End: the engine's reason
+	Directory      string
+	TranscriptPath string
+	Model, Effort  string
+	Name           string
+	NameSource     string // auto | engine | user
+	HostPID        int
+	HostStart      string
+	Wake           string
+	State          string // Refresh only: a state the engine itself reports
+	Prompt, Answer string
+	At             time.Time
+}
+
+// Engines are the engines a chat can run on.
+var Engines = []string{"claude", "codex", "opencode"}
+
+// MaxText bounds a stored prompt or answer; longer text is cut with cutMarker.
+const MaxText = 256 * 1024
+
+const cutMarker = "\n[cut by crosschat at 256 KiB]"
+
+// clock is the time source of every stored timestamp.
+var clock = time.Now
+
+var nameRank = map[string]int{"": 0, "auto": 1, "engine": 2, "user": 3}
+
+// oneSessionPerProcess are the engines whose process shows one session at a
+// time, so a new session in a process ends the chat it replaced.
+var oneSessionPerProcess = map[string]bool{"claude": true, "codex": true}
+
+func validEvent(e Event) error {
+	if e.Kind < Start || e.Kind > Refresh {
+		return fmt.Errorf("record: unknown event kind %d", int(e.Kind))
+	}
+	if !isEngine(e.Engine) {
+		return fmt.Errorf("record: unknown engine %q", e.Engine)
+	}
+	if e.SessionID == "" {
+		return errors.New("record: event has no session id")
+	}
+	if _, ok := nameRank[e.NameSource]; !ok {
+		return fmt.Errorf("record: unknown name source %q", e.NameSource)
+	}
+	if e.Kind == Refresh && e.State != "" && e.State != StateIdle && e.State != StateBusy && e.State != StateWaiting {
+		return fmt.Errorf("record: a refresh cannot set state %q", e.State)
+	}
+	if e.HostPID < 0 {
+		return fmt.Errorf("record: host pid %d", e.HostPID)
+	}
+	return nil
+}
+
+func isEngine(name string) bool {
+	for _, e := range Engines {
+		if e == name {
+			return true
+		}
+	}
+	return false
+}
+
+// Record is the one door every write of a chat's facts goes through: it finds
+// or mints the chat of e's session, moves the chat to a new session id,
+// applies the state, fields and name the event carries, and ends the chat a
+// new session replaced, all in one transaction.
+func (r *Registry) Record(ctx context.Context, e Event) (Chat, error) {
+	if err := validEvent(e); err != nil {
+		return Chat{}, err
+	}
+	at := e.At
+	if at.IsZero() {
+		at = clock()
+	}
+	ms := at.UnixMilli()
+	var out Chat
+	err := r.write(ctx, func(tx *sql.Tx) error {
+		c, minted, err := findOrMint(ctx, tx, e, ms)
+		if err != nil {
+			return err
+		}
+		if c.SessionID != e.SessionID {
+			var held int
+			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM session WHERE engine = ? AND session_id = ?", e.Engine, e.SessionID).Scan(&held); err != nil {
+				return fmt.Errorf("record: read session %s: %w", e.SessionID, err)
+			}
+			if held == 0 {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO session(engine, session_id, chat_id, previous_session_id, source, started_at) VALUES (?, ?, ?, ?, ?, ?)", e.Engine, e.SessionID, c.ChatID, c.SessionID, sessionSource(e), ms); err != nil {
+					return fmt.Errorf("record: append session %s to chat %s: %w", e.SessionID, c.ChatID, err)
+				}
+			}
+			c.SessionID = e.SessionID
+		}
+		apply(&c, e, ms)
+		if err := updateChat(ctx, tx, c); err != nil {
+			return err
+		}
+		if (e.Kind == Start || minted) && c.Running() && oneSessionPerProcess[e.Engine] && c.HostPID > 0 {
+			if _, err := tx.ExecContext(ctx, "UPDATE chat SET state = 'ended', ended_at = ?, end_reason = 'replaced', updated_at = ? WHERE host_pid = ? AND state != 'ended' AND engine = ? AND host_start = ? AND chat_id != ?", ms, ms, c.HostPID, c.Engine, c.HostStart, c.ChatID); err != nil {
+				return fmt.Errorf("record: end the chats chat %s replaced: %w", c.ChatID, err)
+			}
+		}
+		if e.Kind != Refresh {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", lastEventKey(e.Engine), fmt.Sprint(ms)); err != nil {
+				return fmt.Errorf("record: note the last event of %s: %w", e.Engine, err)
+			}
+		}
+		out = c
+		return nil
+	})
+	if err != nil {
+		return Chat{}, fmt.Errorf("record %s of %s session %s: %w", e.Kind, e.Engine, e.SessionID, err)
+	}
+	return out, nil
+}
+
+func lastEventKey(engine string) string { return "last_event." + engine }
+
+func sessionSource(e Event) string {
+	if e.Kind == Start {
+		return e.Source
+	}
+	return "adopted"
+}
+
+// findOrMint is rule 1: the chat holding the session; else, for a Start after
+// /clear or compaction, the one running chat of the same host process; else a
+// new chat.
+func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool, error) {
+	var chatID string
+	err := tx.QueryRowContext(ctx, querySessionChat, e.Engine, e.SessionID).Scan(&chatID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Chat{}, false, fmt.Errorf("find session: %w", err)
+	}
+	if chatID == "" && e.Kind == Start && (e.Source == "clear" || e.Source == "compact") && e.HostPID > 0 {
+		rows, err := tx.QueryContext(ctx, "SELECT "+chatColumns+" FROM chat WHERE host_pid = ? AND state != 'ended' AND engine = ? AND host_start = ?", e.HostPID, e.Engine, e.HostStart)
+		if err != nil {
+			return Chat{}, false, fmt.Errorf("find the chat of host %d: %w", e.HostPID, err)
+		}
+		same, err := scanChats(rows)
+		if err != nil {
+			return Chat{}, false, fmt.Errorf("find the chat of host %d: %w", e.HostPID, err)
+		}
+		if len(same) == 1 {
+			return same[0], false, nil
+		}
+	}
+	if chatID != "" {
+		c, err := scanChat(tx.QueryRowContext(ctx, "SELECT "+chatColumns+" FROM chat WHERE chat_id = ?", chatID))
+		if err != nil {
+			return Chat{}, false, fmt.Errorf("read chat %s: %w", chatID, err)
+		}
+		return c, false, nil
+	}
+	id, err := uuid.NewV7()
+	if err != nil {
+		return Chat{}, false, fmt.Errorf("mint chat id: %w", err)
+	}
+	origin := "adopted"
+	if e.Kind == Start {
+		origin = "started"
+	}
+	c := Chat{ChatID: id.String(), Engine: e.Engine, SessionID: e.SessionID, Origin: origin, State: StateIdle, BornAt: ms, UpdatedAt: ms}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO chat(chat_id, engine, session_id, origin, state, born_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", c.ChatID, c.Engine, c.SessionID, c.Origin, c.State, ms, ms); err != nil {
+		return Chat{}, false, fmt.Errorf("mint chat: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO session(engine, session_id, chat_id, source, started_at) VALUES (?, ?, ?, ?, ?)", e.Engine, e.SessionID, c.ChatID, sessionSource(e), ms); err != nil {
+		return Chat{}, false, fmt.Errorf("mint chat session: %w", err)
+	}
+	return c, true, nil
+}
+
+// apply is rules 3 to 6: state, fields, name and the stored text.
+func apply(c *Chat, e Event, ms int64) {
+	revive := func(state string) {
+		c.State = state
+		c.EndedAt = 0
+		c.EndReason = ""
+	}
+	switch e.Kind {
+	case Start:
+		revive(StateIdle)
+	case Prompt:
+		revive(StateBusy)
+		c.PromptCount++
+		c.LastPrompt = cut(e.Prompt)
+		c.LastPromptAt = ms
+	case Stop:
+		revive(StateIdle)
+		c.LastAnswer = cut(e.Answer)
+		c.LastAnswerAt = ms
+	case End:
+		c.State = StateEnded
+		c.EndedAt = ms
+		c.EndReason = e.Source
+	case Refresh:
+		if e.State != "" && c.Running() {
+			c.State = e.State
+		}
+	}
+	for _, field := range []struct {
+		dst *string
+		src string
+	}{{&c.Directory, e.Directory}, {&c.TranscriptPath, e.TranscriptPath}, {&c.Model, e.Model}, {&c.Effort, e.Effort}, {&c.Home, e.Home}, {&c.HostStart, e.HostStart}, {&c.Wake, e.Wake}} {
+		if field.src != "" {
+			*field.dst = field.src
+		}
+	}
+	if e.HostPID != 0 {
+		c.HostPID = e.HostPID
+	}
+	if name := CleanName(e.Name); name != "" && nameRank[e.NameSource] >= nameRank[c.NameSource] {
+		c.Name = name
+		c.NameSource = e.NameSource
+	}
+	c.UpdatedAt = ms
+}
+
+// CleanName strips what a name may not hold: ':' (reserved for a machine
+// prefix) and line breaks.
+func CleanName(name string) string {
+	return strings.TrimSpace(strings.NewReplacer(":", "", "\n", "", "\r", "").Replace(name))
+}
+
+// cut keeps text whole up to MaxText bytes, else cuts it on a character
+// boundary and marks the cut.
+func cut(text string) string {
+	if len(text) <= MaxText {
+		return text
+	}
+	end := MaxText
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end] + cutMarker
+}
+
+func updateChat(ctx context.Context, tx *sql.Tx, c Chat) error {
+	_, err := tx.ExecContext(ctx, `UPDATE chat SET session_id = ?, home = ?, name = ?, name_source = ?, directory = ?, transcript_path = ?, model = ?, effort = ?, host_pid = ?, host_start = ?, wake = ?, state = ?, prompt_count = ?, last_prompt = ?, last_prompt_at = ?, last_answer = ?, last_answer_at = ?, updated_at = ?, ended_at = ?, end_reason = ? WHERE chat_id = ?`,
+		c.SessionID, c.Home, c.Name, c.NameSource, c.Directory, c.TranscriptPath, c.Model, c.Effort, c.HostPID, c.HostStart, c.Wake, c.State, c.PromptCount, c.LastPrompt, c.LastPromptAt, c.LastAnswer, c.LastAnswerAt, c.UpdatedAt, c.EndedAt, c.EndReason, c.ChatID)
+	if err != nil {
+		return fmt.Errorf("write chat %s: %w", c.ChatID, err)
+	}
+	return nil
+}

@@ -1,0 +1,92 @@
+<div align="center">
+
+# crosschat
+
+**One record of every Claude Code, Codex and OpenCode chat on your machine, and messages between them with no terminal multiplexer**
+
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](./CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)](#install)
+[![Built with Professor](https://img.shields.io/badge/built%20with-Professor-8A2BE2)](https://github.com/rezzminator/professor)
+
+</div>
+
+> **Status: not yet released.** Version 0.1.0 is in development. No release, tag or published binary exists, so the install commands below do not work yet.
+
+crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer, window manager or keystroke injection is involved.
+
+There is no daemon, no listening port and no network use. Every crosschat process is a child of an engine process and exits with it.
+
+## Tools
+
+The same six tools reach the model in every engine, and the `crosschat` command line runs them too.
+
+| Tool | What it does |
+|---|---|
+| `ls` | Lists running chats: address, engine, name, state, folder, last activity. `all` adds ended chats. |
+| `status` | Shows one chat in full: ids, model, state, prompt count, last prompt, last answer time. |
+| `last` | Returns the last answer of a chat. |
+| `call` | Sends a message to another chat. With `wait`, returns its answer. |
+| `whoami` | Shows the calling chat's own row and address. |
+| `name` | Names a chat so others can address it. |
+
+```sh
+crosschat ls
+crosschat call codex-review "Please check the migration in src/db" --wait 120
+```
+
+## Install
+
+Each engine installs it through its own plugin system. The commands below work once a release exists.
+
+- **Claude Code:**
+
+  ```sh
+  claude plugin marketplace add rezzminator/crosschat
+  claude plugin install crosschat@professor
+  ```
+
+- **Codex:**
+
+  ```sh
+  codex plugin marketplace add rezzminator/crosschat
+  codex plugin add crosschat@professor
+  ```
+
+  Codex asks you to review and trust the plugin's hooks once.
+
+- **OpenCode:** clone the repository, then install the plugin directory:
+
+  ```sh
+  git clone https://github.com/rezzminator/crosschat
+  cd crosschat
+  opencode plugin --global "file://$PWD/plugins/crosschat"
+  ```
+
+The plugin's launcher downloads the `crosschat` binary for your platform on first use and checks it against the checksums shipped with the plugin. The binary lives in `${CROSSCHAT_HOME:-~/.local/share/crosschat}/bin/{version}/`.
+
+## Check it
+
+```sh
+plugins/crosschat/libexec/doctor
+```
+
+`doctor` runs `crosschat doctor`: one line per check, covering the record, each engine's hooks and tools, and the binary. A hook Codex has not yet trusted shows as never seen.
+
+## Development
+
+Build the binary with `make`, then point the launcher at it: `CROSSCHAT_BIN=/path/to/crosschat`. Load the plugin without installing it:
+
+- Claude Code: `claude --plugin-dir plugins/crosschat`
+- OpenCode: `OPENCODE_CONFIG_CONTENT='{"plugin":["file://'$PWD'/plugins/crosschat/opencode.js"]}' opencode`
+- Codex: a scratch `CODEX_HOME` whose `config.toml` holds an `[mcp_servers.crosschat]` entry.
+
+`scripts/release-check.sh` checks that the version agrees in every place; `scripts/build-release.sh` builds the four release binaries and their checksums; `scripts/leak-check.sh` scans for identifying content.
+
+## 🎓 Built with Professor
+
+crosschat is built and maintained with [Professor](https://github.com/rezzminator/professor), a fleet controller and discipline layer for Claude Code, Codex and OpenCode: chats that message each other, agents held to the project's rules, and gated releases. crosschat is the part of that messaging that works for any chat, whether or not Professor runs it.
+
+## License
+
+[MIT](./LICENSE)

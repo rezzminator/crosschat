@@ -1,0 +1,145 @@
+package waker
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/rezzminator/crosschat/internal/capture"
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+)
+
+// The test's line mapper: {"op":"start","session":S} is a Start on host.
+func startLine(raw []byte, host proc.Process) (registry.Event, bool, error) {
+	var l struct{ Op, Session string }
+	if err := json.Unmarshal(raw, &l); err != nil {
+		return registry.Event{}, false, err
+	}
+	if l.Op != "start" {
+		return registry.Event{}, false, fmt.Errorf("op %q", l.Op)
+	}
+	return registry.Event{Kind: registry.Start, Engine: "opencode", SessionID: l.Session, HostPID: host.PID, HostStart: host.Start}, true, nil
+}
+
+func TestWatchInjectsMailAndActsOnTheAck(t *testing.T) {
+	capture.RegisterLine("opencode", startLine)
+	ctx := context.Background()
+	reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+	host := self(t)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, reg, fakeEngine{name: "opencode"}, host, inR, outW) }()
+	plugin := bufio.NewScanner(outR)
+	send := func(s string) {
+		t.Helper()
+		if _, err := io.WriteString(inW, s+"\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	readInject := func() line {
+		t.Helper()
+		if !plugin.Scan() {
+			t.Fatalf("no inject line: %v", plugin.Err())
+		}
+		var l line
+		if err := json.Unmarshal(plugin.Bytes(), &l); err != nil {
+			t.Fatalf("inject line %q: %v", plugin.Text(), err)
+		}
+		return l
+	}
+
+	send(`{"op":"start","session":"oc1"}`)
+	send(`not json`) // logged, skipped
+	var chat registry.Chat
+	waitFor(t, "session oc1 recorded", func() bool {
+		c, found, err := reg.BySession(ctx, "opencode", "oc1")
+		chat = c
+		return err == nil && found
+	})
+	first, err := reg.Send(ctx, chat, nil, "tester", "hello", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := readInject()
+	want := line{Op: "inject", ID: 1, Session: "oc1", Text: "hello\n\n— crosschat message from a shell (tester); it has no reply address."}
+	if got != want {
+		t.Fatalf("inject = %+v; want %+v", got, want)
+	}
+	send(`{"op":"ack","id":1,"ok":true}`)
+	waitFor(t, "first message delivered", func() bool {
+		m, err := reg.Message(ctx, first)
+		return err == nil && m.DeliveredAt != 0
+	})
+
+	second, err := reg.Send(ctx, chat, nil, "tester", "again", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readInject(); got.ID != 2 || got.Session != "oc1" {
+		t.Fatalf("second inject = %+v; want id 2 for oc1", got)
+	}
+	send(`{"op":"ack","id":2,"ok":false,"error":"session busy"}`)
+	var released registry.Message
+	waitFor(t, "second message released", func() bool {
+		m, err := reg.Message(ctx, second)
+		released = m
+		return err == nil && m.FailedReason != ""
+	})
+	if released.FailedReason != "inject 2 into session oc1: session busy" || released.DeliveredAt != 0 {
+		t.Fatalf("released = %+v; want reason %q, undelivered", released, "inject 2 into session oc1: session busy")
+	}
+
+	go io.Copy(io.Discard, outR) // later injects of the released message go unread
+	inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Watch = %v; want nil at end of input", err)
+	}
+	c, err := reg.Get(ctx, chat.ChatID)
+	if err != nil || c.State != registry.StateEnded || c.EndReason != "exit" {
+		t.Fatalf("chat after end of input = %+v, %v; want ended, reason exit", c, err)
+	}
+}
+
+func TestInjectWithoutAnAckIsAnError(t *testing.T) {
+	w := &watcher{out: io.Discard, acks: map[int64]chan line{}, timeout: 0}
+	err := w.inject(context.Background(), registry.Chat{SessionID: "oc9"}, "x")
+	if err == nil || err.Error() != "inject 1 into session oc9: no ack in 0s" {
+		t.Fatalf("inject without ack = %v; want no ack in 0s", err)
+	}
+	if len(w.acks) != 0 {
+		t.Fatalf("acks left waiting = %v; want none", w.acks)
+	}
+}
+
+func TestReadLineDropsAnOversizedLineAndGoesOn(t *testing.T) {
+	long := strings.Repeat("x", 40)
+	r := bufio.NewReaderSize(strings.NewReader("a\n"+long+"\nbb\nlast"), 16)
+	type step struct {
+		line string
+		err  error
+	}
+	want := []step{{"a", nil}, {"", errLineTooLong}, {"bb", nil}, {"last", nil}, {"", io.EOF}}
+	for i, w := range want {
+		got, err := readLine(r, 32)
+		if string(got) != w.line || !errors.Is(err, w.err) || (w.err == nil && err != nil) {
+			t.Fatalf("read %d = %q, %v; want %q, %v", i, got, err, w.line, w.err)
+		}
+	}
+	// A line of exactly the limit is kept.
+	r = bufio.NewReaderSize(strings.NewReader(strings.Repeat("y", 32)+"\n"), 16)
+	if got, err := readLine(r, 32); err != nil || len(got) != 32 {
+		t.Fatalf("line at the limit = %d bytes, %v; want 32, nil", len(got), err)
+	}
+	r = bufio.NewReaderSize(strings.NewReader(strings.Repeat("y", 33)+"\n"), 16)
+	if _, err := readLine(r, 32); !errors.Is(err, errLineTooLong) {
+		t.Fatalf("line one over the limit: %v; want errLineTooLong", err)
+	}
+}
