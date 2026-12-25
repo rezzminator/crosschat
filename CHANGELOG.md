@@ -13,6 +13,10 @@ Every release of crosschat. Versions follow [semantic versioning](https://semver
 - Chats open before crosschat was installed are listed with their last prompt and answer, and `join CHAT` or `join --all` brings crosschat into them: a Claude Code chat loads it in its running session, by itself when a message waits; a Codex or OpenCode chat restarts in its pane on the same session, only when asked.
 - A message that is an engine's own command (`/compact`) is typed into the receiving chat's input once it is idle and the input is empty.
 - `ask --progress` shows what the chat does while it works, `ask --json` its tools and trace; `new --wait S` returns the first answer.
-- `reload` takes `--then` more than once and `--hide`; a killed chat leaves `ls` (`ls --killed` lists it, `unkill` brings it back); `self` and a terminal name a chat; a session closed before crosschat was installed opens by its id.
-- `crosschat doctor`, one health line per check.
+- `reload` takes `--then` more than once and `--hide`; a killed chat leaves `ls` (`ls --killed` lists it, `unkill` brings it back); `self` and a terminal name a chat; a session closed before crosschat was installed opens by its id. `open --here` resumes a chat in this terminal, `name` titles its window, `reload` refuses over a typed draft, `history --project` and `save --transcript` narrow or name the source, `new --wait` names the dialog that holds a new chat, and `call --wake` / `schedule set --wake` run a closed chat for one headless turn.
+- `crosschat doctor`, one health line per check; one of them names each engine process whose chat cannot be told, and why.
+- `open` and `switch` take `--terminal auto|tmux|herdr`, a named terminal that cannot run being an error; `reload --bin PATH` sets the engine binary from then on, for an ended chat at its next `open`; `branch` takes `--bin`, `--env K=V` and engine arguments after `--`, over what the fork inherits.
+- `keys --json` and `capture --json` carry `address` and `terminal`, `last --json` carries `engine` and `state`, and `keys --capture` returns the visible screen, without the scrollback.
+- A launch line too long for one tmux message (a long prompt or environment) starts from a private one-shot script that removes itself.
+- An engine process whose environment this user may not read is listed as unnamed rather than failing the look for open chats, and one that ends while it is read is taken as gone.
 - No daemon, no listening port and no network use: every crosschat process is a child of an engine process and exits with it.

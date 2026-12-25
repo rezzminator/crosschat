@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -80,6 +81,13 @@ func TestReadingVerbs(t *testing.T) {
 	emptyFile := filepath.Join(t.TempDir(), "empty.jsonl")
 	os.WriteFile(emptyFile, nil, 0o644)
 
+	const stored = "cccccccc-1111-2222-3333-444444444444"
+	elsewhere := filepath.Join(w.claudeHome, "projects", "-other", stored+".jsonl")
+	raw := []byte(`{"type":"user","timestamp":"2026-01-02T03:04:11Z","message":{"role":"user","content":"Only elsewhere"}}` + "\n")
+	os.MkdirAll(filepath.Dir(elsewhere), 0o755)
+	if err := os.WriteFile(elsewhere, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	steps := []struct {
 		name   string
 		args   []string
@@ -106,6 +114,13 @@ func TestReadingVerbs(t *testing.T) {
 		{"history by prefix", []string{"history", "aaaaaaaa", "2"}, 0, w.claudeFile + "\n2026-01-02 03:04:09 assistant: Drafting the lighthouse plan now\n2026-01-02 03:04:11 user: Now add a \"foghorn\" section\n", ""},
 		{"history by path", []string{"history", w.rollout, "1"}, 0, w.rollout + "\n2026-01-02 03:04:12 assistant: The lighthouse plan is drafted\n", ""},
 		{"history of a session only the store holds", []string{"history", "bbbbbbbb-1111"}, 0, w.rollout + "\n2026-01-02 03:04:08 user: Please sketch the harbour lighthouse plan\n2026-01-02 03:04:12 assistant: The lighthouse plan is drafted\n", ""},
+		{"history in its project", []string{"history", "aaaaaaaa", "1", "--project", "-work-demo"}, 0, w.claudeFile + "\n2026-01-02 03:04:11 user: Now add a \"foghorn\" section\n", ""},
+		{"history outside its project", []string{"history", "aaaaaaaa", "--project", "-other"}, 4, "", "crosschat: no chat matches \"aaaaaaaa\"\n"},
+		{"history of a stored session in its project", []string{"history", stored, "1", "--project", "-other"}, 0, elsewhere + "\n2026-01-02 03:04:11 user: Only elsewhere\n", ""},
+		{"history of a stored session in another project", []string{"history", stored, "--project", "-work-demo"}, 4, "", "crosschat: no chat matches \"" + stored + "\"\n"},
+		{"history of a codex session ignores the project", []string{"history", "bbbbbbbb-1111", "1", "--project", "-other"}, 0, w.rollout + "\n2026-01-02 03:04:12 assistant: The lighthouse plan is drafted\n", ""},
+		{"history project is one folder name", []string{"history", "aaaaaaaa", "--project", "*"}, 2, "", "crosschat history: --project takes one folder name, got \"*\"\n"},
+		{"save a transcript", []string{"save", saved + ".path", "--transcript", w.claudeFile}, 0, "saved 4 entries of " + w.claudeFile + " to " + saved + ".path\n", ""},
 		{"history unknown", []string{"history", "eeeeeeee"}, 4, "", "crosschat: no chat matches \"eeeeeeee\"\n"},
 		{"save a chat", []string{"save", saved, "--chat", "reader"}, 0, "saved 4 entries of reader to " + saved + "\n", ""},
 		{"save without a chat", []string{"save", saved}, 1, "", "crosschat: save: chat is required (a shell is not a chat)\n"},
@@ -121,6 +136,17 @@ func TestReadingVerbs(t *testing.T) {
 	got, _ := os.ReadFile(saved)
 	if !strings.HasPrefix(string(got), "# Chat reader\n\n- engine: claude\n- session: "+sessionID+"\n") {
 		t.Errorf("saved file starts %q; want the chat header", got)
+	}
+}
+
+func TestOpenHereAsksForThisTerminal(t *testing.T) {
+	newReadingWorld(t)
+	code, out, errOut := runCLI(t, "", "open", "closed", "--here", "--json")
+	var d struct {
+		Run []string `json:"run"`
+	}
+	if err := json.Unmarshal([]byte(out), &d); code != 0 || err != nil || strings.Join(d.Run, " ") != "claude --resume dddddddd-1111-2222-3333-444444444444" {
+		t.Fatalf("open --here = %d, %q, %q; want the resume command for this terminal", code, out, errOut)
 	}
 }
 

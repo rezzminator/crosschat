@@ -23,6 +23,7 @@ type scheduleRow struct {
 	// The last time it fired, and why that message is not delivered.
 	LastAt    string `json:"last_at,omitempty"`
 	LastError string `json:"last_error,omitempty"`
+	Wake      bool   `json:"wake,omitempty"`
 }
 
 // scheduleTool arms, lists or removes a message a chat gets later: the rows
@@ -36,6 +37,7 @@ func scheduleTool(ctx context.Context, reg *registry.Registry, caller *registry.
 		At     string `json:"at"`
 		Prompt string `json:"prompt"`
 		ID     int64  `json:"id"`
+		Wake   bool   `json:"wake"`
 	}
 	if err := decode("schedule", args, &a); err != nil {
 		return Result{}, err
@@ -45,7 +47,7 @@ func scheduleTool(ctx context.Context, reg *registry.Registry, caller *registry.
 	}
 	switch a.Action {
 	case "set":
-		return scheduleSet(ctx, reg, caller, a.Chat, a.Every, a.In, a.At, a.Prompt)
+		return scheduleSet(ctx, reg, caller, a.Chat, a.Every, a.In, a.At, a.Prompt, a.Wake)
 	case "ls":
 		return scheduleList(ctx, reg)
 	case "rm":
@@ -60,7 +62,7 @@ func scheduleTool(ctx context.Context, reg *registry.Registry, caller *registry.
 	return Result{}, fmt.Errorf("schedule: action %q is not set, ls or rm", a.Action)
 }
 
-func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.Chat, chat, every, in, at, prompt string) (Result, error) {
+func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.Chat, chat, every, in, at, prompt string, wake bool) (Result, error) {
 	given := 0
 	for _, v := range []string{every, in, at} {
 		if v != "" {
@@ -86,7 +88,7 @@ func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.C
 		return Result{}, errors.New("schedule: chat is required (a shell is not a chat)")
 	}
 	now := time.Now()
-	s := registry.Schedule{ToChat: to.ChatID, Body: prompt}
+	s := registry.Schedule{ToChat: to.ChatID, Body: prompt, Wake: wake}
 	if caller != nil {
 		s.FromChat = caller.ChatID
 	}
@@ -121,7 +123,7 @@ func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.C
 	if err != nil {
 		return Result{}, err
 	}
-	row := scheduleRow{ID: id, To: addr, Next: when(s.NextAt), Body: prompt}
+	row := scheduleRow{ID: id, To: addr, Next: when(s.NextAt), Body: prompt, Wake: wake}
 	text := fmt.Sprintf("schedule %d: %q gets the message at %s", id, addr, row.Next)
 	if s.EveryMS > 0 {
 		row.Every = schedule.Format(time.Duration(s.EveryMS) * time.Millisecond)
@@ -146,7 +148,7 @@ func scheduleList(ctx context.Context, reg *registry.Registry) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		row := scheduleRow{ID: s.ID, To: addr, Next: when(s.NextAt), Body: s.Body}
+		row := scheduleRow{ID: s.ID, To: addr, Next: when(s.NextAt), Body: s.Body, Wake: s.Wake}
 		if s.EveryMS > 0 {
 			row.Every = schedule.Format(time.Duration(s.EveryMS) * time.Millisecond)
 		}

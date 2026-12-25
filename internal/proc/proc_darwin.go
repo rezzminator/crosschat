@@ -52,6 +52,11 @@ func procargs(pid int) (argv, env []string, err error) {
 	if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.EIO) {
 		return nil, nil, ErrNoProcess
 	}
+	if errors.Is(err, unix.EINVAL) { // also XNU's answer for a pid it no longer holds
+		if _, gone := read(pid); errors.Is(gone, ErrNoProcess) {
+			return nil, nil, ErrNoProcess
+		}
+	}
 	if err != nil {
 		return nil, nil, err
 	}

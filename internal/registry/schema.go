@@ -9,7 +9,7 @@ import (
 )
 
 // SchemaVersion is the schema this binary writes.
-const SchemaVersion = 3
+const SchemaVersion = 4
 
 const schemaV1 = `
 CREATE TABLE chat (
@@ -130,8 +130,15 @@ CREATE TABLE adapter (
 );
 `
 
+// schemaV4 marks the mail and schedules that run a headless turn of a closed
+// chat instead of waiting until it is resumed.
+const schemaV4 = `
+ALTER TABLE message ADD COLUMN wake INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE schedule ADD COLUMN wake INTEGER NOT NULL DEFAULT 0;
+`
+
 // migrations[n] takes a database at schema n to n+1; schema 0 is an empty file.
-var migrations = []string{schemaV1, schemaV2, schemaV3}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4}
 
 // Schema is the schema number the database holds (0 when empty).
 func (r *Registry) Schema(ctx context.Context) (int, error) {

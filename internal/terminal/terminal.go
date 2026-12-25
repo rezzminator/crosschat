@@ -6,6 +6,7 @@
 //   - Ref, Command, Backend, ErrNoTerminal, ErrUnconfirmed: the contract.
 //   - For, Pick, Here, Of: which backend drives a Ref, which a new chat gets, which pane this process or another runs in.
 //   - tmux.go: the tmux backend and the package's one door to the tmux binary.
+//   - script.go: the one-shot script a launch line too long for a tmux message runs from.
 //   - herdr.go: the Herdr backend.
 //   - herdr_client.go: the package's one door to a Herdr server's socket.
 //   - herdr_keys.go: key names, tmux's spelling to Herdr's, and the text a prompt may hold.
@@ -15,6 +16,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"time"
@@ -26,6 +28,9 @@ import (
 // "herdr:{socket path}:{terminal id}". "" is an unknown terminal.
 type Ref string
 
+// Visible, as Capture's tail, is the screen as it shows now, without the scrollback above it.
+const Visible = math.MinInt
+
 // Command is a process to run in a pane or as a worker.
 type Command struct {
 	Argv []string
@@ -36,6 +41,9 @@ type Command struct {
 // ErrNoTerminal is returned for a Ref no backend drives, a pane that is gone
 // and a pane the chat's process does not run in.
 var ErrNoTerminal = errors.New("no terminal")
+
+// ErrSharedWindow is returned by Rename for a window that holds other panes.
+var ErrSharedWindow = errors.New("the window holds other panes")
 
 // ErrUnconfirmed is returned by Prompt when the terminal took the prompt but
 // never answered: it may have been typed, so it must not be sent again.
@@ -51,7 +59,7 @@ type Backend interface {
 	// Respawn replaces the process of that pane with cmd, the window staying
 	// where it is; the returned Ref names the pane from then on.
 	Respawn(ctx context.Context, ref Ref, cmd Command) (Ref, error)
-	// Capture returns the pane's text: the last tail lines, or all scrollback when tail is 0.
+	// Capture returns the pane's text: the last tail lines, all scrollback when tail is 0, or the screen alone for Visible.
 	Capture(ctx context.Context, ref Ref, tail int) (string, error)
 	// Keys presses keys in order, pause apart; literal types them as text.
 	Keys(ctx context.Context, ref Ref, keys []string, literal bool, pause time.Duration) error
@@ -63,6 +71,8 @@ type Backend interface {
 	// Place moves the pane's window into space, "" = the default space.
 	Place(ctx context.Context, ref Ref, space string) error
 	Close(ctx context.Context, ref Ref) error
+	// Rename titles the pane's window; ErrSharedWindow, the title kept, when the window holds other panes.
+	Rename(ctx context.Context, ref Ref, title string) error
 	// Alive reports whether the pane still holds its process; a terminal that could not be asked is an error, never false.
 	Alive(ctx context.Context, ref Ref) (bool, error)
 }

@@ -18,12 +18,25 @@ func save(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 	var a struct {
 		File string `json:"file"`
 		Chat string `json:"chat"`
+		// Transcript is a file saved in place of a chat.
+		Transcript string `json:"transcript"`
 	}
 	if err := decode("save", args, &a); err != nil {
 		return Result{}, err
 	}
 	if a.File == "" {
 		return Result{}, errors.New("save: file is required")
+	}
+	if a.Transcript != "" {
+		if a.Chat != "" {
+			return Result{}, errors.New("save: give chat or transcript, not both")
+		}
+		src, eng, err := transcript.OpenPath(a.Transcript)
+		if err != nil {
+			return Result{}, fmt.Errorf("save: %w", err)
+		}
+		head := fmt.Sprintf("# Transcript %s\n\n- engine: %s", a.Transcript, eng)
+		return appendSave(a.File, head, a.Transcript, src, map[string]any{"transcript": a.Transcript})
 	}
 	var c registry.Chat
 	switch {
@@ -45,29 +58,33 @@ func save(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 	if err != nil {
 		return Result{}, fmt.Errorf("save: %w", err)
 	}
-	entries, _, err := src.Entries(0)
-	if err != nil {
-		return Result{}, fmt.Errorf("save: %w", err)
-	}
 	addr, err := address.Of(ctx, reg, c)
 	if err != nil {
 		return Result{}, err
 	}
-	text := fmt.Sprintf("# Chat %s\n\n- engine: %s\n- session: %s\n- folder: %s\n- saved: %s\n- entries: %d\n\n%s",
-		addr, c.Engine, c.SessionID, dash(c.Directory), time.Now().Format(time.RFC3339), len(entries), transcript.Render(entries))
-	f, err := os.OpenFile(a.File, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	head := fmt.Sprintf("# Chat %s\n\n- engine: %s\n- session: %s\n- folder: %s", addr, c.Engine, c.SessionID, dash(c.Directory))
+	return appendSave(a.File, head, addr, src, map[string]any{"address": addr, "chat_id": c.ChatID})
+}
+
+// appendSave appends src under head to file; what names the source in the
+// result, data carries its own facts.
+func appendSave(file, head, what string, src transcript.Source, data map[string]any) (Result, error) {
+	entries, _, err := src.Entries(0)
+	if err != nil {
+		return Result{}, fmt.Errorf("save: %w", err)
+	}
+	text := fmt.Sprintf("%s\n- saved: %s\n- entries: %d\n\n%s", head, time.Now().Format(time.RFC3339), len(entries), transcript.Render(entries))
+	f, err := os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
 	if err != nil {
 		return Result{}, fmt.Errorf("save: %w", err)
 	}
 	if _, err := f.WriteString(text); err != nil {
 		f.Close()
-		return Result{}, fmt.Errorf("save: write %s: %w", a.File, err)
+		return Result{}, fmt.Errorf("save: write %s: %w", file, err)
 	}
 	if err := f.Close(); err != nil {
-		return Result{}, fmt.Errorf("save: close %s: %w", a.File, err)
+		return Result{}, fmt.Errorf("save: close %s: %w", file, err)
 	}
-	return Result{
-		Text: fmt.Sprintf("saved %d entries of %s to %s", len(entries), addr, a.File),
-		Data: map[string]any{"file": a.File, "address": addr, "chat_id": c.ChatID, "entries": len(entries)},
-	}, nil
+	data["file"], data["entries"] = file, len(entries)
+	return Result{Text: fmt.Sprintf("saved %d entries of %s to %s", len(entries), what, file), Data: data}, nil
 }

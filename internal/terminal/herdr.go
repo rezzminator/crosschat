@@ -354,7 +354,10 @@ func (b herdrBackend) Respawn(ctx context.Context, ref Ref, cmd Command) (Ref, e
 }
 
 func (b herdrBackend) Capture(ctx context.Context, ref Ref, tail int) (string, error) {
-	if tail < 0 {
+	params := map[string]any{"source": "recent_unwrapped", "lines": herdrScrollback}
+	if tail == Visible {
+		params = map[string]any{"source": "visible"}
+	} else if tail < 0 {
 		return "", fmt.Errorf("terminal: negative tail %d", tail)
 	}
 	p, err := b.pane(ctx, ref)
@@ -366,7 +369,8 @@ func (b herdrBackend) Capture(ctx context.Context, ref Ref, tail int) (string, e
 			Text string `json:"text"`
 		} `json:"read"`
 	}
-	if err := b.herdr.call(ctx, herdrRead, "pane.read", map[string]any{"pane_id": p.PaneID, "source": "recent_unwrapped", "lines": herdrScrollback}, &out); err != nil {
+	params["pane_id"] = p.PaneID
+	if err := b.herdr.call(ctx, herdrRead, "pane.read", params, &out); err != nil {
 		return "", err
 	}
 	return lastLines(out.Read.Text, tail), nil
@@ -446,6 +450,23 @@ func (b herdrBackend) Place(ctx context.Context, ref Ref, space string) error {
 		err = errors.Join(err, b.drop(ctx, "tab", starting))
 	}
 	return err
+}
+
+func (b herdrBackend) Rename(ctx context.Context, ref Ref, title string) error {
+	p, err := b.pane(ctx, ref)
+	if err != nil {
+		return err
+	}
+	all, err := b.herdr.panes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, other := range all {
+		if other.TabID == p.TabID && other.TerminalID != p.TerminalID {
+			return ErrSharedWindow
+		}
+	}
+	return b.herdr.call(ctx, herdrAct, "tab.rename", map[string]any{"tab_id": p.TabID, "label": title}, nil)
 }
 
 func (b herdrBackend) Close(ctx context.Context, ref Ref) error {

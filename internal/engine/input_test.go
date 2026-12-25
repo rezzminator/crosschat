@@ -89,3 +89,33 @@ func TestInputFreeTellsADraftFromASuggestion(t *testing.T) {
 		})
 	}
 }
+
+func TestDialogNamesWhatHoldsANewChat(t *testing.T) {
+	rule := strings.Repeat("─", 40)
+	for _, row := range []struct {
+		name   string
+		eng    any
+		screen string
+		text   string
+	}{
+		{"claude trust", Claude{}, "old\n" + rule + "\n Quick safety check\n /work/n\n\n ❯ 1. Yes, I trust this folder\n   2. No, exit\n", "Quick safety check\n/work/n\n❯ 1. Yes, I trust this folder\n2. No, exit"},
+		{"claude trust, unnumbered", Claude{}, "Do you trust the files?\n❯ No, exit\n  Yes, I trust this folder\n", "Do you trust the files?\n❯ No, exit\nYes, I trust this folder"},
+		{"claude permission", Claude{}, rule + "\nRun rm?\n❯ 1. Yes\n  2. No\n", "Run rm?\n❯ 1. Yes\n2. No"},
+		{"claude input", Claude{}, claudeScreen(""), ""},
+		{"claude numbered prose over the input", Claude{}, "1. one\n2. two\n" + claudeScreen("1. typed"), ""},
+		{"claude blank", Claude{}, "", ""},
+		{"codex trust", Codex{}, "Trust this folder?\n› 1. Yes\n  2. No\n", "Trust this folder?\n› 1. Yes\n2. No"},
+		{"codex hooks", Codex{}, "Hooks need review\n  t trust all\n", "Hooks need review\nt trust all"},
+		{"codex input", Codex{}, codexRuledScreen("1. typed"), ""},
+		{"opencode permission", OpenCode{}, "△ Permission required\n  Allow once\n", "△ Permission required\nAllow once"},
+		{"opencode idle", OpenCode{}, "Ask anything\n", ""},
+	} {
+		h, ok := row.eng.(Holder)
+		if !ok {
+			t.Fatalf("%s: the engine reads no dialog", row.name)
+		}
+		if text, held := h.Dialog(row.screen); text != row.text || held != (row.text != "") {
+			t.Errorf("%s: Dialog = %q, %v; want %q", row.name, text, held, row.text)
+		}
+	}
+}

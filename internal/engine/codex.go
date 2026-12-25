@@ -478,6 +478,15 @@ func (Codex) Rename(ctx context.Context, c registry.Chat, name string) error {
 	return nil
 }
 
+// Dialog is Codex's folder-trust, hook-review or update question, or a
+// numbered approval choice.
+func (Codex) Dialog(screen string) (string, bool) {
+	if !saysAny(screen, "Trust this folder?", "Do you trust the contents of this directory?", "Hooks need review", "Update now") && !choosing(screen, "›") {
+		return "", false
+	}
+	return dialogText(screen), true
+}
+
 // Input is Codex's composer, from its "›": between two rules, or in an older
 // Codex between two blank lines.
 func (Codex) Input(screen string) (string, bool) {

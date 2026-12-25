@@ -173,6 +173,22 @@ func TestScheduleVerbSetListRemove(t *testing.T) {
 	}
 }
 
+func TestScheduleAndCallTakeWake(t *testing.T) {
+	seedEnded(t, "gamma")
+	t.Setenv("CROSSCHAT_WORKER_BIN", "/bin/true")
+	code, out, errOut := runCLI(t, "", "schedule", "set", "--in", "1h", "--wake", "--prompt", "x", "gamma", "--json")
+	var row struct {
+		Wake bool `json:"wake"`
+	}
+	if err := json.Unmarshal([]byte(out), &row); code != 0 || err != nil || !row.Wake {
+		t.Fatalf("schedule set --wake = %d, %q, %q; want wake true", code, out, errOut)
+	}
+	code, out, errOut = runCLI(t, "", "call", "--wake", "gamma", "hi")
+	if code != 0 || out != "message 1 to \"gamma\" (ended): queued: the receiver is not running; one headless turn delivers it\n" {
+		t.Errorf("call --wake = %d, %q, %q", code, out, errOut)
+	}
+}
+
 func TestWatchPrintsAnEndedChatAndExitsThree(t *testing.T) {
 	seedEnded(t, "gamma")
 	start := time.Now()

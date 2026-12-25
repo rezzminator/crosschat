@@ -11,12 +11,16 @@ import (
 	"time"
 )
 
+// readStat is how read reads a stat file: a test ends the process between
+// its open and its read.
+var readStat = os.ReadFile
+
 // read takes ppid (field 4) and starttime (field 22) from /proc/{pid}/stat;
 // the command name (field 2) may hold spaces and parentheses, so fields are
 // counted after its last ')'.
 func read(pid int) (facts, error) {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if errors.Is(err, os.ErrNotExist) {
+	raw, err := readStat(fmt.Sprintf("/proc/%d/stat", pid))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) { // ESRCH: it ended after the open
 		return facts{}, ErrNoProcess
 	}
 	if err != nil {

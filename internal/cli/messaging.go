@@ -89,6 +89,9 @@ func runCall(ctx context.Context, e env, c command) int {
 	if c.has("force-now") {
 		args["force_now"] = true
 	}
+	if c.has("wake") {
+		args["wake"] = true
+	}
 	if len(c.multi["then"]) > 0 {
 		args["then"] = c.multi["then"]
 	}
@@ -168,6 +171,9 @@ func runSchedule(ctx context.Context, e env, c command) int {
 	switch sub {
 	case "set":
 		copyFlags(c, args, "every", "in", "at", "prompt", "chat")
+		if c.has("wake") {
+			args["wake"] = true
+		}
 		if len(rest) > 1 {
 			return usageError(e, "schedule", "set takes at most one CHAT")
 		}

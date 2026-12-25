@@ -2,6 +2,8 @@ package engine
 
 import (
 	"context"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -100,4 +102,47 @@ func boxed(screen, prompt string, before, end func(string) bool) (string, bool) 
 		}
 	}
 	return "", false
+}
+
+// Holder is an engine that reads, off its screen, the question holding a chat
+// before it takes any prompt: folder trust, a permission, a sign-in.
+type Holder interface {
+	Dialog(screen string) (string, bool)
+}
+
+// dialogLines bounds the dialog text handed on.
+const dialogLines = 20
+
+var numbered = regexp.MustCompile(`^\s*\d+\.\s`)
+
+// choosing reports whether screen shows a numbered list with mark on one of at
+// least two of its lines.
+func choosing(screen, mark string) bool {
+	selected, options := false, 0
+	for _, line := range strings.Split(screen, "\n") {
+		rest, on := strings.CutPrefix(strings.TrimLeft(line, " "), mark+" ")
+		if numbered.MatchString(rest) {
+			options++
+			selected = selected || on
+		}
+	}
+	return selected && options >= 2
+}
+
+// dialogText is the screen's dialog: its non-blank lines after the last rule.
+func dialogText(screen string) string {
+	var out []string
+	for _, line := range strings.Split(screen, "\n") {
+		switch line = strings.TrimSpace(line); {
+		case strings.HasPrefix(line, "───"):
+			out = nil
+		case line != "":
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out[max(0, len(out)-dialogLines):], "\n")
+}
+
+func saysAny(screen string, phrases ...string) bool {
+	return slices.ContainsFunc(phrases, func(p string) bool { return strings.Contains(screen, p) })
 }

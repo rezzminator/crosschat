@@ -9,6 +9,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -227,8 +228,13 @@ func runHistory(ctx context.Context, e env, c command) int {
 		}
 		count = n
 	}
+	project, scoped := c.flags["project"]
+	if scoped && transcript.CleanProject(project) != nil {
+		fmt.Fprintf(e.stderr, "crosschat history: --project takes one folder name, got %q\n", project)
+		return exitUsage
+	}
 	return withRegistry(ctx, e, func(reg *registry.Registry) int {
-		src, path, err := historySource(ctx, reg, c.positional[0])
+		src, path, err := historySource(ctx, reg, c.positional[0], project)
 		if err != nil {
 			return fail(e, err)
 		}
@@ -258,9 +264,11 @@ func runHistory(ctx context.Context, e env, c command) int {
 }
 
 // historySource finds the transcript a session id prefix or a path names: the
-// registry first, then each engine's stores. A store that could not be read is
+// registry first, then each engine's stores. project, when not "", keeps only
+// the Claude Code sessions of that project folder (a path names its own file;
+// Codex and OpenCode file none by project). A store that could not be read is
 // an error, never "not found".
-func historySource(ctx context.Context, reg *registry.Registry, target string) (transcript.Source, string, error) {
+func historySource(ctx context.Context, reg *registry.Registry, target, project string) (transcript.Source, string, error) {
 	if strings.HasSuffix(target, ".jsonl") {
 		src, _, err := transcript.OpenPath(target)
 		return src, target, err
@@ -274,6 +282,18 @@ func historySource(ctx context.Context, reg *registry.Registry, target string) (
 			chats = []registry.Chat{chat}
 		}
 	}
+	if project != "" {
+		chats = slices.DeleteFunc(chats, func(c registry.Chat) bool {
+			if c.Engine != "claude" {
+				return false
+			}
+			path := c.TranscriptPath
+			if path == "" {
+				path, _ = transcript.LocateProject(c.Home, project, c.SessionID) // not found: the chat is not of this project
+			}
+			return filepath.Base(filepath.Dir(path)) != project
+		})
+	}
 	if len(chats) == 0 {
 		homes, err := adopt.Homes(ctx, reg)
 		if err != nil {
@@ -282,8 +302,15 @@ func historySource(ctx context.Context, reg *registry.Registry, target string) (
 		for _, name := range transcript.Engines {
 			for _, home := range homes[name] {
 				reader, _ := transcript.For(name)
-				if _, err := reader.Locate(home, target); err == nil {
-					chats = append(chats, registry.Chat{Engine: name, SessionID: target, Home: home})
+				found := registry.Chat{Engine: name, SessionID: target, Home: home}
+				var err error
+				if name == "claude" && project != "" {
+					found.TranscriptPath, err = transcript.LocateProject(home, project, target)
+				} else {
+					_, err = reader.Locate(home, target)
+				}
+				if err == nil {
+					chats = append(chats, found)
 					break
 				} else if !errors.Is(err, transcript.ErrNotFound) {
 					return nil, "", fmt.Errorf("%s store in %s: %w", name, home, err)
@@ -317,9 +344,7 @@ func historySource(ctx context.Context, reg *registry.Registry, target string) (
 
 func runSave(ctx context.Context, e env, c command) int {
 	args := map[string]any{"file": c.positional[0]}
-	if v, ok := c.flags["chat"]; ok {
-		args["chat"] = v
-	}
+	copyFlags(c, args, "chat", "transcript")
 	return withRegistry(ctx, e, func(reg *registry.Registry) int {
 		return printTool(ctx, e, c, reg, nil, "save", args)
 	})

@@ -1,21 +1,22 @@
 ---
-description: 'USER-ONLY — never run this without the user''s permission. usage: crosschat reload [--home H] [--model M] [--effort E] [--env K=V]... [--new] [--force] [--then "prompt"]; --force reboots over running sub-agents and background shells, stopping them'
-argument-hint: '[--home H] [--model M] [--effort E] [--env K=V]... [--new] [--force] [--then "prompt"]'
+description: 'USER-ONLY — never run this without the user''s permission. usage: crosschat reload [--home H] [--model M] [--effort E] [--env K=V]... [--bin PATH] [--new] [--force] [--then "prompt"]; --force reboots over running sub-agents and background shells, stopping them'
+argument-hint: '[--home H] [--model M] [--effort E] [--env K=V]... [--bin PATH] [--new] [--force] [--then "prompt"]'
 ---
 
-# `/crosschat:reload [--home H] [--model M] [--effort E] [--env K=V]... [--new] [--force] [--then "<prompt>"]` — reboot this chat in place
+# `/crosschat:reload [--home H] [--model M] [--effort E] [--env K=V]... [--bin PATH] [--new] [--force] [--then "<prompt>"]` — reboot this chat in place
 
 Arguments: $ARGUMENTS
 
 Run this ONCE via the Bash tool — and make it your LAST action, the chat is about to exit:
 
 ```
-"${CLAUDE_PLUGIN_ROOT}/libexec/crosschat" reload [--home H] [--model M] [--effort E] [--env K=V]... [--new] [--force] [--then "<prompt>"]
+"${CLAUDE_PLUGIN_ROOT}/libexec/crosschat" reload [--home H] [--model M] [--effort E] [--env K=V]... [--bin PATH] [--new] [--force] [--then "<prompt>"]
 ```
 
 **Never reload while a sub-agent is running.** The reboot stops every sub-agent, workflow and
 background shell in flight, with no recovery. The reload waits for this chat to go idle first;
-pass `--force` only when the user has explicitly told you to kill running work.
+pass `--force` only when the user has explicitly told you to kill running work. A reload is also
+refused while the chat's input holds a typed draft; `--force` reloads over it and the draft is lost.
 
 **Every setting has a flag. There are no positional arguments.** Whatever words the request
 used, map them to a flag first:
@@ -27,6 +28,7 @@ used, map them to a flag first:
 | "reload as <model>", "reload on opus" | `--model <model>` |
 | "high effort", "think harder", "low effort" | `--effort high` / `--effort low` |
 | "with VAR set", "cache 5m" (an engine setting carried by environment) | `--env KEY=VALUE` |
+| "with the other build of the engine", another engine binary | `--bin <path to the binary>` |
 | "fresh", "new conversation", "start over here" | `--new` |
 | "kill everything", "force", "even with agents running" | `--force` |
 | nothing in particular | no flags at all |

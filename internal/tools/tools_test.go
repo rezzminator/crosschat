@@ -3,6 +3,7 @@ package tools
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -373,6 +374,11 @@ func TestNeedsCaller(t *testing.T) {
 			t.Errorf("spec %s has no implementation", s.Name)
 		}
 	}
+	for _, s := range Specs {
+		if s.Name == "open" && !strings.Contains(string(s.InputSchema), `"terminal":{"type":"string","enum":["auto","tmux","herdr"]`) {
+			t.Errorf("open's schema = %s; want terminal auto|tmux|herdr", s.InputSchema)
+		}
+	}
 	// The model tools are fifteen (spec section 19); the rest are verbs.
 	var names []string
 	for _, s := range Specs {
@@ -390,5 +396,20 @@ func TestNeedsCaller(t *testing.T) {
 	slices.Sort(cliOnly)
 	if got, want := strings.Join(cliOnly, " "), "ask branch end join reload schedule space switch"; got != want {
 		t.Errorf("command-line-only tools = %s; want %s", got, want)
+	}
+}
+
+func TestLastNamesEngineAndState(t *testing.T) {
+	reg, chats := fleet(t)
+	for _, name := range []string{"beta", "gamma"} {
+		res, err := run(t, reg, nil, "last", `{"chat":"`+name+`"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine, state := map[string]string{"beta": "codex", "gamma": "opencode"}[name], map[string]string{"beta": "idle", "gamma": "ended"}[name]
+		want := map[string]any{"address": name, "answer": "", "answered_at": chats[name].LastAnswerAt, "engine": engine, "state": state}
+		if got := fmt.Sprint(res.Data); got != fmt.Sprint(want) {
+			t.Errorf("last %s data = %s; want %v", name, got, want)
+		}
 	}
 }

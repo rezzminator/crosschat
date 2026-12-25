@@ -97,7 +97,7 @@ func checks(ctx context.Context, version, dbPath string) ([]Row, bool) {
 	if err := reg.Reap(ctx); err != nil {
 		return append(rows, Row{"FAIL", "reap", err.Error(), ""}), false
 	}
-	_, scanErr := adopt.Scan(ctx, reg)
+	unnamed, scanErr := adopt.Scan(ctx, reg)
 	running, err := reg.Running(ctx)
 	if err != nil {
 		return append(rows, Row{"FAIL", "running chats", err.Error(), ""}), false
@@ -105,7 +105,7 @@ func checks(ctx context.Context, version, dbPath string) ([]Row, bool) {
 	for _, name := range registry.Engines {
 		rows = append(rows, lastEvent(ctx, reg, name, running))
 	}
-	rows = append(rows, deadHosts(running), unjoined(ctx, reg, running, scanErr))
+	rows = append(rows, deadHosts(running), unjoined(ctx, reg, running, scanErr), unnamedProcesses(unnamed, scanErr))
 	for _, name := range registry.Engines {
 		rows = append(rows, missing(ctx, reg, name))
 	}
@@ -149,6 +149,23 @@ func deadHosts(running []registry.Chat) Row {
 		return Row{"FAIL", "dead hosts", fmt.Sprintf("%d running chats have no live host after reaping: %s", len(dead), strings.Join(dead, ", ")), "report this: reaping should have ended them"}
 	}
 	return Row{"ok", "dead hosts", fmt.Sprintf("none among %d running chats", len(running)), ""}
+}
+
+// unnamedProcesses names the engine processes the scan saw and could not tie
+// to a chat, each with why.
+func unnamedProcesses(unnamed []error, scanErr error) Row {
+	const check = "unnamed processes"
+	if len(unnamed) > 0 {
+		out := make([]string, len(unnamed))
+		for i, u := range unnamed {
+			out[i] = u.Error()
+		}
+		return Row{"WARN", check, fmt.Sprintf("%d engine processes whose chat cannot be told: %s", len(out), strings.Join(out, "; ")), ""}
+	}
+	if scanErr != nil {
+		return Row{"WARN", check, "not every running engine process could be read: " + scanErr.Error(), ""}
+	}
+	return Row{"ok", check, "none", ""}
 }
 
 // unjoined names the running chats no crosschat process serves. scanErr is

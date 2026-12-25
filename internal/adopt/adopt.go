@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
 	"sync"
@@ -26,6 +27,10 @@ import (
 // Fresh is how long a scan's result stands for the next one of this process.
 var Fresh = 2 * time.Second
 
+// errHidden is an engine process whose environment this user may not read:
+// whose chat it runs, if any, cannot be told.
+var errHidden = errors.New("its environment cannot be read")
+
 var last struct {
 	sync.Mutex
 	reg     *registry.Registry
@@ -38,7 +43,8 @@ var last struct {
 // loaded crosschat, and what changed in one recorded before. It leaves alone
 // a process with another HOME or another crosschat state (it belongs to
 // another registry) and one with CROSSCHAT_OFF=1. unnamed says, per process,
-// why its session cannot be told yet; err is what could not be read.
+// why its session cannot be told: not yet, or an environment this user may not
+// read; err is what else could not be read.
 func Scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err error) {
 	last.Lock()
 	defer last.Unlock()
@@ -69,7 +75,10 @@ func scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err err
 		switch {
 		case errors.Is(err, engine.ErrNoSession):
 			unnamed = append(unnamed, fmt.Errorf("%s process %d: %w", name, p.PID, err))
-		case err != nil && proc.Alive(p.PID, p.Start): // one that ended meanwhile is no chat
+		case err == nil || !proc.Alive(p.PID, p.Start): // one that ended meanwhile is no chat
+		case errors.Is(err, errHidden):
+			unnamed = append(unnamed, fmt.Errorf("%s process %d: %w", name, p.PID, err))
+		default:
 			errs = errors.Join(errs, fmt.Errorf("read the chat of %s process %d: %w", name, p.PID, err))
 		}
 	}
@@ -90,6 +99,9 @@ func adopterOf(args []string) (string, engine.Adopter) {
 // one records the chat of process p, when it is ours and has none loaded.
 func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adopter, p proc.Process, state string) error {
 	env, err := proc.Env(p.PID)
+	if errors.Is(err, fs.ErrPermission) {
+		return fmt.Errorf("%w: %w", errHidden, err)
+	}
 	if err != nil {
 		return err
 	}

@@ -54,8 +54,8 @@ func TestOpenCreatesAPrivateDatabaseAndRefusesANewerSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := r.Schema(ctx); err != nil || n != 3 {
-		t.Fatalf("Schema() = %d, %v; want 3", n, err)
+	if n, err := r.Schema(ctx); err != nil || n != 4 {
+		t.Fatalf("Schema() = %d, %v; want 4", n, err)
 	}
 	for p, want := range map[string]os.FileMode{dir: 0o700, path: 0o600} {
 		info, err := os.Stat(p)
@@ -63,12 +63,12 @@ func TestOpenCreatesAPrivateDatabaseAndRefusesANewerSchema(t *testing.T) {
 			t.Fatalf("mode of %s = %v, %v; want %v", p, info.Mode().Perm(), err, want)
 		}
 	}
-	if _, err := r.db.Exec("UPDATE meta SET value = '4' WHERE key = 'schema'"); err != nil {
+	if _, err := r.db.Exec("UPDATE meta SET value = '5' WHERE key = 'schema'"); err != nil {
 		t.Fatal(err)
 	}
 	r.Close()
 	_, err = Open(ctx, path)
-	want := "open database " + path + ": database schema 4 is newer than this binary's schema 3; update crosschat"
+	want := "open database " + path + ": database schema 5 is newer than this binary's schema 4; update crosschat"
 	if err == nil || err.Error() != want {
 		t.Fatalf("Open(newer) error = %v; want %q", err, want)
 	}

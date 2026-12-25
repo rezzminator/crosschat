@@ -58,7 +58,7 @@ var Specs = []Spec{
 	{"last", "Show the last answer another chat gave: its full text and when. Says plainly when the chat has answered nothing yet.",
 		json.RawMessage(`{"type":"object","properties":{` + chatArg + `},"required":["chat"],"additionalProperties":false}`)},
 	{"call", "Send a message to another chat on this machine, or to several. It reaches that session as a new user turn (or queued into its running turn) with a line naming you and your address, so it can answer with call. Returns the message id and whether it was delivered or queued (and why: a chat that is not running gets it when it resumes). Set wait to block up to that many seconds for the receiver's answer and get its text back; leave wait at 0 to send and move on. Give then to queue further messages that arrive one after the other, each only once the receiver finished the turn before. Set force_now to interrupt the receiver's running turn instead of queueing behind it.",
-		json.RawMessage(`{"type":"object","properties":{"to":{"type":"string","description":"The receiver's address as ls shows it; give this or targets."},"targets":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Several receivers' addresses: each gets the message, one result line each."},"message":{"type":"string","description":"The text to send, at most 256 KiB."},"force_now":{"type":"boolean","description":"Interrupt the receiver's running turn and deliver this message at once."},"then":{"type":"array","items":{"type":"string"},"description":"Further messages, each delivered after the receiver answered the one before."},"wait":{"type":"integer","minimum":0,"maximum":600,"description":"Seconds to wait for the receiver's answer (to the last message); 0 (the default) returns once the message is delivered or queued."}},"required":["message"],"additionalProperties":false}`)},
+		json.RawMessage(`{"type":"object","properties":{"to":{"type":"string","description":"The receiver's address as ls shows it; give this or targets."},"targets":{"type":"array","items":{"type":"string"},"minItems":1,"description":"Several receivers' addresses: each gets the message, one result line each."},"message":{"type":"string","description":"The text to send, at most 256 KiB."},"force_now":{"type":"boolean","description":"Interrupt the receiver's running turn and deliver this message at once."},"then":{"type":"array","items":{"type":"string"},"description":"Further messages, each delivered after the receiver answered the one before."},"wait":{"type":"integer","minimum":0,"maximum":600,"description":"Seconds to wait for the receiver's answer (to the last message); 0 (the default) returns once the message is delivered or queued."},"wake":{"type":"boolean","description":"Run one headless turn of a receiver that is not running, so it gets the message now instead of when it is resumed."}},"required":["message"],"additionalProperties":false}`)},
 	{"whoami", "Show this chat's own row in crosschat and the address other chats use to reach it.",
 		json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`)},
 	{"name", "Give a chat a name other chats can address it by; by default this chat. Returns the new address (a name another running chat shares gets a #hex suffix).",
@@ -72,7 +72,7 @@ var Specs = []Spec{
 	{"new", "Start a new coding-agent chat (Claude Code by default) in a folder, in a new terminal window when one can be opened, else headless (each message runs as one turn of a fresh process). A prompt becomes its first message. Returns the new chat's address and chat id; talk to it with call.",
 		json.RawMessage(`{"type":"object","properties":{"engine":{"type":"string","enum":["claude","codex","opencode"],"description":"The engine; default claude."},"name":{"type":"string","description":"A name to address it by."},"directory":{"type":"string","description":"The folder it works in (absolute path); default this process's folder."},"model":{"type":"string","description":"The model, as the engine names it."},"effort":{"type":"string","description":"The reasoning effort, as the engine names it."},"home":{"type":"string","description":"The engine's configuration folder; default the engine's own."},"terminal":{"type":"string","enum":["auto","tmux","herdr","none"],"description":"Where it runs: auto (the default) the terminal this chat runs in, else any available one; tmux; herdr; or none for headless."},"space":{"type":"string","description":"The terminal space (tmux session, Herdr workspace) to place its window in."},"prompt":{"type":"string","description":"The first message."},"env":{"type":"object","additionalProperties":{"type":"string"},"description":"Extra environment variables for the engine process."},"bin":{"type":"string","description":"The engine binary; default the engine's command on PATH."},"args":{"type":"array","items":{"type":"string"},"description":"Extra arguments for the engine binary."}},"additionalProperties":false}`)},
 	{"open", "Show a chat in a terminal window: a running chat's own window, or a headless or ended chat resumed in a new window. Returns the chat's address and, when this caller's own terminal must switch to it, the command that does so.",
-		json.RawMessage(`{"type":"object","properties":{` + chatArg + `},"required":["chat"],"additionalProperties":false}`)},
+		json.RawMessage(`{"type":"object","properties":{` + chatArg + `,"terminal":{"type":"string","enum":["auto","tmux","herdr"],"description":"Where a resumed chat gets its window; default auto. A named terminal that cannot run is an error. A running chat's window stays where it is."}},"required":["chat"],"additionalProperties":false}`)},
 	{"kill", "Stop another chat once its current turn ends (at once when now is true); a pending kill can be cancelled with unkill. A headless chat with no turn running stops at once. A killed chat no longer shows in ls; one that had already ended is only hidden.",
 		json.RawMessage(`{"type":"object","properties":{` + chatArg + `,"now":{"type":"boolean","description":"Stop it now instead of when its turn ends."}},"required":["chat"],"additionalProperties":false}`)},
 	{"exit", "Stop this chat itself once the current turn ends. Use when the work is done and nothing more will be asked of this chat.",
@@ -80,7 +80,7 @@ var Specs = []Spec{
 	{"unkill", "Cancel a pending kill of a chat (from kill or exit) before it takes effect, or list a killed chat in ls again; says so when there was neither.",
 		json.RawMessage(`{"type":"object","properties":{` + chatArg + `},"required":["chat"],"additionalProperties":false}`)},
 	{"save", "Append a chat's conversation, as plain text under a header (its address, engine, session id, folder and the time), to a file; the file is created when missing and never overwritten. By default this chat's own conversation. Returns how many entries were saved.",
-		json.RawMessage(`{"type":"object","properties":{"file":{"type":"string","description":"The file to append to; its folder must exist."},"chat":{"type":"string","description":"The chat to save, by its address as ls shows it; default this chat."}},"required":["file"],"additionalProperties":false}`)},
+		json.RawMessage(`{"type":"object","properties":{"file":{"type":"string","description":"The file to append to; its folder must exist."},"chat":{"type":"string","description":"The chat to save, by its address as ls shows it; default this chat."},"transcript":{"type":"string","description":"A transcript file (.jsonl) to save in place of a chat."}},"required":["file"],"additionalProperties":false}`)},
 }
 
 // tools maps each name to its implementation.
@@ -100,10 +100,11 @@ func NeedsCaller(name string, args json.RawMessage) bool {
 		return true
 	case "name", "save", "branch", "reload", "space":
 		var a struct {
-			Chat string `json:"chat"`
+			Chat       string `json:"chat"`
+			Transcript string `json:"transcript"`
 		}
 		_ = json.Unmarshal(args, &a)
-		return a.Chat == ""
+		return a.Chat == "" && (name != "save" || a.Transcript == "")
 	}
 	return false
 }

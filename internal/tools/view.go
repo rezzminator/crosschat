@@ -17,6 +17,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/oneshot"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 	"github.com/rezzminator/crosschat/internal/transcript"
 )
 
@@ -329,7 +330,7 @@ func last(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args js
 	if err != nil {
 		return Result{}, err
 	}
-	data := map[string]any{"address": addr, "answer": c.LastAnswer, "answered_at": c.LastAnswerAt}
+	data := map[string]any{"address": addr, "engine": c.Engine, "state": c.State, "answer": c.LastAnswer, "answered_at": c.LastAnswerAt}
 	if c.LastAnswerAt == 0 {
 		return Result{Text: fmt.Sprintf("%q has no answer recorded yet", addr), Data: data}, nil
 	}
@@ -372,7 +373,33 @@ func name(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 	if err != nil {
 		return Result{}, err
 	}
+	window, err := titleWindow(ctx, c, newName)
+	if err != nil {
+		return Result{}, fmt.Errorf("name: the registry holds the name; the window's title: %w", err)
+	}
+	pushed += window
 	return Result{Text: fmt.Sprintf("named %q; address %q; %s", newName, addr, pushed), Data: map[string]any{"address": addr, "name": newName, "chat_id": c.ChatID, "engine_title": pushed}}, nil
+}
+
+// titleWindow titles a running chat's own window with its name and says what
+// happened; a chat in no window crosschat drives has none to title.
+func titleWindow(ctx context.Context, c registry.Chat, title string) (string, error) {
+	if !c.Running() || c.Hosting != registry.HostingPane || c.Terminal == "" {
+		return "", nil
+	}
+	b, ref, err := paneOf(c)
+	if err == nil {
+		err = b.Rename(ctx, ref, title)
+	}
+	switch {
+	case errors.Is(err, terminal.ErrSharedWindow):
+		return "; its window holds other panes and keeps its title", nil
+	case errors.Is(err, terminal.ErrNoTerminal):
+		return "", nil
+	case err != nil:
+		return "", err
+	}
+	return "; its window is titled too", nil
 }
 
 // pushName writes the name into the engine's own title through its

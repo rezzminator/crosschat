@@ -10,6 +10,7 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // capture is `capture`: the chat's screen from its terminal.
@@ -43,7 +44,17 @@ func screenOf(ctx context.Context, reg *registry.Registry, tool, chat string, ta
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{Text: text, Data: map[string]any{"chat_id": c.ChatID, "screen": text}}, nil
+	return onScreen(ctx, reg, c, text, "screen", text)
+}
+
+// onScreen is the result of an act on c's terminal: which chat, at which
+// address, on which terminal, and what key holds.
+func onScreen(ctx context.Context, reg *registry.Registry, c registry.Chat, text, key string, value any) (Result, error) {
+	addr, err := address.Of(ctx, reg, c)
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{Text: text, Data: map[string]any{"chat_id": c.ChatID, "address": addr, "terminal": c.Terminal, key: value}}, nil
 }
 
 // keys is `keys`: key names or literal text typed into the chat's terminal.
@@ -76,9 +87,9 @@ func keys(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args js
 		return Result{}, err
 	}
 	if a.Capture {
-		return screenOf(ctx, reg, "keys", c.ChatID, 0)
+		return screenOf(ctx, reg, "keys", c.ChatID, terminal.Visible)
 	}
-	return Result{Text: fmt.Sprintf("sent %d key(s) to %s", len(a.Keys), c.ChatID), Data: map[string]any{"chat_id": c.ChatID, "keys": len(a.Keys)}}, nil
+	return onScreen(ctx, reg, c, fmt.Sprintf("sent %d key(s) to %s", len(a.Keys), c.ChatID), "keys", len(a.Keys))
 }
 
 // space is `space`: the chat's window placed in a named space ("" the

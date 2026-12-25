@@ -117,15 +117,17 @@ func spaceName(space string) string {
 	return space
 }
 
-// command is the arguments that start cmd: -c dir, -e K=V in key order, then argv as the program.
-func command(cmd Command) ([]string, error) {
+// command is the arguments that start cmd: -c dir, -e K=V in key order, then
+// argv as the program. Past inlineMax the environment and argv go in a one-shot
+// script instead, its path returned: the caller removes it when tmux fails.
+func command(cmd Command) (args []string, script string, err error) {
 	if len(cmd.Argv) == 0 {
-		return nil, fmt.Errorf("terminal: empty command")
+		return nil, "", fmt.Errorf("terminal: empty command")
 	}
-	var args []string
 	if cmd.Dir != "" {
 		args = append(args, "-c", cmd.Dir)
 	}
+	dirArgs := len(args)
 	keys := make([]string, 0, len(cmd.Env))
 	for k := range cmd.Env {
 		keys = append(keys, k)
@@ -134,11 +136,22 @@ func command(cmd Command) ([]string, error) {
 	for _, k := range keys {
 		args = append(args, "-e", k+"="+cmd.Env[k])
 	}
-	return append(args, cmd.Argv...), nil
+	args = append(args, cmd.Argv...)
+	size := 0
+	for _, a := range args {
+		size += len(a) + 1
+	}
+	if size <= inlineMax {
+		return args, "", nil
+	}
+	if script, err = launchScript(cmd); err != nil {
+		return nil, "", err
+	}
+	return append(args[:dirArgs], "/bin/sh", script), script, nil
 }
 
 func (tmuxBackend) Spawn(ctx context.Context, cmd Command, title, space string) (Ref, error) {
-	tail, err := command(cmd)
+	tail, script, err := command(cmd)
 	if err != nil {
 		return "", err
 	}
@@ -154,11 +167,11 @@ func (tmuxBackend) Spawn(ctx context.Context, cmd Command, title, space string) 
 		out, err = run(ctx, server, newWindow...)
 	}
 	if err != nil {
-		return "", err
+		return "", errors.Join(err, removeScript(script))
 	}
 	socket, pane, ok := strings.Cut(out, "\t")
 	if !ok || socket == "" || pane == "" {
-		return "", fmt.Errorf("terminal: tmux printed %q for the new pane", out)
+		return "", errors.Join(fmt.Errorf("terminal: tmux printed %q for the new pane", out), removeScript(script))
 	}
 	return Ref("tmux:" + socket + ":" + pane), nil
 }
@@ -168,12 +181,12 @@ func (b tmuxBackend) Respawn(ctx context.Context, ref Ref, cmd Command) (Ref, er
 	if err != nil {
 		return "", err
 	}
-	tail, err := command(cmd)
+	tail, script, err := command(cmd)
 	if err != nil {
 		return "", err
 	}
 	if _, err := run(ctx, server, append([]string{"respawn-pane", "-k", "-t", pane}, tail...)...); err != nil {
-		return "", err
+		return "", errors.Join(err, removeScript(script))
 	}
 	return ref, nil
 }
@@ -184,10 +197,14 @@ func (b tmuxBackend) Capture(ctx context.Context, ref Ref, tail int) (string, er
 	if err != nil {
 		return "", err
 	}
-	if tail < 0 {
-		return "", fmt.Errorf("terminal: negative tail %d", tail)
+	args := []string{"capture-pane", "-p", "-J", "-t", pane}
+	if tail != Visible {
+		if tail < 0 {
+			return "", fmt.Errorf("terminal: negative tail %d", tail)
+		}
+		args = append(args, "-S", "-")
 	}
-	out, err := run(ctx, server, "capture-pane", "-p", "-J", "-S", "-", "-t", pane)
+	out, err := run(ctx, server, args...)
 	if err != nil {
 		return "", err
 	}
@@ -336,6 +353,22 @@ func (b tmuxBackend) Place(ctx context.Context, ref Ref, space string) error {
 	return err
 }
 
+func (b tmuxBackend) Rename(ctx context.Context, ref Ref, title string) error {
+	server, pane, err := b.pane(ctx, ref)
+	if err != nil {
+		return err
+	}
+	panes, err := run(ctx, server, "display-message", "-p", "-t", pane, "#{window_panes}")
+	if err != nil {
+		return err
+	}
+	if panes != "1" {
+		return ErrSharedWindow
+	}
+	_, err = run(ctx, server, "rename-window", "-t", pane, "--", title)
+	return err
+}
+
 func (b tmuxBackend) Close(ctx context.Context, ref Ref) error {
 	server, pane, err := b.pane(ctx, ref)
 	if err != nil {
@@ -353,7 +386,7 @@ func (b tmuxBackend) Alive(ctx context.Context, ref Ref) (bool, error) {
 		out, err = run(ctx, server, "display-message", "-p", "-t", pane, "#{pane_dead}")
 	}
 	if err != nil {
-		for _, gone := range []string{"no server running", "No such file or directory", "Connection refused", "can't find"} {
+		for _, gone := range []string{"no server running", "server exited", "lost server", "No such file or directory", "Connection refused", "can't find"} {
 			if strings.Contains(err.Error(), gone) && ctx.Err() == nil {
 				return false, nil
 			}

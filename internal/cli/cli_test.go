@@ -144,6 +144,12 @@ func TestMCPVerbsComeFromTheVerbTable(t *testing.T) {
 	if got := served["reload"].Repeatable; !got["env"] || !got["then"] || len(got) != 2 {
 		t.Errorf("reload's repeatable flags = %v; want env and then", got)
 	}
+	if !served["reload"].Flags["bin"] {
+		t.Errorf("reload's served flags = %v; want bin, which takes a value", served["reload"].Flags)
+	}
+	if got := served["branch"]; !got.Flags["bin"] || !got.Repeatable["env"] {
+		t.Errorf("branch's served flags = %v, repeatable %v; want bin, and env repeatable", got.Flags, got.Repeatable)
+	}
 	code, text, data := mcpVerbs("1.2.3").Run(context.Background(), []string{"resolve", "nobody"})
 	if code != 4 || text != "crosschat: no chat matches \"nobody\"" || data != nil {
 		t.Errorf("resolve nobody over MCP = %d, %q, %v; want 4 and the error line", code, text, data)
@@ -176,6 +182,13 @@ func TestLifecycleVerbsRefuseWhatTheyCannotRun(t *testing.T) {
 		{[]string{"exit"}, 2, "crosschat: this process runs inside no chat crosschat knows; name one with --chat\n"},
 		{[]string{"kill", "nobody"}, 4, "crosschat: no chat matches \"nobody\"\n"},
 		{[]string{"resolve", "nobody"}, 4, "crosschat: no chat matches \"nobody\"\n"},
+		{[]string{"open", "nobody", "--terminal", "screen"}, 1, "crosschat: open: terminal \"screen\": want auto, tmux or herdr\n"},
+		{[]string{"switch", "nobody", "--terminal", "none"}, 1, "crosschat: switch: terminal \"none\": want auto, tmux or herdr\n"},
+		{[]string{"open", "nobody", "--here", "--terminal", "tmux"}, 1, "crosschat: open: --here runs the chat in this terminal: give --here or --terminal, not both\n"},
+		{[]string{"branch", "--env", "nokey"}, 2, "crosschat branch: --env \"nokey\" is not K=V\n"},
+		{[]string{"branch", "a", "b", "--", "--x"}, 2, "crosschat branch: takes at most one PROMPT (quote it), got 2\n"},
+		{[]string{"branch", "--chat", "nobody", "--bin", "/opt/x", "--env", "K=V", "--", "--x"}, 4, "crosschat: no chat matches \"nobody\"\n"},
+		{[]string{"reload", "--chat", "nobody", "--bin", "/opt/x"}, 4, "crosschat: no chat matches \"nobody\"\n"},
 		{[]string{"work", "nap", "--chat", "x"}, 2, "crosschat work: unknown worker \"nap\"\n"},
 	} {
 		code, out, errOut := runCLI(t, "", tc.args...)

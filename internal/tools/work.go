@@ -63,8 +63,16 @@ func WorkTurn(ctx context.Context, reg *registry.Registry, chatID string) error 
 func turns(ctx context.Context, reg *registry.Registry, chatID string) error {
 	for {
 		c, err := reg.Get(ctx, chatID)
-		if err != nil || !c.Running() {
+		if err != nil {
 			return err
+		}
+		closed := !c.Running()
+		if closed {
+			// A closed chat runs only for mail that asked to wake it.
+			due, err := reg.WakeDue(ctx, chatID)
+			if err != nil || len(due) == 0 {
+				return err
+			}
 		}
 		msgs, err := reg.Claim(ctx, chatID, registry.ByWake)
 		if err != nil || len(msgs) == 0 {
@@ -72,6 +80,15 @@ func turns(ctx context.Context, reg *registry.Registry, chatID string) error {
 		}
 		if err := turn(ctx, reg, c, msgs); err != nil {
 			return err
+		}
+		if closed {
+			// The turn's records revived the chat: it was closed, and stays so.
+			if c, err = reg.Get(ctx, chatID); err != nil {
+				return err
+			}
+			if _, err := reg.Record(context.WithoutCancel(ctx), registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "ended"}); err != nil {
+				return err
+			}
 		}
 	}
 }

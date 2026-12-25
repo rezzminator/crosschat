@@ -40,6 +40,7 @@ type Mail struct {
 	Interrupt    bool
 	AfterID      int64
 	ScheduleID   int64
+	Wake         bool // a closed receiver gets it in one headless turn, unasked
 }
 
 // MaxBody bounds a message body.
@@ -79,7 +80,7 @@ func IsCommand(body string) bool { return command.MatchString(body) }
 // a first word lets the next message go early when its turn starts late.
 func afterSettled(m string) string {
 	return `(` + m + `.after_id = 0 OR EXISTS (SELECT 1 FROM message p JOIN chat c ON c.chat_id = p.to_chat
-  WHERE p.message_id = ` + m + `.after_id AND p.delivered_at > 0 AND c.state = 'idle' AND (max(c.last_answer_at, c.last_error_at) > p.delivered_at
+  WHERE p.message_id = ` + m + `.after_id AND p.delivered_at > 0 AND c.state IN ('idle','ended') AND (max(c.last_answer_at, c.last_error_at) > p.delivered_at
     OR (p.body GLOB '/[A-Za-z]*' AND p.delivered_at < CAST(unixepoch('subsec') * 1000 AS INTEGER) - ` + strconv.Itoa(commandSettle) + `))))`
 }
 
@@ -113,7 +114,7 @@ func post(ctx context.Context, db execer, m Mail, ms int64) (int64, error) {
 	if m.From != nil {
 		fromChat = m.From.ChatID
 	}
-	result, err := db.ExecContext(ctx, "INSERT INTO message(to_chat, from_chat, from_label, body, awaits_answer, created_at, after_id, interrupt, schedule_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", to.ChatID, fromChat, m.FromLabel, m.Body, m.AwaitsAnswer, ms, m.AfterID, m.Interrupt, m.ScheduleID)
+	result, err := db.ExecContext(ctx, "INSERT INTO message(to_chat, from_chat, from_label, body, awaits_answer, created_at, after_id, interrupt, schedule_id, wake) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", to.ChatID, fromChat, m.FromLabel, m.Body, m.AwaitsAnswer, ms, m.AfterID, m.Interrupt, m.ScheduleID, m.Wake)
 	if err != nil {
 		return 0, fmt.Errorf("send to chat %s: %w", to.ChatID, err)
 	}

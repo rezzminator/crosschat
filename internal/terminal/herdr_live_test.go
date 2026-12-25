@@ -243,12 +243,29 @@ func TestLiveHerdr(t *testing.T) {
 	client.Wait()
 	file.Close()
 
+	label := func() string {
+		var out struct {
+			Tab struct{ Label string }
+		}
+		if err := (herdrClient{l.socket()}).call(ctx, herdrAsk, "tab.get", map[string]any{"tab_id": l.pane(ref).TabID}, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.Tab.Label
+	}
+	if err := b.Rename(ctx, ref, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "tab label after Rename", label(), "renamed")
+
 	// Respawn in a tab it shares: the same tab, the pane beside it untouched.
 	var split struct{ Pane herdrPane }
 	if err := (herdrClient{l.socket()}).call(ctx, herdrAct, "pane.split", map[string]any{"target_pane_id": l.pane(ref).PaneID, "pane_id": l.pane(ref).PaneID, "direction": "down", "focus": false}, &split); err != nil {
 		t.Fatal(err)
 	}
 	beside := Ref("herdr:" + l.socket() + ":" + split.Pane.TerminalID)
+	if err := b.Rename(ctx, ref, "shared"); !errors.Is(err, ErrSharedWindow) || label() != "renamed" {
+		t.Errorf("Rename in a shared tab = %v, label %q; want ErrSharedWindow and the label kept", err, label())
+	}
 	besideOwner := l.owner(beside)
 	was = l.pane(ref)
 	cmd, input = typed("two")

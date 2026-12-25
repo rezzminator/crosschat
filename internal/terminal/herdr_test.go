@@ -31,6 +31,7 @@ type fakeHerdr struct {
 	spaces []map[string]any
 	panes  []*fakePane
 	closed []*fakePane
+	reads  []string // the source each pane.read asked for
 	seq    int
 	// answer replaces the server's own answer to a method: a raw line, "" to never answer.
 	answer map[string]string
@@ -153,6 +154,7 @@ func (f *fakeHerdr) act(method string, in map[string]any) (map[string]any, strin
 	case "pane.process_info":
 		return map[string]any{"process_info": map[string]any{"shell_pid": f.panes[at].pid}}, ""
 	case "pane.read":
+		f.reads = append(f.reads, str("source"))
 		return map[string]any{"read": map[string]any{"text": "a\nb\nc\n \n"}}, ""
 	case "pane.send_keys", "pane.send_text", "pane.send_input", "pane.focus":
 		return ok, ""
@@ -189,6 +191,13 @@ func (f *fakeHerdr) act(method string, in map[string]any) (map[string]any, strin
 			}
 		}
 		return nil, "tab_not_found"
+	case "tab.rename":
+		for _, p := range f.panes {
+			if p.TabID == str("tab_id") {
+				p.label = str("label")
+			}
+		}
+		return ok, ""
 	case "tab.close":
 		f.panes = slices.DeleteFunc(f.panes, func(p *fakePane) bool { return p.TabID == str("tab_id") })
 		return ok, ""
@@ -381,12 +390,42 @@ func TestHerdrSpawnsShowsDrivesPlacesAndCloses(t *testing.T) {
 		}
 		expect(t, row.name, f.took(), row.want)
 	}
+	f.reads = nil
+	visible, err := b.Capture(ctx, ref, Visible)
+	expect(t, "visible capture", []any{visible, err, f.reads}, []any{"a\nb\nc", nil, []string{"visible"}})
 	if _, err := b.Capture(ctx, ref, -1); err == nil {
 		t.Error("Capture with tail -1 succeeded")
 	}
 	if err := b.Prompt(ctx, ref, " \x1b\n"); err == nil || err.Error() != "terminal: empty prompt" {
 		t.Errorf("Prompt of nothing = %v; want the empty-prompt error", err)
 	}
+
+	// Rename titles the tab the pane has to itself, never one it shares.
+	if err := b.Rename(ctx, ref, "renamed"); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "rename", f.took(), []string{`tab.rename {"label":"renamed","tab_id":"` + f.find(ref).TabID + `"}`})
+	move := func(tab string) (was string) {
+		id := f.find(second).TerminalID
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		for _, p := range f.panes {
+			if p.TerminalID == id {
+				was, p.TabID = p.TabID, tab
+			}
+		}
+		return was
+	}
+	own := move(f.find(ref).TabID)
+	if err := b.Rename(ctx, ref, "shared"); !errors.Is(err, ErrSharedWindow) {
+		t.Errorf("Rename in a shared tab = %v; want ErrSharedWindow", err)
+	}
+	expect(t, "rename of a shared tab", f.took(), []string(nil))
+	move(own)
+	if err := b.Rename(ctx, ref, "first"); err != nil {
+		t.Fatal(err)
+	}
+	f.took()
 
 	// The ref stays valid while the pane moves, its pane id changing each time.
 	if err := b.Place(ctx, ref, "other"); err != nil {

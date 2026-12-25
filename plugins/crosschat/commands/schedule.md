@@ -9,7 +9,7 @@ Arguments: $ARGUMENTS
 
 The command below is `"${CLAUDE_PLUGIN_ROOT}/libexec/crosschat"`, written `crosschat` here for short.
 
-Each fire, crosschat wakes this chat, resuming it first when it has exited, and delivers the stored prompt to it. The chat itself stays down between fires. A one-time schedule fires once and then leaves `ls`.
+Each fire, crosschat delivers the stored prompt to this chat; when it has exited, one headless turn resumes it for that prompt (`--wake`). The chat itself stays down between fires. A one-time schedule fires once and then leaves `ls`.
 
 ## Route by the first word
 
@@ -27,5 +27,5 @@ Each fire, crosschat wakes this chat, resuming it first when it has exited, and 
    - carries every exact step to redo it: commands, paths, the files to read;
    - carries today's result as the baseline to compare against: the numbers, the date, the verdict;
    - ends with what to report: the new result next to the baseline, and what changed.
-2. Arm it for this chat with its route's timing flag — `--every {interval}`, `--in {delay}` or `--at '{time}'`: `crosschat schedule set {timing flag} --prompt '{prompt}'`. Quote the prompt for the shell. It prints the new id alone; a non-zero exit means nothing is armed: show its stderr and stop.
+2. Arm it for this chat with its route's timing flag — `--every {interval}`, `--in {delay}` or `--at '{time}'`: `crosschat schedule set {timing flag} --wake --prompt '{prompt}'`. Quote the prompt for the shell. It prints the new id alone; a non-zero exit means nothing is armed: show its stderr and stop.
 3. Read the new row from `crosschat schedule ls` and report its id, interval or `once`, next fire time and the prompt's first line.

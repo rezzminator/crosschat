@@ -573,6 +573,17 @@ func (Claude) Rename(ctx context.Context, c registry.Chat, name string) error {
 	return runQuiet(ctx, s, c, []string{s.BinOr("claude"), "-p", "--output-format", "json", "--resume", c.SessionID, "/rename " + name})
 }
 
+// Dialog is Claude Code's folder-trust question, numbered or not, or a
+// numbered permission choice.
+func (Claude) Dialog(screen string) (string, bool) {
+	trust := saysAny(screen, "Yes, I trust this folder", "Yes, I trust this repository") &&
+		saysAny(screen, "No, exit", "No, continue without these permissions")
+	if !trust && !choosing(screen, "❯") {
+		return "", false
+	}
+	return dialogText(screen), true
+}
+
 // Input is the text between the two rules around Claude Code's input.
 func (Claude) Input(screen string) (string, bool) {
 	rule := func(line string) bool { return strings.HasPrefix(line, "───") }

@@ -19,12 +19,13 @@ type Schedule struct {
 	NextAt    int64  `json:"next_at"`
 	EveryMS   int64  `json:"every_ms"`
 	CreatedAt int64  `json:"created_at"`
+	Wake      bool   `json:"wake"` // its messages wake a closed chat
 }
 
 // ErrNoSchedule is returned for a schedule id the registry does not hold.
 var ErrNoSchedule = errors.New("no such schedule")
 
-const scheduleColumns = "schedule_id, to_chat, from_chat, body, next_at, every_ms, created_at"
+const scheduleColumns = "schedule_id, to_chat, from_chat, body, next_at, every_ms, created_at, wake"
 
 // AddSchedule stores a schedule and returns its id.
 func (r *Registry) AddSchedule(ctx context.Context, s Schedule) (int64, error) {
@@ -34,7 +35,7 @@ func (r *Registry) AddSchedule(ctx context.Context, s Schedule) (int64, error) {
 	if s.EveryMS < 0 || s.NextAt <= 0 {
 		return 0, fmt.Errorf("schedule: next %d, every %d ms", s.NextAt, s.EveryMS)
 	}
-	res, err := r.db.ExecContext(ctx, "INSERT INTO schedule(to_chat, from_chat, body, next_at, every_ms, created_at) VALUES (?, ?, ?, ?, ?, ?)", s.ToChat, s.FromChat, s.Body, s.NextAt, s.EveryMS, clock().UnixMilli())
+	res, err := r.db.ExecContext(ctx, "INSERT INTO schedule(to_chat, from_chat, body, next_at, every_ms, created_at, wake) VALUES (?, ?, ?, ?, ?, ?, ?)", s.ToChat, s.FromChat, s.Body, s.NextAt, s.EveryMS, clock().UnixMilli(), s.Wake)
 	if err != nil {
 		return 0, fmt.Errorf("add a schedule for chat %s: %w", s.ToChat, err)
 	}
@@ -103,7 +104,7 @@ func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error)
 			if s.FromChat != "" {
 				from = &Chat{ChatID: s.FromChat}
 			}
-			if _, err := post(ctx, tx, Mail{To: Chat{ChatID: s.ToChat}, From: from, FromLabel: "schedule #" + strconv.FormatInt(s.ID, 10), Body: s.Body, ScheduleID: s.ID}, ms); err != nil {
+			if _, err := post(ctx, tx, Mail{To: Chat{ChatID: s.ToChat}, From: from, FromLabel: "schedule #" + strconv.FormatInt(s.ID, 10), Body: s.Body, ScheduleID: s.ID, Wake: s.Wake}, ms); err != nil {
 				return fmt.Errorf("fire schedule %d: %w", s.ID, err)
 			}
 			if s.EveryMS == 0 {
@@ -133,7 +134,7 @@ func scanSchedules(rows *sql.Rows) ([]Schedule, error) {
 	var out []Schedule
 	for rows.Next() {
 		var s Schedule
-		if err := rows.Scan(&s.ID, &s.ToChat, &s.FromChat, &s.Body, &s.NextAt, &s.EveryMS, &s.CreatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.ToChat, &s.FromChat, &s.Body, &s.NextAt, &s.EveryMS, &s.CreatedAt, &s.Wake); err != nil {
 			return nil, err
 		}
 		out = append(out, s)

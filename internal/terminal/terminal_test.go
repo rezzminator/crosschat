@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -101,15 +102,36 @@ func TestSpawnKeysCaptureRespawnPlaceCloseOnPrivateServer(t *testing.T) {
 	if got := sessionOf(t, srv, ref); got != "work" {
 		t.Fatalf("session after Place = %q; want work", got)
 	}
-	windows, err := run(ctx, srv, "list-windows", "-a", "-F", "#{session_name}:#{window_name}")
-	if err != nil || windows != "work:chat" {
-		t.Fatalf("windows after Place = %q, %v; want only work:chat", windows, err)
+	placed, err := run(ctx, srv, "list-windows", "-a", "-F", "#{session_name}:#{window_name}")
+	if err != nil || placed != "work:chat" {
+		t.Fatalf("windows after Place = %q, %v; want only work:chat", placed, err)
 	}
 	if err := b.Place(ctx, ref, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := sessionOf(t, srv, ref); got != "crosschat" {
 		t.Fatalf("session after Place into the default space = %q; want crosschat", got)
+	}
+
+	// Rename titles the window the pane has to itself, never one it shares.
+	windows := func() string {
+		out, err := run(ctx, srv, "list-windows", "-a", "-F", "#{window_name}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	if err := b.Rename(ctx, ref, "-new title"); err != nil {
+		t.Fatal(err)
+	}
+	if got := windows(); got != "-new title" {
+		t.Fatalf("windows after Rename = %q", got)
+	}
+	if _, err := run(ctx, srv, "split-window", "-d", "-t", "crosschat:", "cat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Rename(ctx, ref, "other"); !errors.Is(err, ErrSharedWindow) || windows() != "-new title" {
+		t.Fatalf("Rename in a shared window = %v, windows %q; want ErrSharedWindow and the title kept", err, windows())
 	}
 
 	if err := b.Close(ctx, ref); err != nil {
@@ -179,6 +201,21 @@ func TestAliveIsFalseForAnExitedProcessAndAForeignOrMissingPane(t *testing.T) {
 		}
 		if got != row.want {
 			t.Errorf("%s: Alive = %v; want %v", row.name, got, row.want)
+		}
+	}
+	// A server that exits while it is asked, as one does when its last pane's process just left, holds no pane; any
+	// other failure stays an error.
+	for _, row := range []struct {
+		says string
+		gone bool
+	}{{"server exited unexpectedly", true}, {"lost server", true}, {"protocol version mismatch", false}} {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "tmux"), []byte("#!/bin/sh\necho '"+row.says+"' >&2\nexit 1\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", dir)
+		if got, err := (tmuxBackend{}).Alive(ctx, keep); got || (err == nil) != row.gone {
+			t.Errorf("Alive when tmux says %q = %v, %v; want false, error: %v", row.says, got, err, !row.gone)
 		}
 	}
 	// A tmux that could not be asked is an error, never a dead pane.
@@ -372,4 +409,26 @@ func TestForPickAndHere(t *testing.T) {
 			t.Errorf("Here(%s) = %q, %v; want %q", row.name, got, err, row.want)
 		}
 	}
+}
+
+// Visible is the screen as it shows now, not the lines scrolled off it.
+func TestTmuxCaptureOfTheVisibleScreen(t *testing.T) {
+	server(t)
+	ref := spawn(t, []string{"sh", "-c", "seq 1 100; sleep 60"}, "")
+	var all []string
+	for i := 1; i <= 100; i++ {
+		all = append(all, strconv.Itoa(i))
+	}
+	waitFor(t, ref, 0, strings.Join(all, "\n"))
+	socket, pane, _ := splitRef(ref)
+	out, err := run(context.Background(), serverOf(socket), "display-message", "-p", "-t", pane, "#{pane_height}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	height, err := strconv.Atoi(out)
+	if err != nil || height < 2 || height > 100 {
+		t.Fatalf("pane height %q, %v", out, err)
+	}
+	// The cursor holds the last row.
+	waitFor(t, ref, Visible, strings.Join(all[100-height+1:], "\n"))
 }

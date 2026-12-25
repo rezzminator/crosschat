@@ -305,3 +305,11 @@ func (OpenCode) Fork(from, c registry.Chat, s launch.Spec, headless bool, prompt
 	}
 	return openCodeTUI(c, s, own, prompt), nil
 }
+
+// Dialog is OpenCode's permission or provider question.
+func (OpenCode) Dialog(screen string) (string, bool) {
+	if !saysAny(screen, "△ Permission required", "Connect a provider") {
+		return "", false
+	}
+	return dialogText(screen), true
+}

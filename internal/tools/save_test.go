@@ -47,7 +47,19 @@ func TestSaveAppendsHeaderAndTranscript(t *testing.T) {
 	if _, err := run(t, reg, &chat, "save", `{"file":"`+file+`"}`); err != nil {
 		t.Errorf("save by caller: %v", err)
 	}
+	// a transcript path stands in for a chat
+	out := filepath.Join(t.TempDir(), "path.md")
+	res, err := run(t, reg, nil, "save", `{"file":"`+out+`","transcript":"`+fixture+`"}`)
+	if err != nil || res.Text != "saved 4 entries of "+fixture+" to "+out {
+		t.Fatalf("save of a transcript = %q, %v", res.Text, err)
+	}
+	got, _ = os.ReadFile(out)
+	if i := strings.Index(string(got), "\n- entries: 4\n\n"); !strings.HasPrefix(string(got), "# Transcript "+fixture+"\n\n- engine: claude\n- saved: ") || i < 0 || string(got)[i+len("\n- entries: 4\n\n"):] != body {
+		t.Errorf("saved transcript = %q", got)
+	}
 	for _, bad := range []struct{ args, want string }{
+		{`{"file":"` + out + `","transcript":"` + fixture + `","chat":"saver"}`, "save: give chat or transcript, not both"},
+		{`{"file":"` + out + `","transcript":"/nonexistent/x.jsonl"}`, "save: "},
 		{`{"file":""}`, "save: file is required"},
 		{`{"file":"` + file + `"}`, "save: chat is required (a shell is not a chat)"},
 		{`{"file":"` + file + `","chat":"nobody"}`, `no chat matches "nobody"`},

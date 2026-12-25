@@ -306,13 +306,67 @@ func firstAnswer(ctx context.Context, reg *registry.Registry, c registry.Chat, o
 	if c, gerr := reg.Get(ctx, c.ChatID); gerr == nil && c.Pending() && errors.Is(err, ErrAskTimeout) {
 		d.Outcome = "undelivered"
 		err = fmt.Errorf("%w: its process has begun no session yet; its screen may ask something", ErrAskUndelivered)
+		if text, held, lerr := dialogOf(ctx, c); lerr != nil {
+			err = fmt.Errorf("%w (its screen could not be read: %v)", err, lerr)
+		} else if held {
+			d.Error = text
+			err = fmt.Errorf("%w: its process has begun no session yet; a dialog holds it: %s", ErrAskUndelivered, text)
+		}
 	}
 	return Result{Data: d}, &PartialError{Text: res.Text, Err: fmt.Errorf("new: %q: %w", d.Address, err)}
 }
 
+// dialogOf is the question c's screen holds it at, when its engine reads one.
+func dialogOf(ctx context.Context, c registry.Chat) (string, bool, error) {
+	if c.Hosting != registry.HostingPane {
+		return "", false, nil
+	}
+	eng, err := engine.For(c.Engine)
+	if err != nil {
+		return "", false, err
+	}
+	holder, ok := eng.(engine.Holder)
+	if !ok {
+		return "", false, nil
+	}
+	b, ref, err := paneOf(c)
+	if err != nil {
+		return "", false, err
+	}
+	screen, err := b.Capture(ctx, ref, dialogTail)
+	if err != nil {
+		return "", false, err
+	}
+	text, held := holder.Dialog(screen)
+	return text, held, nil
+}
+
+// dialogTail is how many lines of the screen a dialog is read from.
+const dialogTail = 60
+
 type openArgs struct {
 	Chat string `json:"chat"`
 	Here bool   `json:"here"` // the caller's own terminal can run the chat when no backend can
+	// InPlace resumes a chat in the caller's terminal though a backend could give it a window.
+	InPlace bool `json:"in_place"`
+	// Terminal is the backend a resumed chat gets its window in, "" = auto; a running chat's window stays where it is.
+	Terminal string `json:"terminal"`
+}
+
+// named is the backend a.Terminal names, nil for auto. A named terminal that
+// cannot run is refused before anything else, as new refuses it.
+func (a openArgs) named(tool string) (terminal.Backend, error) {
+	switch a.Terminal {
+	case "", "auto":
+		return nil, nil
+	case "tmux", "herdr":
+	default:
+		return nil, fmt.Errorf("%s: terminal %q: want auto, tmux or herdr", tool, a.Terminal)
+	}
+	if a.InPlace {
+		return nil, fmt.Errorf("%s: --here runs the chat in this terminal: give --here or --terminal, not both", tool)
+	}
+	return terminalPick(a.Terminal)
 }
 
 // openChat is `open`: show a running pane chat; resume a headless or ended
@@ -322,14 +376,19 @@ func openChat(ctx context.Context, reg *registry.Registry, _ *registry.Chat, arg
 	if err := decode("open", args, &a); err != nil {
 		return Result{}, err
 	}
+	backend, err := a.named("open")
+	if err != nil {
+		return Result{}, err
+	}
 	c, err := address.Resolve(ctx, reg, a.Chat)
 	if err != nil {
 		return Result{}, err
 	}
-	return open(ctx, reg, c, a.Here, "opened")
+	return open(ctx, reg, c, a, backend, "opened")
 }
 
-func open(ctx context.Context, reg *registry.Registry, c registry.Chat, here bool, verb string) (Result, error) {
+// open shows or resumes c; backend is the one a names, nil for auto.
+func open(ctx context.Context, reg *registry.Registry, c registry.Chat, a openArgs, backend terminal.Backend, verb string) (Result, error) {
 	var d launchData
 	if c.Running() && c.Hosting == registry.HostingPane {
 		backend, ref, err := paneOf(c)
@@ -357,12 +416,13 @@ func open(ctx context.Context, reg *registry.Registry, c registry.Chat, here boo
 		return Result{}, err
 	}
 	cmd = prepare(cmd, c, spec)
-	backend, err := terminalPick("auto")
-	if err != nil {
-		return Result{}, err
+	if backend == nil && !a.InPlace {
+		if backend, err = terminalPick("auto"); err != nil {
+			return Result{}, err
+		}
 	}
 	if backend == nil {
-		if !here {
+		if !a.Here && !a.InPlace {
 			return Result{}, fmt.Errorf("open: no terminal backend to resume chat %s in: %w", c.ChatID, terminal.ErrNoTerminal)
 		}
 		d.Run, d.Dir = cmd.Argv, cmd.Dir
@@ -386,6 +446,10 @@ func switchChat(ctx context.Context, reg *registry.Registry, _ *registry.Chat, a
 	if err := decode("switch", args, &a); err != nil {
 		return Result{}, err
 	}
+	backend, err := a.named("switch")
+	if err != nil {
+		return Result{}, err
+	}
 	c, err := address.Resolve(ctx, reg, a.Chat)
 	if err != nil {
 		return Result{}, err
@@ -404,7 +468,7 @@ func switchChat(ctx context.Context, reg *registry.Registry, _ *registry.Chat, a
 			return Result{}, err
 		}
 	}
-	return open(ctx, reg, c, a.Here, "opened")
+	return open(ctx, reg, c, a, backend, "opened")
 }
 
 type branchArgs struct {
@@ -415,6 +479,10 @@ type branchArgs struct {
 	Space     string `json:"space"`
 	Home      string `json:"home"`
 	Prompt    string `json:"prompt"`
+	// Bin and Args replace what the fork inherits from its source's launch spec; Env overlays it key by key.
+	Bin  string            `json:"bin"`
+	Env  map[string]string `json:"env"`
+	Args []string          `json:"args"`
 }
 
 // branch is `branch`: a new chat whose first session is a fork of the
@@ -445,7 +513,11 @@ func branch(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if spec.Dir == "" {
 		spec.Dir = from.Directory
 	}
+	spec = overlay(spec, a.Bin, a.Env, a.Args)
 	home := from.Home
+	if hv, ok := eng.(engine.HomeVar); ok && a.Env[hv.HomeVar()] != "" {
+		home = a.Env[hv.HomeVar()]
+	}
 	if a.Home != "" {
 		home = a.Home
 		if spec, err = withHome(eng, spec, a.Home); err != nil {
@@ -482,11 +554,30 @@ func branch(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	return launchResult(ctx, reg, c, "branched", launchData{})
 }
 
+// overlay is s under what a caller gave: bin and args replace, env overlays key by key.
+func overlay(s launch.Spec, bin string, env map[string]string, args []string) launch.Spec {
+	if bin != "" {
+		s.Bin = bin
+	}
+	if args != nil {
+		s.Args = args
+	}
+	if env != nil {
+		s.Env = maps.Clone(s.Env)
+		if s.Env == nil {
+			s.Env = map[string]string{}
+		}
+		maps.Copy(s.Env, env)
+	}
+	return s
+}
+
 type reloadArgs struct {
 	Chat   string            `json:"chat"`
 	Model  string            `json:"model"`
 	Effort string            `json:"effort"`
 	Home   string            `json:"home"`
+	Bin    string            `json:"bin"` // the engine binary from now on
 	Env    map[string]string `json:"env"`
 	Args   []string          `json:"args"`
 	New    bool              `json:"new"`
@@ -517,7 +608,7 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if err != nil {
 		return Result{}, err
 	}
-	tuneOnly := (a.Model != "" || a.Effort != "") && a.Home == "" && a.Env == nil && a.Args == nil && !a.New
+	tuneOnly := (a.Model != "" || a.Effort != "") && a.Home == "" && a.Bin == "" && a.Env == nil && a.Args == nil && !a.New
 	if r, ok := eng.(engine.Retuner); ok && tuneOnly && c.Running() && c.Hosting == registry.HostingPane {
 		err := r.Retune(ctx, c, a.Model, a.Effort)
 		var noRoute *engine.ErrNoRoute
@@ -535,24 +626,21 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if err != nil {
 		return Result{}, err
 	}
-	if a.Args != nil {
-		spec.Args = a.Args
-	}
-	if a.Env != nil {
-		spec.Env = maps.Clone(spec.Env)
-		if spec.Env == nil {
-			spec.Env = map[string]string{}
-		}
-		maps.Copy(spec.Env, a.Env)
-	}
+	spec = overlay(spec, a.Bin, a.Env, a.Args)
 	if spec, err = withHome(eng, spec, a.Home); err != nil {
 		return Result{}, err
 	}
 	raw := spec.Encode()
 	p := registry.Patch{Launch: &raw, Model: nonEmpty(a.Model), Effort: nonEmpty(a.Effort)}
 	if c.Hosting == registry.HostingPane && c.Running() {
-		if _, _, err := paneOf(c); err != nil {
+		b, ref, err := paneOf(c)
+		if err != nil {
 			return Result{}, err
+		}
+		if !a.Force {
+			if err := inputClear(ctx, eng, b, ref, c.ChatID); err != nil {
+				return Result{}, err
+			}
 		}
 	}
 	if c, err = reg.Set(ctx, c.ChatID, p); err != nil {
@@ -600,6 +688,26 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		res.Text += " once its turn ends"
 	}
 	return res, err
+}
+
+// inputClear refuses a reload that would lose what a person typed: two looks,
+// as a suggestion is told from a draft only once it stood still between them.
+func inputClear(ctx context.Context, eng engine.Engine, b terminal.Backend, ref terminal.Ref, chatID string) error {
+	for look := 0; ; look++ {
+		free, err := engine.InputFree(ctx, eng, b, ref)
+		if err != nil {
+			return fmt.Errorf("reload: chat %s: its input could not be read: %w; --force reloads anyway", chatID, err)
+		}
+		if free {
+			return nil
+		}
+		if look == 1 {
+			return fmt.Errorf("reload: chat %s: its input holds a draft (or shows no input); --force reloads anyway", chatID)
+		}
+		if err := sleep(ctx, deliveryPoll); err != nil {
+			return err
+		}
+	}
 }
 
 // replaced ends c, whose place a reload gave to a new chat.

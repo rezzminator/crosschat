@@ -35,8 +35,14 @@ func openTemp(t *testing.T) *registry.Registry {
 // to this process's: to a reader of the process table it is that engine.
 func engineProcess(t *testing.T, env []string, argv ...string) proc.Process {
 	t.Helper()
+	return shellProcess(t, "/bin/sh", env, argv...)
+}
+
+// shellProcess is engineProcess run by the shell at path.
+func shellProcess(t *testing.T, path string, env []string, argv ...string) proc.Process {
+	t.Helper()
 	// `sh -c` ignores the words after its script but $0
-	cmd := &exec.Cmd{Path: "/bin/sh", Args: append([]string{argv[0], "-c", "sleep 600 & read x; kill $!"}, argv[1:]...), Env: append(os.Environ(), env...), Dir: t.TempDir()}
+	cmd := &exec.Cmd{Path: path, Args: append([]string{argv[0], "-c", "sleep 600 & read x; kill $!"}, argv[1:]...), Env: append(os.Environ(), env...), Dir: t.TempDir()}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -97,6 +103,16 @@ func scanned(t *testing.T, reg *registry.Registry) []registry.Chat {
 		t.Fatal(err)
 	}
 	return all
+}
+
+// about is the doubts of unnamed that name p.
+func about(unnamed []error, engine string, p proc.Process) (out []string) {
+	for _, u := range unnamed {
+		if strings.HasPrefix(u.Error(), fmt.Sprintf("%s process %d: ", engine, p.PID)) {
+			out = append(out, u.Error())
+		}
+	}
+	return out
 }
 
 func TestScanRecordsAChatNoHookReportedAndFollowsIt(t *testing.T) {
@@ -216,8 +232,8 @@ func TestScanBindsAMintedChatAndNamesWhatItCannotTell(t *testing.T) {
 	}
 	blank := engineProcess(t, []string{"CODEX_HOME=" + t.TempDir()}, "codex")
 	unnamed, err := Scan(ctx, reg)
-	if err != nil || len(unnamed) != 1 || !strings.HasPrefix(unnamed[0].Error(), fmt.Sprintf("codex process %d: its session cannot be told yet", blank.PID)) {
-		t.Errorf("unnamed = %v, %v; want process %d alone", unnamed, err, blank.PID)
+	if own := about(unnamed, "codex", blank); err != nil || len(own) != 1 || !strings.HasPrefix(own[0], fmt.Sprintf("codex process %d: its session cannot be told yet", blank.PID)) {
+		t.Errorf("unnamed = %v, %v; want process %d once", unnamed, err, blank.PID)
 	}
 	broken := t.TempDir()
 	p := engineProcess(t, []string{"CLAUDE_CONFIG_DIR=" + broken}, "claude")

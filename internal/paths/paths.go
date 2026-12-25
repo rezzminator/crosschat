@@ -3,6 +3,7 @@
 //
 //   - StateDir, StateDirOf (another process's): ${CROSSCHAT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/crosschat}
 //   - Database: {state}/crosschat.db
+//   - LaunchDir: {state}/launch, the one-shot launch scripts
 //   - LogDir: ${PLUGIN_LOG_DIR}/crosschat, else {state}/logs (the level files live there)
 package paths
 
@@ -38,6 +39,15 @@ func Database() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "crosschat.db"), nil
+}
+
+// LaunchDir is the private directory of the one-shot launch scripts.
+func LaunchDir() (string, error) {
+	dir, err := StateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "launch"), nil
 }
 
 // LogDir is the directory of the level files: ${PLUGIN_LOG_DIR}/crosschat,

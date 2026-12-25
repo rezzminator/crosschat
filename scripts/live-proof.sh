@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Live proof: real Claude Code, Codex and OpenCode sessions, each under its own private tmux server, sharing one
 # scratch crosschat state; asserts on the registry database itself.
-# Usage: scripts/live-proof.sh {claude|codex|opencode|matrix|lifecycle|lifecycle-codex|lifecycle-opencode|messaging|module|join|full}
+# Usage: scripts/live-proof.sh {claude|codex|opencode|matrix|lifecycle|lifecycle-codex|lifecycle-herdr|lifecycle-opencode|messaging|module|join|full}
 #   one engine: start it, send it a message from the shell, wait for its answer.
 #   matrix: all three; every ordered engine pair sends a ping that the receiver answers back through crosschat;
 #   one busy receiver per engine; one ended Codex receiver gets its mail queued and delivered on resume.
@@ -10,22 +10,33 @@
 #   asked for a permission, interrupted, killed, then a headless chat, its branch and its open in a window). module: a Claude Code pane chat with function hooks on, renamed, retuned, interrupted
 #   and stopped by the plugin's hooks module. messaging: call --then, ask, watch, schedule and status --summary/--ask on a headless Claude Code chat. full: matrix, then lifecycle, then messaging, then module, then join.
 #   join: a Claude Code and a Codex chat started before crosschat is installed in their homes, found, messaged and joined.
-# Env: LIVE_PROOF_DIR (default /tmp/crosschat/live-proof/{run}), CLAUDE_CHAT (the chat-experiment driver),
-#   CODEX_BIN, OPENCODE_BIN, CODEX_MODEL, OPENCODE_MODEL, CLAUDE_MODEL, LIVE_PROOF_KEEP=1 keeps the scratch dir.
-# Exit 0 when every check passed; 1 names each failed check; every session is stopped on every exit path.
+#   lifecycle-herdr: the lifecycle proof (Claude Code, then Codex) in Herdr panes, on a Herdr server of its own.
+# Env: LIVE_PROOF_DIR (default /tmp/crosschat/live-proof/{run}), CODEX_BIN, OPENCODE_BIN (default: the command on
+#   PATH), CODEX_MODEL, OPENCODE_MODEL, CLAUDE_MODEL, LIVE_PROOF_KEEP=1 keeps the scratch homes.
+# Every engine runs with HOME and its config home inside the run's scratch folder, so none of the operator's settings,
+# sessions or config is opened by it. Read of the operator's, read-only: Claude Code's login (its access token alone,
+# through scripts/claude-signin.sh), Codex's auth.json (copied without its refresh token), and settings.json's sha256
+# before and after. Text is typed only into a chat's own input.
+# Exit 0 when every check passed; 1 names each failed check; on every exit path each session is stopped and the
+# scratch homes are removed.
 set -euo pipefail
 [ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "live-proof: needs bash 4 or later (associative arrays)" >&2; exit 1; }
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 mode=${1:-matrix}
-case $mode in claude|codex|opencode|matrix|lifecycle|lifecycle-codex|lifecycle-opencode|messaging|module|join|full) ;; *) sed -n '4,14p' "$0" >&2; exit 2 ;; esac
+case $mode in claude|codex|opencode|matrix|lifecycle|lifecycle-codex|lifecycle-herdr|lifecycle-opencode|messaging|module|join|full) ;; *) sed -n '4,14p' "$0" >&2; exit 2 ;; esac
 
 run=$(date -u +%Y%m%dT%H%M%SZ)-$$
 root=${LIVE_PROOF_DIR:-/tmp/crosschat/live-proof/$run}
-claude_chat=${CLAUDE_CHAT:-$HOME/.claude/skills/chat-experiment/scripts/claude-chat.sh}
-codex_bin=${CODEX_BIN:-/opt/homebrew/bin/codex}
-opencode_bin=${OPENCODE_BIN:-$HOME/.opencode/bin/opencode}
+codex_bin=${CODEX_BIN:-$(command -v codex || echo /opt/homebrew/bin/codex)}
+opencode_bin=${OPENCODE_BIN:-$(command -v opencode || echo "$HOME/.opencode/bin/opencode")}
 claude_model=${CLAUDE_MODEL:-haiku}
+# The operator's homes, read only as the header says; the newest installed Claude Code is found while HOME is still theirs.
+real_home=$HOME real_claude=${CLAUDE_CONFIG_DIR:-$HOME/.claude} real_codex=${CODEX_HOME:-$HOME/.codex}
+claude_real=$(vdir=$HOME/.local/share/claude/versions; for p in "$vdir"/*; do n=${p##*/}; [[ $n =~ ^[0-9]+(\.[0-9]+)*$ ]] && printf '%s\n' "$n"; done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+claude_real=${claude_real:+$real_home/.local/share/claude/versions/$claude_real}
+need_claude=
+case $mode in claude|matrix|full|lifecycle|lifecycle-herdr|messaging|module|join) need_claude=1 ;; esac
 codex_model=${CODEX_MODEL:-gpt-5.6-luna}
 opencode_model=${OPENCODE_MODEL:-opencode/deepseek-v4.1-flash-free}
 
@@ -39,12 +50,64 @@ log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$root/proof.log";
 pass() { log "PASS $*"; }
 fail() { log "FAIL $*"; failures=$((failures + 1)); }
 
-for tool in tmux sqlite3 jq git go; do command -v "$tool" >/dev/null || { echo "live-proof: $tool is not on PATH" >&2; exit 1; }; done
+for tool in tmux sqlite3 jq git go ps; do command -v "$tool" >/dev/null || { echo "live-proof: $tool is not on PATH" >&2; exit 1; }; done
 
 log "building the binary into $root/bin"
 go -C "$repo" build -o "$root/bin/crosschat" ./cmd/crosschat
 bin=$root/bin/crosschat
 export CROSSCHAT_STATE=$state CROSSCHAT_BIN=$bin PLUGIN_LOG_DIR=$root/logs
+# Nothing here may reach the terminal or the Herdr server the script was run from: crosschat's "auto" terminal takes
+# a running Herdr, so Herdr's socket is one of this run's own, served only in lifecycle-herdr.
+herdr_sock=$root/herdr/h.sock
+herdr_pid=
+unset HERDR_ENV HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_SESSION TMUX TMUX_PANE
+export HERDR_SOCKET_PATH=$herdr_sock
+term=tmux
+[ "$mode" != lifecycle-herdr ] || term=herdr
+
+# ---- the scratch homes: from here on HOME and every engine's config home lie under $root ----
+for v in $(compgen -e); do case $v in XDG_*|CLAUDE*|ANTHROPIC_*|CODEX_HOME|CODEX_THREAD_ID|OPENCODE_CONFIG*|CROSSCHAT_SESSION) unset "$v" ;; esac; done
+scratch_home=$root/home claude_home=$root/claude-home
+(umask 077; mkdir -p "$scratch_home" "$claude_home")
+export HOME=$scratch_home CLAUDE_CONFIG_DIR=$claude_home PATH="$root/bin:$PATH"
+signin=("$repo/scripts/claude-signin.sh" "$real_home" "$real_claude")
+claude_bin=$root/bin/claude
+if [ -n "$need_claude" ]; then
+  [ -x "$claude_real" ] || { echo "live-proof: no Claude Code under $real_home/.local/share/claude/versions" >&2; exit 1; }
+  left=$("${signin[@]}" left) || { echo "live-proof: the Claude login in $real_claude cannot be read; nothing is started" >&2; exit 1; }
+  [ "$left" -ge 35 ] || { echo "live-proof: the Claude login has $left min left, need 35; nothing is started" >&2; exit 1; }
+  log "claude: $("$claude_real" --version), the login's access token has $left min left"
+  # "claude" for every chat crosschat starts, reloads or wakes: the real binary, signed in on fd 3.
+  { echo '#!/usr/bin/env bash'; printf 'exec'; printf ' %q' "${signin[@]}" "$claude_real"; echo ' "$@"'; } >"$claude_bin"
+  chmod 700 "$claude_bin"
+  # A home past its first run that trusts the run's own folders, and no other.
+  jq -n --arg r "$root" '{hasCompletedOnboarding: true, theme: "dark", projects: (["claude/ws", "lifecycle/ws", "module/ws", "messaging/ws"]
+    | map({("\($r)/\(.)"): {hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true}}) | add)}' >"$claude_home/.claude.json"
+  echo '{"theme":"dark","skipDangerousModePermissionPrompt":true,"cleanupPeriodDays":36500}' >"$claude_home/settings.json"
+fi
+# The operator's settings file is read once before and once after, for a note: the owner edits it, nothing here does.
+settings_hash() {
+  [ -e "$real_claude/settings.json" ] || { echo absent; return; }
+  { if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi; } <"$real_claude/settings.json" | cut -c1-64
+}
+settings_before=$(settings_hash)
+log "the operator's settings.json sha256 before: $settings_before"
+# clean: the environment built from an allowlist only that crosschat, its terminals and their chats run in.
+clean=(env -i HOME="$HOME" PATH="$PATH" USER="${USER:-$(id -un)}" SHELL="${SHELL:-/bin/bash}" TERM="${TERM:-xterm-256color}" LANG="${LANG:-C.UTF-8}"
+  CROSSCHAT_STATE="$state" CROSSCHAT_BIN="$bin" PLUGIN_LOG_DIR="$root/logs" CROSSCHAT_TMUX_SOCKET="$root/tmux.sock" HERDR_SOCKET_PATH="$herdr_sock"
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 DISABLE_AUTOUPDATER=1 CLAUDE_CONFIG_DIR="$claude_home")
+
+# run_processes: "pid pgid argv environment" of every process of this run, known by the scratch HOME it was given.
+run_processes() { ps axeww -o pid=,pgid=,args= | grep -F "HOME=$scratch_home" | grep -v 'grep -F' || true; }
+# token_unseen: no argv and no environment of a process of this run holds the Claude access token.
+token_unseen() {
+  [ -n "$need_claude" ] || return 0
+  local seen
+  seen=$(run_processes)
+  [ -n "$seen" ] || { fail "sign-in: no process of this run to look at"; return; }
+  if grep -qF -f <("${signin[@]}" token) <<<"$seen"; then fail "sign-in: the access token is in the argv or environment of a process"
+  else pass "sign-in: the access token is in no argv or environment of $(wc -l <<<"$seen" | tr -d ' ') processes of the run"; fi
+}
 
 q() { sqlite3 -cmd '.timeout 5000' "$db" "$1" 2>/dev/null || true; }
 # poll SECONDS SQL: wait until SQL returns a non-empty, non-zero first value.
@@ -64,30 +127,42 @@ declare -A sock name ws
 started=()
 
 type_in() { # engine text
+  ready "$1" 60 || return 1
   tmux -L "${sock[$1]}" send-keys -t chat -l "$2"
   sleep 1
   tmux -L "${sock[$1]}" send-keys -t chat Enter
 }
 
-start_claude() {
-  ws[claude]=$root/claude/ws
-  # --setting-sources project drops the user's settings, so the bypass-mode warning would take the first Enter as "exit".
-  CHAT_EXPERIMENT_SETTINGS='{"skipDangerousModePermissionPrompt":true}' \
-  CHAT_EXPERIMENT_ENV=$(printf 'CROSSCHAT_BIN=%s\nCROSSCHAT_STATE=%s\nPLUGIN_LOG_DIR=%s' "$bin" "$state" "$root/logs") \
-    "$claude_chat" start "$root/claude" -- --model "$claude_model" --permission-mode bypassPermissions \
-    --setting-sources project --plugin-dir "$repo/plugins/crosschat" >>"$root/proof.log" 2>&1
-  sock[claude]=$(jq -r .socket "$root/claude/run.json")
-  ws[claude]=$(cd "${ws[claude]}" && pwd -P)
+start_claude() { start_bare_claude "$repo/plugins/crosschat"; }
+
+# start_bare_claude PLUGIN_DIR: Claude Code in a tmux pane of its own, as a person starts it.
+start_bare_claude() {
+  local d=$root/claude
+  mkdir -p "$d/ws"
+  [ -d "$d/ws/.git" ] || git -C "$d/ws" init -q
+  ws[claude]=$(cd "$d/ws" && pwd -P)
+  sock[claude]=lp-claude-$$
+  cat >"$d/launch.sh" <<EOF
+#!/bin/bash
+cd ${ws[claude]} || exit 1
+exec env -i HOME=$HOME PATH=$root/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin USER=$USER TERM=xterm-256color LANG=en_US.UTF-8 \\
+  CLAUDE_CONFIG_DIR=$claude_home CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 DISABLE_AUTOUPDATER=1 CROSSCHAT_BIN=$bin CROSSCHAT_STATE=$state PLUGIN_LOG_DIR=$root/logs TMUX=\$TMUX TMUX_PANE=\$TMUX_PANE \\
+  $claude_bin --model $claude_model --permission-mode bypassPermissions --setting-sources project --plugin-dir $1 --settings '{"skipDangerousModePermissionPrompt":true}'
+EOF
+  chmod +x "$d/launch.sh"
+  tmux -L "${sock[claude]}" new-session -d -s chat -x 200 -y 50 "$d/launch.sh"
   started+=(claude)
 }
 
-# codex_home_setup HOME WORKSPACE: a scratch CODEX_HOME holding a copy of the operator's login (mode 0600, removed with the run),
+# codex_home_setup HOME WORKSPACE: a scratch CODEX_HOME holding a copy of the operator's login without its refresh
+# token, so Codex cannot rotate it away (mode 0600, removed with the run),
 # the crosschat MCP door and the five hooks, WORKSPACE trusted.
 codex_home_setup() {
   local home=$1 wsdir=$2
   [ ! -f "$home/config.toml" ] || return 0
   mkdir -p "$home"
-  install -m 600 "$HOME/.codex/auth.json" "$home/auth.json"
+  (umask 077; jq 'if .tokens then .tokens.refresh_token = "" else . end' "$real_codex/auth.json" >"$home/auth.json")
+  jq -e '(.tokens.refresh_token // "") == ""' "$home/auth.json" >/dev/null || { fail "codex: the scratch auth.json still holds a refresh token"; exit 1; }
   cat >"$home/config.toml" <<EOF
 model = "$codex_model"
 model_reasoning_effort = "low"
@@ -130,8 +205,31 @@ EOF
   started+=(codex)
 }
 
+# opencode_warm: the scratch home's first start with a plugin installs OpenCode's plugin packages and model list,
+# minutes during which its screen stays blank: done once, before the first chat, with no model call.
+opencode_warm() {
+  [ ! -d "$scratch_home/.config/opencode/node_modules/@opencode-ai/plugin" ] || return 0
+  local s=$root/warm.sock deadline=$((SECONDS + 600))
+  mkdir -p "$root/warm/ws"
+  tmux -S "$s" new-session -d -s warm -x 200 -y 50 -c "$root/warm/ws" "exec env -i HOME=$HOME PATH=/usr/bin:/bin USER=$USER TERM=xterm-256color LANG=en_US.UTF-8 \
+    CROSSCHAT_BIN=$bin CROSSCHAT_STATE=$root/warm/state PLUGIN_LOG_DIR=$root/logs \
+    OPENCODE_CONFIG_CONTENT='{\"plugin\":[\"file://$repo/plugins/crosschat/opencode.js\"]}' $opencode_bin"
+  while [ $SECONDS -lt "$deadline" ]; do
+    if tmux -S "$s" capture-pane -p -t warm 2>/dev/null | grep -q 'Ask anything'; then
+      tmux -S "$s" kill-server
+      log "opencode: the scratch home is ready"
+      return 0
+    fi
+    sleep 2
+  done
+  tmux -S "$s" kill-server 2>/dev/null || true
+  fail "opencode: the scratch home showed no input within 600 s"
+  return 1
+}
+
 start_opencode() {
   local d=$root/opencode
+  opencode_warm || return 1
   mkdir -p "$d/ws"
   [ -d "$d/ws/.git" ] || git -C "$d/ws" init -q
   ws[opencode]=$(cd "$d/ws" && pwd -P)
@@ -149,62 +247,80 @@ EOF
   started+=(opencode)
 }
 
-stop_all() {
+stop_sessions() {
   local e
-  for e in "${started[@]}"; do
-    case $e in
-      claude) [ ! -f "$root/claude/run.json" ] && tmux -L "${sock[claude]}" kill-server 2>/dev/null || "$claude_chat" stop "$root/claude" >>"$root/proof.log" 2>&1 || log "claude stop reported a failure" ;;
-      *) tmux -L "${sock[$e]}" kill-server 2>/dev/null || true ;;
-    esac
-  done
+  for e in "${started[@]}"; do tmux -L "${sock[$e]}" kill-server 2>/dev/null || true; done
   started=()
+}
+stop_all() {
+  stop_sessions
+  herdr_stop
   tmux -S "$root/tmux.sock" kill-server 2>/dev/null || true
   # a kill's finisher (`work finish`) and a schedule runner leave within a few seconds
-  local left i
+  local left i own
+  own=$(ps -o pgid= -p $$ | tr -d ' ')
   for i in $(seq 1 15); do
     sleep 1
-    left=$(ps -eo pid=,args= | grep -F "$root" | grep -v grep || true)
+    left=$(run_processes | awk -v g="$own" '$2 != g { print $1 }')
     [ -z "$left" ] && break
   done
-  if [ -n "$left" ]; then fail "processes still hold $root: $left"; else pass "no process left holding $root"; fi
-  [ -n "${LIVE_PROOF_KEEP:-}" ] || rm -f "$root/codex/enginehome"/auth.json "$root/lifecycle/codex-home"/auth.json
-}
-# A real Claude Code saves choices (a first-run theme, /model, /effort) in its home's settings file, here the
-# operator's: the whole file is read before anything starts, and at exit every key that differs is a named failure.
-# The keys Claude Code writes itself are put back; any other key is another program's edit and stays.
-settings_file="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json" settings_was=$root/settings-before.json
-settings_ours='["theme", "model", "effortLevel", "modelSettings"]'
-settings_now() { if [ -e "$settings_file" ]; then jq -ce 'select(type == "object")' "$settings_file"; else echo '{}'; fi; }
-settings_save() { (umask 077; settings_now >"$settings_was") || { log "live-proof: $settings_file cannot be read, so nothing is started"; exit 1; }; }
-settings_changed() { # the keys that differ from the saved file, one a line
-  local now
-  now=$(settings_now) && jq -r --slurpfile was "$settings_was" '. as $now | $was[0] as $w | ($w + $now | keys[]) as $k
-    | select(($w | has($k)) != ($now | has($k)) or $w[$k] != $now[$k]) | $k' <<<"$now"
-}
-settings_put() { # written in place: the settings file may be a link
-  local changed key back now
-  [ -s "$settings_was" ] || return 0
-  if ! changed=$(settings_changed); then fail "settings: $settings_file cannot be read; $settings_was holds it as it was"; return; fi
-  while IFS= read -r key; do
-    [ -n "$key" ] || continue
-    if jq -e --arg k "$key" 'index($k) != null' <<<"$settings_ours" >/dev/null; then
-      back=1; fail "settings: $key in $settings_file changed during the run; it is put back"
-    else
-      fail "settings: $key in $settings_file changed during the run; Claude Code does not write it by itself, so it stays"
-    fi
-  done <<<"$changed"
-  if [ -n "${back:-}" ]; then
-    if ! now=$(settings_now | jq --slurpfile was "$settings_was" --argjson ours "$settings_ours" \
-      '$was[0] as $w | reduce $ours[] as $k (.; if ($w | has($k)) then .[$k] = $w[$k] else del(.[$k]) end)') ||
-      ! printf '%s\n' "$now" >"$settings_file" ||
-      settings_changed | jq -eR --argjson ours "$settings_ours" 'select(. as $k | $ours | index($k))' >/dev/null; then
-      fail "settings: $settings_file could not be put back; $settings_was holds it as it was"; return
-    fi
+  if [ -n "$left" ]; then
+    fail "processes of the run outlived it, and are killed: $(for i in $left; do ps -o pid=,args= -p "$i" | cut -c1-160; done | tr '\n' '|')"
+    for i in $left; do kill -KILL "$i" 2>/dev/null || true; done
+  else
+    pass "no process of the run left"
   fi
-  rm -f "$settings_was" # it may hold keys and tokens
+  # The login copies go whatever happens; the homes with their transcripts stay only when asked.
+  rm -f "$root/codex/enginehome/auth.json" "$root/lifecycle/codex-home/auth.json"
+  if [ -n "$need_claude" ] && grep -rqF -D skip -f <("${signin[@]}" token) "$root" 2>/dev/null; then fail "sign-in: the access token is in a file under $root"; fi
+  [ -n "${LIVE_PROOF_KEEP:-}" ] || rm -rf "$scratch_home" "$claude_home" "$root/codex/enginehome" "$root/lifecycle/codex-home"
 }
-trap 'code=$?; stop_all; settings_put; log "scratch kept at $root"; [ "$failures" -eq 0 ] || code=1; exit $code' EXIT
-settings_save
+# herdr_start: a Herdr server of this run's own, its configuration, state and socket under $root/herdr; the panes it
+# opens get its environment. No "herdr" command runs without that socket, so no other server is ever addressed.
+herdr_start() {
+  local d=$root/herdr i
+  command -v herdr >/dev/null || { fail "herdr: herdr is not on PATH; not run"; return 1; }
+  mkdir -p "$d" && chmod 700 "$d"
+  (cd "$d" && exec "${clean[@]}" XDG_CONFIG_HOME="$d/config" XDG_STATE_HOME="$d/state" XDG_RUNTIME_DIR="$d" herdr server) >"$d/server.out" 2>&1 &
+  herdr_pid=$!
+  for i in $(seq 100); do
+    "${clean[@]}" herdr workspace list >/dev/null 2>&1 && { pass "herdr: a private server answers at $herdr_sock"; return 0; }
+    sleep 0.1
+  done
+  fail "herdr: the private server did not answer within 10 s: $(tail -5 "$d/server.out" | tr '\n' '|')"
+  return 1
+}
+herdr_stop() {
+  [ -n "$herdr_pid" ] || return 0
+  local i
+  "${clean[@]}" herdr server stop >>"$root/proof.log" 2>&1 || log "herdr server stop reported a failure"
+  for i in $(seq 100); do kill -0 "$herdr_pid" 2>/dev/null || break; sleep 0.1; done
+  if kill -0 "$herdr_pid" 2>/dev/null; then
+    fail "herdr: the private server still ran after server stop; it is killed"
+    kill -KILL "$herdr_pid" 2>/dev/null || true
+  fi
+  wait "$herdr_pid" 2>/dev/null || true
+  herdr_pid=
+}
+# The one verdict, after the sessions are stopped.
+finish() {
+  local code=$?
+  set +e
+  trap '' INT TERM HUP
+  stop_all
+  local now
+  now=$(settings_hash)
+  log "the operator's settings.json sha256 after: $now"
+  [ "$now" = "$settings_before" ] || log "NOTE settings.json changed between the start and $(date +%T); nothing here writes it, and it is left as it is"
+  log "the log is at $root/proof.log"
+  if [ "$code" -eq 0 ] && [ "$failures" -eq 0 ]; then log "live proof PASSED ($mode)"; exit 0; fi
+  log "live proof FAILED: $failures check(s) ($mode)"
+  [ "$code" -ne 0 ] || code=1
+  exit "$code"
+}
+trap finish EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 
 # input_shown ENGINE: the screen on stdin shows the chat's own input, by the marks around it; a menu, a dialog and
 # a first-run screen have none of them.
@@ -212,38 +328,36 @@ input_shown() {
   sed $'s/\xc2\xa0/ /g' | case $1 in
     claude) awk '/^───/ { if (open) found = 1; rule = 1; open = 0; next } /^❯/ && rule { open = 1 } { rule = 0 } END { exit !found }' ;;
     codex) awk '/^ *$/ || /^───/ { if (open) found = 1; edge = 1; open = 0; next } /^›/ && !/^› *[0-9]+\./ && edge { open = 1 } { edge = 0 } END { exit !found }' ;;
-    opencode) grep -q 'Ask anything' ;;
+    # An empty session's input says "Ask anything"; a session with turns shows only the box, its agent and model
+    # line right above its foot. A permission panel is not the input.
+    opencode) awk '/Ask anything/ { found = 1 } /Permission required/ { asked = 1 } /╹▀▀/ && agent { found = 1 } { agent = /┃ +[A-Za-z]+ · / } END { exit !(found && !asked) }' ;;
   esac
 }
-# ready ENGINE SECONDS: waits until the chat's own input is on screen twice in a row. The one dialog answered is
-# Claude Code's question to trust this run's scratch folder; at any other screen nothing is typed and it fails.
+# screen_of ENGINE [CHAT]: the screen of a session this script started, or of the chat CHAT that crosschat started.
+screen_of() { if [ -n "${2:-}" ]; then cx capture "$2" --tail 30; else tmux -L "${sock[$1]}" capture-pane -p -t chat; fi 2>/dev/null; }
+# ready ENGINE SECONDS [CHAT]: waits until the chat's own input is on screen twice in a row; at any other screen
+# nothing is typed and it fails.
 ready() {
-  local e=$1 deadline=$((SECONDS + $2)) screen='' seen=''
+  local e=$1 chat=${3:-} deadline=$((SECONDS + $2)) screen='' seen=''
+  local who=$e${chat:+ $chat}
   while [ $SECONDS -lt "$deadline" ]; do
-    if ! screen=$(tmux -L "${sock[$e]}" capture-pane -p -t chat 2>/dev/null); then fail "$e: its terminal is gone before its input showed; nothing was typed"; return 1; fi
+    if ! screen=$(screen_of "$e" "$chat"); then fail "$who: its terminal is gone before its input showed; nothing was typed"; return 1; fi
     if input_shown "$e" <<<"$screen"; then
       [ -z "$seen" ] || return 0
       seen=1
     else
       seen=
-      if [ "$e" = claude ] && grep -q 'Trust this folder?' <<<"$screen" && grep -qF "${ws[claude]}" <<<"$screen"; then
-        if grep -q '❯ Yes, I trust' <<<"$screen"; then tmux -L "${sock[$e]}" send-keys -t chat Enter
-        elif grep -q '❯ No, exit' <<<"$screen"; then tmux -L "${sock[$e]}" send-keys -t chat Down; fi
-      fi
     fi
     sleep 1
   done
-  fail "$e: its input was not on screen within $2 s; nothing was typed. The screen: $(grep -v '^ *$' <<<"$screen" | tail -25 | tr '\n' '|')"
+  fail "$who: its input was not on screen within $2 s; nothing was typed. The screen: $(grep -v '^ *$' <<<"$screen" | tail -25 | tr '\n' '|')"
   return 1
 }
-# onboarded: Claude Code's home has finished its first run; one that has not opens on a theme menu that a typed line answers.
-onboarded() {
-  if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then fail "claude: CLAUDE_CONFIG_DIR is not set, so its home may be a first run; not started"; return 1; fi
-  if ! jq -e '.hasCompletedOnboarding == true' "$CLAUDE_CONFIG_DIR/.claude.json" >/dev/null 2>&1; then
-    fail "claude: $CLAUDE_CONFIG_DIR/.claude.json does not say hasCompletedOnboarding: true; not started"; return 1
-  fi
+# say ENGINE CHAT TEXT: types a line into a chat crosschat started, once its own input is on screen.
+say() {
+  ready "$1" 60 "$2" || return 1
+  cx keys --literal "$2" "$3" >/dev/null && sleep 1 && cx keys "$2" Enter >/dev/null
 }
-
 # chat_of engine: the running chat recorded for this engine's workspace.
 chat_of() {
   q "select chat_id from chat where engine='$1' and directory=$(sqlq "${ws[$1]}") and state!='ended' order by updated_at desc limit 1"
@@ -252,8 +366,7 @@ chat_of() {
 # boot engine: first prompt, find its chat, name it lp{pid}-{engine}.
 boot() {
   local e=$1 id sid
-  ready "$e" 60 || return 1
-  type_in "$e" "Reply with the single word ready."
+  type_in "$e" "Reply with the single word ready." || return 1
   if ! id=$(poll 180 "select chat_id from chat where engine='$e' and directory=$(sqlq "${ws[$e]}") and state!='ended' and last_answer_at>0 limit 1"); then
     fail "$e: no chat recorded with an answer within 180 s (pane: $(tmux -L "${sock[$e]}" capture-pane -p -t chat 2>/dev/null | tail -5 | tr '\n' '|'))"
     return 1
@@ -282,7 +395,7 @@ shell_round_trip() { # engine
 pair() { # sender receiver
   local a=$1 b=$2 ping=PING-$1-$2-$$ pong=PONG-$2-$1-$$
   local body="$ping. Reply now: use your crosschat call tool to send the chat named ${name[$a]} the message $pong, then end your turn."
-  type_in "$a" "Use your crosschat call tool (not a shell command) exactly once, with to=\"${name[$b]}\" and message=\"$body\". Do not wait for an answer. Then end your turn with the word sent."
+  type_in "$a" "Use your crosschat call tool (not a shell command) exactly once, with to=\"${name[$b]}\" and message=\"$body\". Do not wait for an answer. Then end your turn with the word sent." || return 0
   if delivered "$ping" 180; then pass "$a -> $b: ping delivered"; else fail "$a -> $b: ping not delivered ($(q "select from_chat, delivered_at, attempts, failed_reason from message where body like $(sqlq "%$ping%")"))"; return; fi
   # The ping's body names the pong word too: the pong is the message sent by b to a.
   if delivered "$pong" 240 "and from_chat=$(sqlq "$(chat_named "${name[$b]}")") and to_chat=$(sqlq "$(chat_named "${name[$a]}")")"; then pass "$b -> $a: pong delivered back"; else fail "$b -> $a: pong not delivered back"; fi
@@ -293,7 +406,7 @@ pair() { # sender receiver
 
 busy() { # engine
   local e=$1 word=BUSYSEEN-$e-$$
-  type_in "$e" "Run the shell command: sleep 30 . Then answer with the word slept."
+  type_in "$e" "Run the shell command: sleep 30 . Then answer with the word slept." || return 0
   if ! poll 60 "select 1 from chat where name=$(sqlq "${name[$e]}") and state='busy'" >/dev/null; then fail "$e: never recorded busy"; return; fi
   "$bin" call "${name[$e]}" "While or after your current task, answer with the word $word." >>"$root/proof.log" 2>&1
   if delivered "$word" 120; then pass "$e: message to a busy chat delivered"; else fail "$e: message to a busy chat not delivered"; return; fi
@@ -307,7 +420,7 @@ busy() { # engine
 ended_codex() {
   local word=RESUMED-codex-$$ sid
   sid=$(q "select session_id from chat where name=$(sqlq "${name[codex]}")")
-  type_in codex "/quit"
+  type_in codex "/quit" || return 0
   if ! poll 60 "select 1 from chat where name=$(sqlq "${name[codex]}") and state='ended'" >/dev/null; then
     tmux -L "${sock[codex]}" kill-server 2>/dev/null || true
     poll 30 "select 1 from chat where name=$(sqlq "${name[codex]}") and state='ended'" >/dev/null || { fail "codex: chat never recorded ended"; return; }
@@ -325,26 +438,14 @@ ended_codex() {
 }
 
 # ---- lifecycle: chats crosschat starts itself (spec section 22) ----
-claude_bin() { # the newest installed Claude Code, as the chat-experiment driver resolves it
-  local vdir=$HOME/.local/share/claude/versions v
-  v=$(for p in "$vdir"/*; do n=${p##*/}; [[ $n =~ ^[0-9]+(\.[0-9]+)*$ ]] && printf '%s\n' "$n"; done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
-  [ -n "$v" ] && printf '%s\n' "$vdir/$v"
-}
-# cx: crosschat from an environment built from an allowlist only; its workers and tmux panes inherit it.
-cx() {
-  env -i HOME="$HOME" PATH="$PATH" USER="${USER:-$(id -un)}" SHELL="${SHELL:-/bin/bash}" TERM="${TERM:-xterm-256color}" LANG="${LANG:-C.UTF-8}" \
-    CROSSCHAT_STATE="$state" CROSSCHAT_BIN="$bin" PLUGIN_LOG_DIR="$root/logs" CROSSCHAT_TMUX_SOCKET="$root/tmux.sock" \
-    CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 DISABLE_AUTOUPDATER=1 ${CLAUDE_CONFIG_DIR:+CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR"} \
-    "$bin" "$@" 2>>"$root/proof.log"
-}
-# answered NAME WORD SECONDS: the chat's last answer holds WORD; a trust dialog on its screen is accepted.
+# cx: crosschat in the clean environment; its workers and terminal panes inherit it.
+cx() { "${clean[@]}" "$bin" "$@" 2>>"$root/proof.log"; }
+# answered NAME WORD SECONDS: the chat's last answer holds WORD.
 answered() {
   local deadline=$((SECONDS + $3))
   while [ $SECONDS -lt "$deadline" ]; do
     [ -n "$(q "select 1 from chat where name=$(sqlq "$1") and last_answer like $(sqlq "%$2%")")" ] && return 0
-    if [ "$(q "select hosting from chat where name=$(sqlq "$1")")" = pane ] && cx capture "$1" 2>/dev/null | grep -q '❯.*Yes, I trust'; then cx keys "$1" Enter >/dev/null
-    elif cx capture "$1" 2>/dev/null | grep -q 'Yes, I trust'; then cx keys "$1" Down >/dev/null; fi
-    sleep 3
+    sleep 2
   done
   return 1
 }
@@ -353,45 +454,78 @@ check() { # label command...
   local label=$1; shift
   if "$@"; then pass "lifecycle: $label"; else fail "lifecycle: $label"; fi
 }
+# first label command...: a mode's first check; when it fails the mode ends, so nothing more is typed.
+first() {
+  local before=$failures
+  check "$@"
+  [ "$failures" -eq "$before" ]
+}
+# held_by_dialog LABEL TEXT ENGINE DIR NEW_ARGS...: new --wait in DIR, a folder the engine was never told to trust,
+# says the dialog TEXT holds the chat; the chat is then ended.
+held_by_dialog() {
+  local label=$1 text=$2 engine=$3 dir=$4 out code=0 n=$tag-dlg-$3; shift 4
+  mkdir -p "$dir" && git -C "$dir" init -q
+  out=$("${clean[@]}" "$bin" new --engine "$engine" --name "$n" --directory "$dir" --terminal "$term" --wait 30 "$@" 2>&1) || code=$?
+  printf '%s\n' "$out" >>"$root/proof.log"
+  if [ "$code" -ne 0 ] && grep -q 'a dialog holds it' <<<"$out" && grep -qF "$text" <<<"$out" && grep -qF "$text" <<<"$(cx capture "$n" || true)"; then
+    pass "$label: new --wait names the dialog that holds the chat ($text)"
+  else
+    fail "$label: new --wait did not name the dialog \"$text\" (exit $code): $(tr '\n' '|' <<<"$out" | cut -c1-600) screen: $(cx capture "$n" --tail 30 2>&1 | grep -v '^ *$' | tr '\n' '|' | cut -c1-900)"
+  fi
+  cx end "$n" >>"$root/proof.log" || fail "$label: end of the chat held by a dialog refused"
+}
+# in_terminal CHAT: its pane is on this run's own tmux or Herdr server.
+in_terminal() {
+  local want="tmux:$root/tmux.sock:"
+  [ "$term" = tmux ] || want="herdr:$herdr_sock:"
+  [[ $(col "$1" terminal) == "$want"* ]]
+}
 
 lifecycle() {
-  local cb ws=$root/lifecycle/ws pane=$tag-pane head=$tag-head fork=$tag-fork id sid out pid
-  cb=$(claude_bin) || { fail "lifecycle: no Claude Code under ~/.local/share/claude/versions"; return; }
+  local cb=$claude_bin ws=$root/lifecycle/ws pane=$tag-pane head=$tag-head fork=$tag-fork id sid out pid
   mkdir -p "$ws" && ws=$(cd "$ws" && pwd -P)
   local args=(-- --plugin-dir "$repo/plugins/crosschat" --setting-sources project --permission-mode bypassPermissions --settings '{"skipDangerousModePermissionPrompt":true}')
 
-  # A pane chat: new on tmux with a prompt after "--", hooks bind its session to the minted chat (rule 8).
-  cx new --name "$pane" --directory "$ws" --terminal tmux --model "$claude_model" --bin "$cb" "Reply with the single word PANE-READY." "${args[@]}" >>"$root/proof.log" || fail "lifecycle: new on tmux refused"
-  check "new on tmux answers its prompt" answered "$pane" PANE-READY 180
+  # A pane chat: new in a terminal with a prompt after "--", hooks bind its session to the minted chat (rule 8).
+  cx new --name "$pane" --directory "$ws" --terminal "$term" --model "$claude_model" --bin "$cb" "Reply with the single word PANE-READY." "${args[@]}" >>"$root/proof.log" || { fail "lifecycle: new on $term refused"; return 0; }
+  first "new on $term answers its prompt" answered "$pane" PANE-READY 180 || return 0
+  token_unseen
+  held_by_dialog lifecycle "Yes, I trust this" claude "$root/lifecycle/untrusted" --model "$claude_model" --bin "$cb" "Reply with the single word NEVER." "${args[@]}"
+  check "the pane chat is in this run's own $term" in_terminal "$pane"
   id=$(col "$pane" chat_id); sid=$(col "$pane" session_id)
   check "the pane chat's session is its chat id (bound, not pending)" test "$sid" = "$id"
   out=$(cx resolve "$pane")
   check "resolve: $out" test "$(cut -f1,2,4,5 <<<"$out")" = "$id	claude	idle	pane"
   out=$(cx capture "$pane" || true)
   check "capture shows the answer" grep -q PANE-READY <<<"$out"
-  cx keys --literal "$pane" "Reply with the single word KEYS-OK." >/dev/null && sleep 1 && cx keys "$pane" Enter >/dev/null
+  say claude "$pane" "Reply with the single word KEYS-OK." || return 0
   check "keys typed a prompt that was answered" answered "$pane" KEYS-OK 120
 
   # Interrupt: a message row with interrupt set reaches a busy chat through its waker: Escape through its terminal (SIGINT would end the process).
-  cx keys --literal "$pane" "Run the shell command: sleep 120 . Then answer with the word SLEPT." >/dev/null && sleep 1 && cx keys "$pane" Enter >/dev/null
+  say claude "$pane" "Run the shell command: sleep 120 . Then answer with the word SLEPT." || return 0
   if poll 60 "select 1 from chat where name=$(sqlq "$pane") and state='busy'" >/dev/null; then
     pid=$(col "$pane" host_pid)
     q "insert into message(to_chat, from_chat, from_label, body, awaits_answer, created_at, after_id, interrupt, schedule_id) values ($(sqlq "$id"), '', 'live-proof', 'Stop the sleep. Answer with the single word INTERRUPTED.', 0, $(date +%s)000, 0, 1, 0)"
-    check "an interrupt message stops the busy turn and is answered" answered "$pane" INTERRUPTED 100
+    if ! answered "$pane" INTERRUPTED 100; then
+      fail "lifecycle: an interrupt message stops the busy turn and is answered"
+      { q "select failed_reason from message where to_chat=$(sqlq "$id") and interrupt=1"; cx capture "$pane" --tail 30; } >>"$root/proof.log" 2>&1 || true
+    else
+      pass "lifecycle: an interrupt message stops the busy turn and is answered"
+    fi
     check "the interrupted host process lives on" bash -c 'ps -p "$1" >/dev/null && test "$2" = "$1"' _ "$pid" "$(col "$pane" host_pid)"
   else
     fail "lifecycle: the pane chat never showed busy"
   fi
 
   # reload --effort: no in-place route for Claude Code, so the pane restarts resuming the same session; --then queued.
-  # --env forces the restart: with function hooks on (the operator's settings may turn them on), --effort alone retunes in place.
+  # --env forces the restart: with function hooks on, --effort alone retunes in place.
   cx reload --chat "$pane" --effort low --env CROSSCHAT_PROOF=reload --then "Reply with the single word RELOADED." >>"$root/proof.log" || fail "lifecycle: reload refused"
   check "reload restarted the pane and the --then message was answered" answered "$pane" RELOADED 180
   check "reload kept the session and stored the effort" test "$(col "$pane" "session_id || ' ' || effort || ' ' || state")" = "$sid low idle"
   check "the restarted process runs with --effort low" bash -c 'ps -o args= -p "$1" | grep -qF -- "--effort low"' _ "$(col "$pane" host_pid)"
 
   # kill, unkill, kill: the finisher stops the idle chat and closes its window.
-  cx keys --literal "$pane" "Run the shell command: sleep 15 . Then answer with the word SLEPT-TWO." >/dev/null && sleep 1 && cx keys "$pane" Enter >/dev/null
+  say claude "$pane" "Run the shell command: sleep 15 . Then answer with the word SLEPT-TWO." || return 0
   poll 60 "select 1 from chat where name=$(sqlq "$pane") and state='busy'" >/dev/null || fail "lifecycle: the pane chat never showed busy for kill"
   cx kill "$pane" >>"$root/proof.log"
   cx unkill "$pane" >>"$root/proof.log"
@@ -423,6 +557,7 @@ lifecycle() {
   pid=$(col "$head" host_pid)
   cx open "$head" >>"$root/proof.log" || fail "lifecycle: open of the headless chat refused"
   check "open moved the headless chat into a pane" test "$(col "$head" hosting)" = pane
+  check "open used this run's own $term" in_terminal "$head"
   # Mail waiting when a session starts reaches it as context, not a turn (the start drain): call once the new process has started.
   poll 120 "select 1 from chat where name=$(sqlq "$head") and state='idle' and host_pid not in (0, ${pid:-0})" >/dev/null || fail "lifecycle: the opened chat's process never started"
   cx call "$head" "Reply with the single word OPENED-OK." >>"$root/proof.log"
@@ -433,14 +568,25 @@ lifecycle() {
   check "kill of an idle headless chat ends it at once" test "$(col "$fork" "state || ' ' || end_reason")" = "ended killed"
 }
 
+# tool_said TRANSCRIPT TEXT SECONDS: a command the chat ran printed TEXT; the prompt that named it does not count.
+tool_said() {
+  local deadline=$((SECONDS + $3))
+  while [ $SECONDS -lt "$deadline" ]; do
+    [ -z "$(jq -r --arg t "$2" 'select(.type == "user") | .message.content | arrays | .[] | select(.type == "tool_result")
+      | select(.content | tostring | contains($t)) | "said"' "$1" 2>/dev/null)" ] || return 0
+    sleep 1
+  done
+  return 1
+}
+
 # ---- module: the function-hook module's ops on a running pane chat (spec section 18.4) ----
 module() {
-  local cb ws=$root/module/ws mod=$tag-mod id pid out home
-  cb=$(claude_bin) || { fail "module: no Claude Code under ~/.local/share/claude/versions"; return; }
+  local cb=$claude_bin ws=$root/module/ws mod=$tag-mod id pid out home
   mkdir -p "$ws" && ws=$(cd "$ws" && pwd -P)
   local args=(-- --plugin-dir "$repo/plugins/crosschat" --setting-sources project --permission-mode bypassPermissions --settings '{"skipDangerousModePermissionPrompt":true}')
-  cx new --name "$mod" --directory "$ws" --terminal tmux --model "$claude_model" --bin "$cb" --env CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 --env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 "Reply with the single word MOD-READY." "${args[@]}" >>"$root/proof.log" || fail "module: new on tmux refused"
-  check "module: the chat answers with function hooks on" answered "$mod" MOD-READY 180
+  cx new --name "$mod" --directory "$ws" --terminal tmux --model "$claude_model" --bin "$cb" --env CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 --env CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1 "Reply with the single word MOD-READY." "${args[@]}" >>"$root/proof.log" || { fail "module: new on tmux refused"; return 0; }
+  first "module: the chat answers with function hooks on" answered "$mod" MOD-READY 180 || return 0
+  token_unseen
   id=$(col "$mod" chat_id); pid=$(col "$mod" host_pid); home=$(col "$mod" home)
   cx call "$mod" "Reply with the single word PLAIN-OK." >>"$root/proof.log"
   check "module: a plain message passes the module untouched" answered "$mod" PLAIN-OK 120
@@ -454,9 +600,9 @@ module() {
   check "module: reload --effort retunes in place: $out" bash -c 'grep -q retuned <<<"$1"' _ "$out"
   check "module: the retuned chat kept its process" test "$(col "$mod" "host_pid || ' ' || effort")" = "$pid low"
   check "module: /effort ran in the chat's own process" bash -c 'grep -q "Set effort level to low" <<<"$1"' _ "$(cx capture "$mod" --tail 12 2>&1 || true)"
-  check "module: the retune left the home's defaults as they were" bash -c '! grep -qxE "model|effortLevel|modelSettings" <<<"$1"' _ "$(settings_changed)"
+  check "module: the retune left the home's defaults as they were" bash -c 'jq -e "(has(\"model\") or has(\"effortLevel\") or has(\"modelSettings\")) | not" "$1" >/dev/null' _ "$claude_home/settings.json"
 
-  cx keys --literal "$mod" "Run the shell command: sleep 120 . Then answer with the word SLEPT." >/dev/null && sleep 1 && cx keys "$mod" Enter >/dev/null
+  say claude "$mod" "Run the shell command: sleep 120 . Then answer with the word SLEPT." || return 0
   if poll 60 "select 1 from chat where chat_id=$(sqlq "$id") and state='busy'" >/dev/null; then
     sleep 3
     q "insert into message(to_chat, from_chat, from_label, body, awaits_answer, created_at, after_id, interrupt, schedule_id) values ($(sqlq "$id"), '', 'live-proof', 'The sleep was stopped. Answer with the single word MOD-INTERRUPTED.', 0, $(date +%s)000, 0, 1, 0)"
@@ -476,9 +622,9 @@ module() {
 
   # the plugin's own commands reach the model with the plugin root filled in: an unfilled
   # ${CLAUDE_PLUGIN_ROOT} runs no binary, so the binary's own answer proves the path
-  cx keys --literal "$mod" "/crosschat:schedule ls" >/dev/null && sleep 1 && cx keys "$mod" Enter >/dev/null
-  out=; for _ in $(seq 40); do out=$(cx capture "$mod" --tail 30 2>&1 || true); grep -q "no schedules" <<<"$out" && break; sleep 1; done
-  check "module: /crosschat:schedule runs the plugin's own binary" grep -q "no schedules" <<<"$out"
+  say claude "$mod" "/crosschat:schedule ls" || return 0
+  # the screen folds a command's output away: the transcript holds it
+  check "module: /crosschat:schedule runs the plugin's own binary" tool_said "$(col "$mod" transcript_path)" "no schedules" 40
 
   cx kill "$mod" >>"$root/proof.log"
   poll 60 "select 1 from chat where chat_id=$(sqlq "$id") and state='ended' and end_reason='killed'" >/dev/null || true
@@ -490,47 +636,26 @@ module() {
 if [ "$mode" = module ]; then
   module
   log "messages: $(q "select count(*), sum(delivered_at>0) from message")"
-  if [ "$failures" -eq 0 ]; then log "live proof PASSED ($mode)"; exit 0; fi
-  log "live proof FAILED: $failures check(s) ($mode)"
-  exit 1
+  exit 0
 fi
 
 # ---- messaging: call --then order, ask, watch, schedule, status --summary/--ask on a headless chat ----
-# start_bare_claude PLUGIN_DIR: Claude Code in a tmux pane whose environment is kept, as a person starts it.
-start_bare_claude() {
-  local d=$root/claude cb
-  onboarded || return 1
-  cb=$(claude_bin) || { fail "join: no Claude Code under ~/.local/share/claude/versions"; return 1; }
-  mkdir -p "$d/ws"
-  ws[claude]=$(cd "$d/ws" && pwd -P)
-  sock[claude]=lp-claude-$$
-  cat >"$d/launch.sh" <<EOF
-#!/bin/bash
-cd ${ws[claude]} || exit 1
-exec env -i HOME=$HOME PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin USER=$USER TERM=xterm-256color LANG=en_US.UTF-8 \\
-  ${CLAUDE_CONFIG_DIR:+CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR} DISABLE_AUTOUPDATER=1 CROSSCHAT_BIN=$bin CROSSCHAT_STATE=$state PLUGIN_LOG_DIR=$root/logs TMUX=\$TMUX TMUX_PANE=\$TMUX_PANE \\
-  $cb --model $claude_model --permission-mode bypassPermissions --setting-sources project --plugin-dir $1 --settings '{"skipDangerousModePermissionPrompt":true,"cleanupPeriodDays":36500}'
-EOF
-  chmod +x "$d/launch.sh"
-  tmux -L "${sock[claude]}" new-session -d -s chat -x 200 -y 50 "$d/launch.sh"
-  started+=(claude)
-}
-
 # join: chats that were open before crosschat was installed. Each engine starts without it and answers once; then
 # crosschat is put in place. Claude Code loads it by itself when mail waits, Codex when `join` restarts it.
 join_mode() {
   local plug=$root/join/plugin home=$root/codex/enginehome engines=(claude codex) e id sid out pid
   mkdir -p "$plug/.claude-plugin"
   echo '{"name":"crosschat","version":"0.0.1","description":"before the install"}' >"$plug/.claude-plugin/plugin.json"
-  start_bare_claude "$plug" || engines=(codex)
+  stop_sessions
+  start_bare_claude "$plug"
   mkdir -p "$root/codex/ws" "$home"
+  rm -f "$home/config.toml"
   codex_home_setup "$home" "$(cd "$root/codex/ws" && pwd -P)"
   cp "$home/config.toml" "$root/join/config.toml"; mv "$home/hooks.json" "$root/join/hooks.json"
   sed '/^\[mcp_servers/,$d' "$root/join/config.toml" >"$home/config.toml"
   start_codex
   for e in "${engines[@]}"; do
-    ready "$e" 60 || continue
-    type_in "$e" "Reply with the single word EARLY."
+    type_in "$e" "Reply with the single word EARLY." || continue
     for _ in $(seq 1 40); do
       cx ls --all >/dev/null || true
       id=$(q "select chat_id from chat where engine='$e' and directory=$(sqlq "${ws[$e]}") and last_answer like '%EARLY%'")
@@ -563,8 +688,7 @@ join_mode() {
 }
 
 messaging() {
-  local cb ws=$root/messaging/ws m=$tag-msg out code
-  cb=$(claude_bin) || { fail "messaging: no Claude Code under ~/.local/share/claude/versions"; return; }
+  local cb=$claude_bin ws=$root/messaging/ws m=$tag-msg out code
   mkdir -p "$ws" && ws=$(cd "$ws" && pwd -P)
   local args=(-- --plugin-dir "$repo/plugins/crosschat" --setting-sources project --permission-mode bypassPermissions --settings '{"skipDangerousModePermissionPrompt":true}')
   cx new --name "$m" --directory "$ws" --terminal none --model "$claude_model" --bin "$cb" "Reply with the single word MSG-READY." "${args[@]}" >>"$root/proof.log" || fail "messaging: new refused"
@@ -594,7 +718,14 @@ messaging() {
   local i=0; while kill -0 "$wp" 2>/dev/null && [ $i -lt 90 ]; do sleep 2; i=$((i + 1)); done
   kill "$wp" 2>/dev/null || true
   check "messaging: watch --once prints an IDLE line for the chat" bash -c 'grep -q "^IDLE " "$1"' _ "$root/messaging/watch.out"
-  cx kill "$m" >>"$root/proof.log" 2>&1 || true
+
+  # call --wake to a closed chat: one headless turn answers it, and the chat is closed again.
+  cx end "$m" >>"$root/proof.log" || fail "messaging: end refused"
+  check "messaging: the chat is closed" test "$(col "$m" state)" = ended
+  cx call "$m" "Reply with the single word WOKEN-OK." --wake >>"$root/proof.log" || fail "messaging: call --wake refused"
+  check "messaging: call --wake to a closed chat gets its answer" answered "$m" WOKEN-OK 180
+  poll 60 "select 1 from chat where name=$(sqlq "$m") and state='ended'" >/dev/null || true
+  check "messaging: the woken chat is closed again" test "$(col "$m" state)" = ended
 }
 
 # ---- lifecycle on Codex: the same verbs, Codex's command lines (spec section 18.2) ----
@@ -606,16 +737,17 @@ lifecycle_codex() {
   local args=(-- --dangerously-bypass-hook-trust --disable memories)
 
   # A pane chat: new on tmux; its thread id is unknown until the first hook binds it to the minted chat (rule 8).
-  cx new --engine codex --name "$pane" --directory "$ws" --home "$home" --terminal tmux --model "$codex_model" --bin "$codex_bin" "Reply with the single word PANE-READY." "${args[@]}" >>"$root/proof.log" || fail "lifecycle codex: new on tmux refused"
-  check "codex: new on tmux answers its prompt" answered "$pane" PANE-READY 180
+  cx new --engine codex --name "$pane" --directory "$ws" --home "$home" --terminal "$term" --model "$codex_model" --bin "$codex_bin" "Reply with the single word PANE-READY." "${args[@]}" >>"$root/proof.log" || { fail "lifecycle codex: new on $term refused"; return 0; }
+  first "codex: new on $term answers its prompt" answered "$pane" PANE-READY 180 || return 0
+  held_by_dialog "lifecycle codex" "Trust this folder?" codex "$root/lifecycle/codex-untrusted" --home "$home" --model "$codex_model" --bin "$codex_bin" "Reply with the single word NEVER." "${args[@]}"
+  check "codex: the pane chat is in this run's own $term" in_terminal "$pane"
   id=$(col "$pane" chat_id); sid=$(col "$pane" session_id)
   check "codex: the first hook bound the thread to the minted chat (session $sid is no pending id and no chat id)" bash -c '[[ $1 != pending:* && $1 != "$2" && $1 =~ ^[0-9a-f-]{36}$ ]]' _ "$sid" "$id"
   out=$(cx resolve "$pane")
   check "codex: resolve: $out" test "$(cut -f1,2,4,5 <<<"$out")" = "$id	codex	idle	pane"
-  check "codex: the pane's terminal is recorded" test "$(col "$pane" terminal)" != ""
   out=$(cx capture "$pane" || true)
   check "codex: capture shows the answer" grep -q PANE-READY <<<"$out"
-  cx keys --literal "$pane" "Reply with the single word KEYS-OK." >/dev/null && sleep 1 && cx keys "$pane" Enter >/dev/null
+  say codex "$pane" "Reply with the single word KEYS-OK." || return 0
   check "codex: keys typed a prompt that was answered" answered "$pane" KEYS-OK 120
 
   # name: one whole line appended to the session index under its lock, by thread UUID.
@@ -626,7 +758,7 @@ lifecycle_codex() {
   cx name "$pane" --chat "$id" >>"$root/proof.log" || fail "lifecycle codex: renaming back refused"
 
   # Interrupt: no native route, so the waker sends Escape through the pane (SIGINT would end the process).
-  cx keys --literal "$pane" "Run the shell command: sleep 120 . Then answer with the word SLEPT." >/dev/null && sleep 1 && cx keys "$pane" Enter >/dev/null
+  say codex "$pane" "Run the shell command: sleep 120 . Then answer with the word SLEPT." || return 0
   if poll 60 "select 1 from chat where name=$(sqlq "$pane") and state='busy'" >/dev/null; then
     pid=$(col "$pane" host_pid)
     q "insert into message(to_chat, from_chat, from_label, body, awaits_answer, created_at, after_id, interrupt, schedule_id) values ($(sqlq "$id"), '', 'live-proof', 'Stop the sleep. Answer with the single word INTERRUPTED.', 0, $(date +%s)000, 0, 1, 0)"
@@ -643,16 +775,18 @@ lifecycle_codex() {
   check "codex: the restarted process runs resume with the effort" bash -c 'a=$(ps -o args= -p "$1"); grep -qF -- "resume $2" <<<"$a" && grep -qF -- "model_reasoning_effort=high" <<<"$a"' _ "$(col "$pane" host_pid)" "$sid"
 
   # An interactive fork: codex fork {thread}, bound to its own chat by the first hook.
-  cx branch --chat "$pane" --name "$fork" --terminal tmux "Which single word did you answer to my very first request? Reply with it and nothing else." >>"$root/proof.log" || fail "lifecycle codex: branch refused"
+  cx branch --chat "$pane" --name "$fork" --terminal "$term" "Which single word did you answer to my very first request? Reply with it and nothing else." >>"$root/proof.log" || fail "lifecycle codex: branch refused"
   check "codex: branch in a pane forks the conversation" answered "$fork" PANE-READY 180
   check "codex: the fork has its own thread and its parent" test "$(col "$fork" "session_id != '$sid' and session_id not like 'pending:%' and parent_chat = $(sqlq "$id")")" = 1
   cx kill "$fork" >>"$root/proof.log" || true
 
   # waiting: a permission request in a read-only sandbox.
-  cx new --engine codex --name "$wait" --directory "$ws" --home "$home" --terminal tmux --model "$codex_model" --bin "$codex_bin" "Run the shell command: touch $root/lifecycle/outside-$$ . It may need your approval. Then answer with the word TOUCHED." -- --dangerously-bypass-hook-trust --disable memories -a on-request -s read-only >>"$root/proof.log" || fail "lifecycle codex: new for the permission check refused"
-  check "codex: a permission request records waiting for permission" poll 180 "select 1 from chat where name=$(sqlq "$wait") and state='waiting' and waiting_for='permission'"
-  cx keys "$wait" Enter >/dev/null
-  check "codex: approving ends the wait and the turn is answered" answered "$wait" TOUCHED 120
+  cx new --engine codex --name "$wait" --directory "$ws" --home "$home" --terminal "$term" --model "$codex_model" --bin "$codex_bin" "Run the shell command: touch $root/lifecycle/outside-$$ . It may need your approval. Then answer with the word TOUCHED." -- --dangerously-bypass-hook-trust --disable memories -a on-request -s read-only >>"$root/proof.log" || fail "lifecycle codex: new for the permission check refused"
+  # Enter approves the request, so it is pressed only once the request is recorded.
+  if first "codex: a permission request records waiting for permission" poll 180 "select 1 from chat where name=$(sqlq "$wait") and state='waiting' and waiting_for='permission'"; then
+    cx keys "$wait" Enter >/dev/null
+    check "codex: approving ends the wait and the turn is answered" answered "$wait" TOUCHED 120
+  fi
   check "codex: the answered chat is idle with no wait recorded" test "$(col "$wait" "state || ' ' || waiting_for")" = "idle "
   cx kill "$wait" >>"$root/proof.log" || true
 
@@ -683,6 +817,7 @@ lifecycle_codex() {
   pid=$(col "$head" host_pid)
   cx open "$head" >>"$root/proof.log" || fail "lifecycle codex: open of the headless chat refused"
   check "codex: open moved the headless chat into a pane" test "$(col "$head" hosting)" = pane
+  check "codex: open used this run's own $term" in_terminal "$head"
   poll 120 "select 1 from chat where name=$(sqlq "$head") and state='idle' and host_pid not in (0, ${pid:-0})" >/dev/null || fail "lifecycle codex: the opened chat's process never started"
   cx call "$head" "Reply with the single word OPENED-OK." >>"$root/proof.log"
   check "codex: the opened chat answers in its pane" answered "$head" OPENED-OK 180
@@ -695,6 +830,7 @@ lifecycle_codex() {
 # ---- lifecycle on OpenCode: the plugin's do lines and waiting lines, the headless run (spec section 18.3) ----
 lifecycle_opencode() {
   local ws=$root/lifecycle/opencode-ws pane=$tag-opane head=$tag-ohead fork=$tag-ofork id sid out pid cfg
+  opencode_warm || return 0
   mkdir -p "$ws" && ws=$(cd "$ws" && pwd -P)
   [ -d "$ws/.git" ] || git -C "$ws" init -q
   # bash asks except sleep, so a permission prompt can be waited on and a long turn runs unasked.
@@ -703,7 +839,7 @@ lifecycle_opencode() {
 
   # A pane chat: new on tmux with a prompt, the plugin binds its session to the minted chat (rule 8).
   cx new --engine opencode --name "$pane" --directory "$ws" --terminal tmux "${args[@]}" "Reply with the single word PANE-READY." >>"$root/proof.log" || fail "lifecycle opencode: new on tmux refused"
-  check "opencode: new on tmux answers its prompt" answered "$pane" PANE-READY 180
+  first "opencode: new on tmux answers its prompt" answered "$pane" PANE-READY 180 || return 0
   id=$(col "$pane" chat_id); sid=$(col "$pane" session_id)
   check "opencode: the pane chat is bound to a real session" test "$(col "$pane" "session_id not like 'pending:%' and hosting = 'pane'")" = 1
 
@@ -712,13 +848,14 @@ lifecycle_opencode() {
   check "opencode: name sets the engine's title: $out" bash -c 'grep -q "title is set too" <<<"$1"' _ "$out"
 
   # waiting: a permission prompt is a waiting chat until it is answered.
-  cx keys --literal "$tag-orenamed" "Run the shell command: echo WAIT-OK" >/dev/null && sleep 1 && cx keys "$tag-orenamed" Enter >/dev/null
-  check "opencode: a permission prompt makes the chat waiting for permission" poll 90 "select 1 from chat where chat_id=$(sqlq "$id") and state='waiting' and waiting_for='permission'"
-  cx keys "$tag-orenamed" Enter >/dev/null
-  check "opencode: answering the permission ends the wait and the turn answers" answered "$tag-orenamed" WAIT-OK 120
+  say opencode "$tag-orenamed" "Run the shell command: echo WAIT-OK" || return 0
+  if first "opencode: a permission prompt makes the chat waiting for permission" poll 90 "select 1 from chat where chat_id=$(sqlq "$id") and state='waiting' and waiting_for='permission'"; then
+    cx keys "$tag-orenamed" Enter >/dev/null
+    check "opencode: answering the permission ends the wait and the turn answers" answered "$tag-orenamed" WAIT-OK 120
+  fi
 
   # Interrupt: the plugin aborts the session and acks once it is idle; the mail follows.
-  cx keys --literal "$tag-orenamed" "Run the shell command: sleep 120 . Then answer with the word SLEPT." >/dev/null && sleep 1 && cx keys "$tag-orenamed" Enter >/dev/null
+  say opencode "$tag-orenamed" "Run the shell command: sleep 120 . Then answer with the word SLEPT." || return 0
   if poll 60 "select 1 from chat where chat_id=$(sqlq "$id") and state='busy'" >/dev/null; then
     pid=$(col "$tag-orenamed" host_pid)
     q "insert into message(to_chat, from_chat, from_label, body, awaits_answer, created_at, after_id, interrupt, schedule_id) values ($(sqlq "$id"), '', 'live-proof', 'Stop the sleep. Answer with the single word INTERRUPTED.', 0, $(date +%s)000, 0, 1, 0)"
@@ -763,32 +900,29 @@ lifecycle_opencode() {
 
 if [ "$mode" = messaging ] || [ "$mode" = join ]; then
   case $mode in join) join_mode ;; *) messaging ;; esac
-  if [ "$failures" -eq 0 ]; then log "live proof PASSED ($mode)"; exit 0; fi
-  log "live proof FAILED: $failures check(s) ($mode)"
-  exit 1
+  exit 0
 fi
 
 if [ "$mode" = lifecycle-opencode ]; then
   lifecycle_opencode
-  if [ "$failures" -eq 0 ]; then log "live proof PASSED ($mode)"; exit 0; fi
-  log "live proof FAILED: $failures check(s) ($mode)"
-  exit 1
+  exit 0
 fi
 
-if [ "$mode" = lifecycle ] || [ "$mode" = lifecycle-codex ]; then
+if [ "$mode" = lifecycle ] || [ "$mode" = lifecycle-codex ] || [ "$mode" = lifecycle-herdr ]; then
+  [ "$mode" != lifecycle-herdr ] || herdr_start || exit 1
   [ "$mode" = lifecycle-codex ] || lifecycle
   lifecycle_codex
   log "messages: $(q "select count(*), sum(delivered_at>0) from message")"
-  if [ "$failures" -eq 0 ]; then log "live proof PASSED ($mode)"; exit 0; fi
-  log "live proof FAILED: $failures check(s) ($mode)"
-  exit 1
+  exit 0
 fi
 
 engines=(claude codex opencode)
 [ "$mode" = full ] && mode=matrix && full=1
 [ "$mode" = matrix ] || engines=("$mode")
-for e in "${engines[@]}"; do "start_$e"; done
-for e in "${engines[@]}"; do boot "$e" || true; done
+up=()
+for e in "${engines[@]}"; do if "start_$e"; then up+=("$e"); fi; done
+for e in "${up[@]}"; do boot "$e" || true; done
+token_unseen
 for e in "${engines[@]}"; do [ -n "${name[$e]:-}" ] && shell_round_trip "$e"; done
 
 if [ "$mode" = matrix ]; then
@@ -801,20 +935,12 @@ if [ "$mode" = matrix ]; then
   done
   for e in claude codex opencode; do [ -n "${name[$e]:-}" ] && busy "$e"; done
   [ -n "${name[codex]:-}" ] && ended_codex
-  # The Claude session shares the operator's config dir, so doctor also sees the operator's own sessions without
-  # crosschat: that one row may warn, as long as it names no session of this run.
   report=$("$bin" doctor 2>&1 || true)
   printf '%s\n' "$report" >>"$root/proof.log"
-  bad=$(grep -E '^(WARN|FAIL) ' <<<"$report" | grep -v '^WARN missing claude sessions: ' || true)
-  own=$(jq -r '.session // empty' "$root/claude/run.json" 2>/dev/null || true)
-  if [ -n "$own" ] && grep -q "^WARN missing claude sessions: .*$own" <<<"$report"; then
-    bad+=$'\n'"this run's claude session $own is not recorded"
-  fi
+  bad=$(grep -E '^(WARN|FAIL) ' <<<"$report" || true)
   [ -z "$bad" ] && pass "doctor clean" || fail "doctor: $(tr '\n' '|' <<<"$bad")"
 fi
 
-[ -z "${full:-}" ] || { lifecycle; lifecycle_opencode; messaging; module; join_mode; }
+[ -z "${full:-}" ] || { stop_sessions; lifecycle; lifecycle_codex; lifecycle_opencode; messaging; module; join_mode; }
 log "messages: $(q "select count(*), sum(delivered_at>0) from message")"
-if [ "$failures" -eq 0 ]; then log "live proof PASSED ($mode)"; exit 0; fi
-log "live proof FAILED: $failures check(s) ($mode)"
-exit 1
+exit 0

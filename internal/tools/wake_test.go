@@ -1,0 +1,117 @@
+package tools
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+)
+
+// A closed chat is woken only by mail that asks for it, one headless turn at a
+// time, and never once it is killed.
+func TestWakingMailRunsAClosedChatsTurn(t *testing.T) {
+	ctx := context.Background()
+	reg, chats := fleet(t)
+	workers := withFakes(t, nil)
+	t.Setenv("CROSSCHAT_WORKER_BIN", "/bin/true")
+	gamma := chats["gamma"]
+	took := func() []string {
+		out := *workers
+		*workers = nil
+		return out
+	}
+	due := func(id string, wake bool) {
+		t.Helper()
+		if _, err := reg.AddSchedule(ctx, registry.Schedule{ToChat: id, Body: "tick", NextAt: time.Now().Add(-time.Minute).UnixMilli(), Wake: wake}); err != nil {
+			t.Fatal(err)
+		}
+		if err := FireDue(ctx, reg); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	due(gamma.ChatID, false)
+	res, err := run(t, reg, nil, "call", `{"to":"gamma","message":"waits"}`)
+	expect(t, "call", []any{res.Text, err}, []any{`message 2 to "gamma" (ended): queued: the receiver is not running; it gets the message when it is resumed`, nil})
+	expect(t, "no wake asked", took(), []string(nil))
+
+	res, err = run(t, reg, nil, "call", `{"to":"gamma","message":"now","wake":true}`)
+	expect(t, "call with wake", []any{res.Text, err}, []any{`message 3 to "gamma" (ended): queued: the receiver is not running; one headless turn delivers it`, nil})
+	expect(t, "the turn it starts", took(), []string{"turn --chat " + gamma.ChatID})
+
+	// the next pass, as after a reboot, starts it again while the mail waits
+	if err := FireDue(ctx, reg); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "still waiting", took(), []string{"turn --chat " + gamma.ChatID})
+
+	// a chat with a live runner is left to it
+	runner := exec.Command("sleep", "60")
+	if err := runner.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { runner.Process.Kill(); runner.Wait() })
+	start, err := proc.Start(runner.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if won, err := reg.ClaimRunner(ctx, gamma.ChatID, runner.Process.Pid, start); err != nil || !won {
+		t.Fatal(won, err)
+	}
+	if err := FireDue(ctx, reg); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "a runner holds it", took(), []string(nil))
+	if err := reg.ReleaseRunner(ctx, gamma.ChatID, runner.Process.Pid); err != nil {
+		t.Fatal(err)
+	}
+
+	// a killed chat is never woken
+	if _, err := run(t, reg, nil, "kill", `{"chat":"gamma"}`); err != nil {
+		t.Fatal(err)
+	}
+	took()
+	due(gamma.ChatID, true)
+	expect(t, "killed", took(), []string(nil))
+}
+
+func TestAWakingScheduleDeliversToAClosedChat(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := fleet(t)
+	workers := withFakes(t, nil)
+	t.Setenv("CROSSCHAT_WORKER_BIN", "/bin/true")
+	bin, argvFile := fakeClaude(t, `{"result":"done","session_id":"s-wake","is_error":false}`)
+	if _, err := run(t, reg, nil, "new", `{"name":"z1","directory":"`+t.TempDir()+`","bin":"`+bin+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	z := byName(t, reg, "z1")
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: "claude", SessionID: z.SessionID, ChatID: z.ChatID, Source: "ended"}); err != nil {
+		t.Fatal(err)
+	}
+	*workers = nil
+	res, err := run(t, reg, nil, "schedule", `{"action":"set","in":"1h","prompt":"later","chat":"z1","wake":true}`)
+	if row, ok := res.Data.(scheduleRow); err != nil || !ok || !row.Wake {
+		t.Fatalf("schedule set with wake = %+v, %v; want wake", res.Data, err)
+	}
+	if _, err := reg.AddSchedule(ctx, registry.Schedule{ToChat: z.ChatID, Body: "tick", NextAt: time.Now().Add(-time.Minute).UnixMilli(), Wake: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := FireDue(ctx, reg); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "worker", *workers, []string{"turn --chat " + z.ChatID})
+	if err := WorkTurn(ctx, reg, z.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	argv, _ := os.ReadFile(argvFile)
+	m, err := reg.Message(ctx, 1)
+	if err != nil || m.DeliveredAt == 0 || !strings.Contains(string(argv), "-- tick\n") {
+		t.Errorf("woken turn: message %+v, %v; argv %q; want tick delivered", m, err, argv)
+	}
+	expect(t, "the chat stays closed", byName(t, reg, "z1").State, "ended")
+}

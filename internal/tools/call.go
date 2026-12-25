@@ -70,6 +70,7 @@ type callArgs struct {
 	Then     []string `json:"then"`
 	ForceNow bool     `json:"force_now"`
 	Wait     int      `json:"wait"`
+	Wake     bool     `json:"wake"`
 }
 
 func call(ctx context.Context, reg *registry.Registry, caller *registry.Chat, args json.RawMessage) (Result, error) {
@@ -162,7 +163,7 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	bodies := append([]string{a.Message}, a.Then...)
 	var ids []int64
 	for i, body := range bodies {
-		m := registry.Mail{To: to, From: caller, FromLabel: label, Body: body, AwaitsAnswer: a.Wait > 0 && i == len(bodies)-1, Interrupt: a.ForceNow && i == 0}
+		m := registry.Mail{To: to, From: caller, FromLabel: label, Body: body, AwaitsAnswer: a.Wait > 0 && i == len(bodies)-1, Interrupt: a.ForceNow && i == 0, Wake: a.Wake}
 		if i > 0 {
 			m.AfterID = ids[i-1]
 		}
@@ -187,6 +188,12 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	}
 	if !to.Running() {
 		d.Reason = "the receiver is not running; it gets the message when it is resumed"
+		if a.Wake && to.KilledAt == 0 {
+			if err := wakeClosed(ctx, reg, to.ChatID); err != nil {
+				return d, fmt.Errorf("call: message %d queued, but its turn did not start: %w", id, err)
+			}
+			d.Reason = "the receiver is not running; one headless turn delivers it"
+		}
 		return d, nil
 	}
 	limit := deliveryWait
@@ -251,10 +258,27 @@ func FireDue(ctx context.Context, reg *registry.Registry) error {
 	if err := worker.StartTurns(ctx, reg, chats...); err != nil {
 		jsonlog.Error("schedule", "a fired schedule's turn did not start", "chats", strings.Join(chats, ","), "error", err.Error())
 	}
+	if err := wakeClosed(ctx, reg); err != nil {
+		jsonlog.Error("schedule", "a closed chat's turn did not start", "error", err.Error())
+	}
 	if err := ensureScheduleRunner(ctx, reg); err != nil {
 		jsonlog.Error("schedule", "the schedule runner did not start", "error", err.Error())
 	}
 	return nil
+}
+
+// wakeClosed starts a headless turn for each closed chat of chatIDs (none:
+// every chat) holding mail that asked to wake it.
+func wakeClosed(ctx context.Context, reg *registry.Registry, chatIDs ...string) error {
+	chats, err := reg.WakeDue(ctx, chatIDs...)
+	if err != nil {
+		return err
+	}
+	var errs error
+	for _, c := range chats {
+		errs = errors.Join(errs, startWorker(ctx, "turn", "--chat", c.ChatID))
+	}
+	return errs
 }
 
 // fromLabel is the reply address frozen into a message: the caller's

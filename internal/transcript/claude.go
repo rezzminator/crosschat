@@ -33,7 +33,30 @@ func (claudeReader) Locate(home, sessionID string) (string, error) {
 	if err := cleanID(sessionID); err != nil {
 		return "", err
 	}
-	matches, err := filepath.Glob(filepath.Join(home, "projects", "*", sessionID+"*.jsonl"))
+	return locateClaude(home, "*", sessionID)
+}
+
+// LocateProject is Locate within the one project folder slug.
+func LocateProject(home, slug, sessionID string) (string, error) {
+	if err := cleanID(sessionID); err != nil {
+		return "", err
+	}
+	if err := CleanProject(slug); err != nil {
+		return "", err
+	}
+	return locateClaude(home, slug, sessionID)
+}
+
+// CleanProject refuses what is not one project folder name.
+func CleanProject(slug string) error {
+	if slug == "" || slug == ".." || strings.ContainsAny(slug, `*?[]\/`) {
+		return fmt.Errorf("%q is not a project folder name", slug)
+	}
+	return nil
+}
+
+func locateClaude(home, slug, sessionID string) (string, error) {
+	matches, err := filepath.Glob(filepath.Join(home, "projects", slug, sessionID+"*.jsonl"))
 	if err != nil {
 		return "", fmt.Errorf("locate %s under %s: %w", sessionID, home, err)
 	}

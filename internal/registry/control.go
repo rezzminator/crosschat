@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -178,6 +180,32 @@ func (r *Registry) Runnable(ctx context.Context, chatIDs ...string) ([]Chat, err
 	var out []Chat
 	for _, c := range cs {
 		if c.RunnerPID == 0 || !proc.Alive(c.RunnerPID, c.RunnerStart) {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+// WakeDue lists, of chatIDs (none: every chat), the closed chats holding waking
+// mail a turn could take, not killed and with no live runner: each needs worker
+// "turn" started.
+func (r *Registry) WakeDue(ctx context.Context, chatIDs ...string) ([]Chat, error) {
+	where := "state = 'ended' AND killed_at = 0 AND EXISTS (SELECT 1 FROM message m WHERE m.to_chat = chat.chat_id AND m.wake = 1 AND m.delivered_at = 0 AND m.claimed_at = 0 AND m.attempts < " + strconv.Itoa(WakeAttempts) + " AND " + afterSettled("m") + ")"
+	args := []any{}
+	for _, id := range chatIDs {
+		args = append(args, id)
+	}
+	if len(chatIDs) > 0 {
+		where += " AND chat_id IN (?" + strings.Repeat(", ?", len(chatIDs)-1) + ")"
+	}
+	cs, err := r.query(ctx, "chats to wake", "SELECT "+chatColumns+" FROM chat WHERE "+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out []Chat
+	for _, c := range cs {
+		// This process holding the slot is the runner asking about itself.
+		if c.RunnerPID == 0 || c.RunnerPID == os.Getpid() || !proc.Alive(c.RunnerPID, c.RunnerStart) {
 			out = append(out, c)
 		}
 	}
