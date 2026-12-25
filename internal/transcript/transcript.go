@@ -54,7 +54,19 @@ type Hit struct {
 	Path      string `json:"path"`
 	Hits      int    `json:"hits"`    // how many of the excerpt's needles it holds
 	Needles   int    `json:"needles"` // how many the excerpt has
+	// The first and last time the transcript states, zero when it states none.
+	First time.Time `json:"first,omitzero"`
+	Last  time.Time `json:"last,omitzero"`
 }
+
+// UnreadError is one part of an engine's store a search could not read.
+type UnreadError struct {
+	Op, Path string
+	Err      error
+}
+
+func (e *UnreadError) Error() string { return e.Op + " " + e.Path + ": " + e.Err.Error() }
+func (e *UnreadError) Unwrap() error { return e.Err }
 
 // Reader is one engine's transcripts.
 type Reader interface {

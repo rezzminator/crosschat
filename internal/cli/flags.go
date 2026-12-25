@@ -17,7 +17,7 @@ type command struct {
 }
 
 // repeatable are the flags a command line may give more than once.
-var repeatable = map[string]bool{"env": true, "then": true}
+var repeatable = map[string]bool{"env": true, "then": true, "also-home": true}
 
 func (c command) has(name string) bool { _, ok := c.flags[name]; return ok }
 

@@ -52,13 +52,13 @@ func verbs() []verb {
 		{"call", "[--force-now] [--then MSG]... [--file PATH] [--wait S] [--wake] [--from CHAT] [--json] TO MESSAGE | --to TO[,TO...] MESSAGE", map[string]bool{"force-now": false, "then": true, "file": true, "to": true, "wait": true, "wake": false, "from": true, "json": false}, -1, runCall},
 		{"ask", "[--timeout S] [--settle S] [--now] [--progress] [--json] TO MESSAGE", map[string]bool{"progress": false, "timeout": true, "settle": true, "now": false, "json": false}, 2, runAsk},
 		{"watch", "TARGET|GLOB... [--transitions [--no-working] [--quiet-after S]] [--idle-after S] [--on-idle CMD] [--on-exit CMD] [--once] [--poll S]", watchFlags, -1, runWatchVerb},
-		{"schedule", "set {--every INTERVAL | --in DELAY | --at TIME} --prompt TEXT [--chat CHAT] [--wake] [CHAT] | ls [--json] | rm ID", map[string]bool{"every": true, "in": true, "at": true, "prompt": true, "chat": true, "wake": false, "json": false}, -1, runSchedule},
+		{"schedule", "set {--every INTERVAL [--in DELAY | --at TIME] | --in DELAY | --at TIME} --prompt TEXT [--chat CHAT] [--wake] [CHAT] | ls [--json] | rm ID", map[string]bool{"every": true, "in": true, "at": true, "prompt": true, "chat": true, "wake": false, "json": false}, -1, runSchedule},
 		{"whoami", "[--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, 0, runWhoami},
 		{"name", "NAME [--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, 1, runName},
 		{"link", "add NAME --host HOST [--bin PATH] | ls | test [NAME] | rename OLD NEW | rm NAME | self [NAME]", linkVerbFlags, -1, runLink},
 		{"read", "CHAT|TRANSCRIPT_PATH [--tail N] [--condensed] [--json]", map[string]bool{"tail": true, "condensed": false, "json": false}, 1, runRead},
 		{"stream", "CHAT [--filter REGEX] [--margin N] [--from-start] [--raw] [--no-follow]", map[string]bool{"filter": true, "margin": true, "from-start": false, "raw": false, "no-follow": false}, 1, runStream},
-		{"find", "EXCERPT_FILE", map[string]bool{}, 1, runFind},
+		{"find", "EXCERPT_FILE [--json] [--also-home DIR]...", map[string]bool{"json": false, "also-home": true}, 1, runFind},
 		{"history", "SESSION_ID_PREFIX|TRANSCRIPT_PATH [MESSAGES] [--project SLUG]", map[string]bool{"project": true}, -1, runHistory},
 		{"save", "FILE [--chat CHAT | --transcript PATH] [--json]", map[string]bool{"chat": true, "transcript": true, "json": false}, 1, runSave},
 		{"recover", "THREAD_ID|ROLLOUT_PATH", map[string]bool{}, 1, runRecover},
@@ -173,7 +173,10 @@ func fail(e env, err error) int {
 // readInput reads a file a verb takes its text from: a regular file of at
 // most registry.MaxBody bytes. These verbs also run inside the MCP child that
 // wakes the chat, where a FIFO or a device would block or fill it.
-func readInput(path string) ([]byte, error) {
+func readInput(path string) ([]byte, error) { return readFile(path, registry.MaxBody) }
+
+// readFile reads a regular file of at most limit bytes.
+func readFile(path string, limit int64) ([]byte, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -186,10 +189,10 @@ func readInput(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s is not a regular file", path)
 	}
-	if info.Size() > registry.MaxBody {
-		return nil, fmt.Errorf("%s is %d bytes, over the %d-byte limit", path, info.Size(), registry.MaxBody)
+	if info.Size() > limit {
+		return nil, fmt.Errorf("%s is %d bytes, over the %d-byte limit", path, info.Size(), limit)
 	}
-	return io.ReadAll(io.LimitReader(f, registry.MaxBody+1))
+	return io.ReadAll(io.LimitReader(f, limit+1))
 }
 
 // withRegistry opens the registry for run and closes it after.

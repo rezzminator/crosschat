@@ -194,9 +194,7 @@ func (Claude) Adopt(p Running) (Found, error) {
 	e := registry.Event{Engine: "claude", SessionID: s.SessionID, Home: home, Directory: s.Cwd, Wake: s.MessagingSocketPath,
 		Model: line.taken["--model"], Effort: line.taken["--effort"], BornAt: s.StartedAt}
 	e.Name, e.NameSource = ClaudeName(s)
-	if s.Status == registry.StateIdle || s.Status == registry.StateBusy || s.Status == registry.StateWaiting {
-		e.State = s.Status
-	}
+	e.State = claudeState(s.Status)
 	if e.State == registry.StateWaiting {
 		e.WaitingFor = s.WaitingFor
 	}

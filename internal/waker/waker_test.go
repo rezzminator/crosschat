@@ -131,7 +131,8 @@ func TestRunDeliversEachMessageExactlyOnceWhileAHookDrainRaces(t *testing.T) {
 			}
 			for _, m := range msgs {
 				note(m.Body)
-				if err := hookReg.Delivered(ctx, m.ID); err != nil {
+				// A claimed message is marked even when the test ends mid-drain.
+				if err := hookReg.Delivered(context.WithoutCancel(ctx), m.ID); err != nil {
 					drainDone <- err
 					return
 				}

@@ -63,13 +63,8 @@ func scheduleTool(ctx context.Context, reg *registry.Registry, caller *registry.
 }
 
 func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.Chat, chat, every, in, at, prompt string, wake bool) (Result, error) {
-	given := 0
-	for _, v := range []string{every, in, at} {
-		if v != "" {
-			given++
-		}
-	}
-	if given != 1 {
+	// Beside every, in or at says when the first fire is.
+	if in != "" && at != "" || every == "" && in == "" && at == "" {
 		return Result{}, errors.New("schedule: give one of every, in or at")
 	}
 	if prompt == "" {
@@ -92,20 +87,21 @@ func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.C
 	if caller != nil {
 		s.FromChat = caller.ChatID
 	}
-	switch {
-	case every != "":
+	if every != "" {
 		d, err := schedule.ParseInterval(every)
 		if err != nil {
 			return Result{}, fmt.Errorf("schedule: every: %w", err)
 		}
 		s.EveryMS, s.NextAt = d.Milliseconds(), now.Add(d).UnixMilli()
+	}
+	switch {
 	case in != "":
 		d, err := schedule.ParseInterval(in)
 		if err != nil {
 			return Result{}, fmt.Errorf("schedule: in: %w", err)
 		}
 		s.NextAt = now.Add(d).UnixMilli()
-	default:
+	case at != "":
 		t, err := schedule.ParseAt(at, now)
 		if err != nil {
 			return Result{}, fmt.Errorf("schedule: at: %w", err)

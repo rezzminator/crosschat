@@ -144,6 +144,9 @@ func TestMCPVerbsComeFromTheVerbTable(t *testing.T) {
 	if got := served["reload"].Repeatable; !got["env"] || !got["then"] || len(got) != 2 {
 		t.Errorf("reload's repeatable flags = %v; want env and then", got)
 	}
+	if !served["reload"].Flags["directory"] {
+		t.Errorf("reload's served flags = %v; want directory, which takes a value", served["reload"].Flags)
+	}
 	if !served["reload"].Flags["bin"] {
 		t.Errorf("reload's served flags = %v; want bin, which takes a value", served["reload"].Flags)
 	}
@@ -172,6 +175,7 @@ func TestLifecycleVerbsRefuseWhatTheyCannotRun(t *testing.T) {
 		{[]string{"new", "--settle", "5", "x"}, 1, "crosschat: new: wait needs a prompt to wait for, and settle needs wait\n"},
 		{[]string{"new", "--wait", "-1", "x"}, 1, "crosschat: new: timeout and settle are seconds, not negative\n"},
 		{[]string{"new", "--wait", "soon", "x"}, 2, "crosschat new: --wait \"soon\" is not a number of seconds\n"},
+		{[]string{"reload", "--chat", "x", "--directory", "/no/such/folder"}, 1, "crosschat: reload: directory: stat /no/such/folder: no such file or directory\n"},
 		{[]string{"reload", "--chat", "x", "--hide"}, 1, "crosschat: reload: hide needs new: it hides the chat left behind\n"},
 		{[]string{"reload", "--chat", "x", "--then", "a", "--then", ""}, 1, "crosschat: reload: a then message is empty\n"},
 		{[]string{"join"}, 1, "crosschat: join: give chat or all, one of them\n"},

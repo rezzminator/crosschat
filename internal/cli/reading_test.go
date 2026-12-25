@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"os"
@@ -41,6 +42,7 @@ func newReadingWorld(t *testing.T) readingWorld {
 	}
 	w.claudeFile = copyFixture("claude/projects/-work-demo/"+sessionID+".jsonl", filepath.Join(w.claudeHome, "projects", "-work-demo", sessionID+".jsonl"))
 	w.rollout = copyFixture("codex/"+rolloutRel, filepath.Join(w.codexHome, rolloutRel))
+	t.Setenv("CROSSCHAT_STATE", filepath.Join(root, "state"))
 	t.Setenv("CLAUDE_CONFIG_DIR", w.claudeHome)
 	t.Setenv("CODEX_HOME", w.codexHome)
 	t.Setenv("OPENCODE_CONFIG_DIR", filepath.Join(root, "opencode"))
@@ -136,6 +138,63 @@ func TestReadingVerbs(t *testing.T) {
 	got, _ := os.ReadFile(saved)
 	if !strings.HasPrefix(string(got), "# Chat reader\n\n- engine: claude\n- session: "+sessionID+"\n") {
 		t.Errorf("saved file starts %q; want the chat header", got)
+	}
+}
+
+func TestFindJSONListsHitsAndUnreadStores(t *testing.T) {
+	w := newReadingWorld(t)
+	excerpt := filepath.Join(t.TempDir(), "excerpt.txt")
+	os.WriteFile(excerpt, []byte("Drafting the lighthouse plan now\n"), 0o644)
+	// a claude home the registry names nowhere, searched only when asked
+	also := filepath.Join(t.TempDir(), "also")
+	copied := filepath.Join(also, "projects", "-elsewhere", "eeeeeeee-1111-2222-3333-444444444444.jsonl")
+	os.MkdirAll(filepath.Dir(copied), 0o755)
+	if err := os.WriteFile(copied, []byte(`{"type":"assistant","timestamp":"2026-03-04T05:06:07Z","message":{"role":"assistant","content":"Drafting the lighthouse plan now"}}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hit := `{"engine":"claude","session_id":"` + sessionID + `","address":"reader","path":"` + w.claudeFile + `","hits":1,"needles":1,"first":"2026-01-02T03:04:05Z","last":"2026-01-02T03:04:11Z"}`
+	other := `{"engine":"claude","session_id":"eeeeeeee-1111-2222-3333-444444444444","address":"-","path":"` + copied + `","hits":1,"needles":1,"first":"2026-03-04T05:06:07Z","last":"2026-03-04T05:06:07Z"}`
+	compact := func(out string) string {
+		var b bytes.Buffer
+		if err := json.Compact(&b, []byte(out)); err != nil {
+			t.Fatalf("not JSON: %q: %v", out, err)
+		}
+		return b.String()
+	}
+	code, out, errOut := runCLI(t, "", "find", excerpt, "--json")
+	if want := `{"hits":[` + hit + `],"unread":[]}`; code != 0 || compact(out) != want || errOut != "" {
+		t.Errorf("find --json = %d, %q\n got %s\nwant %s", code, errOut, out, want)
+	}
+	code, out, errOut = runCLI(t, "", "find", excerpt, "--json", "--also-home", also, "--also-home", w.claudeHome)
+	if want := `{"hits":[` + hit + `,` + other + `],"unread":[]}`; code != 0 || compact(out) != want || errOut != "" {
+		t.Errorf("find --also-home = %d, %q\n got %s\nwant %s", code, errOut, out, want)
+	}
+	// an excerpt over the message limit is still searched
+	big := filepath.Join(t.TempDir(), "big.txt")
+	os.WriteFile(big, []byte("a sentence no transcript ever held\n"+strings.Repeat("filler line of the pasted excerpt\n", 9000)), 0o644)
+	code, out, errOut = runCLI(t, "", "find", big, "--json")
+	if code != 1 || compact(out) != `{"hits":[],"unread":[]}` || errOut != "crosschat: no match\n" {
+		t.Errorf("find with no match = %d, %q, %q; want empty hits and exit 1", code, out, errOut)
+	}
+	store := filepath.Join(os.Getenv("OPENCODE_CONFIG_DIR"), "opencode.db")
+	os.MkdirAll(filepath.Dir(store), 0o755)
+	os.WriteFile(store, []byte("this is not a database file at all, just text"), 0o644)
+	code, out, _ = runCLI(t, "", "find", excerpt, "--json")
+	var d struct {
+		Unread []struct{ Engine, Path, Error string } `json:"unread"`
+	}
+	if err := json.Unmarshal([]byte(out), &d); code != 0 || err != nil || len(d.Unread) != 1 || d.Unread[0].Engine != "opencode" || d.Unread[0].Path != filepath.Dir(store) || d.Unread[0].Error == "" {
+		t.Errorf("find --json with a corrupt store = %d, %q; want one unread opencode store", code, out)
+	}
+}
+
+func TestSaveWithoutAChatSavesTheCallingOne(t *testing.T) {
+	newReadingWorld(t)
+	t.Setenv("CROSSCHAT_SESSION", sessionID)
+	saved := filepath.Join(t.TempDir(), "mine.md")
+	code, out, errOut := runCLI(t, "", "save", saved)
+	if code != 0 || out != "saved 4 entries of reader to "+saved+"\n" {
+		t.Errorf("save from a chat's shell = %d, %q, %q; want its own 4 entries", code, out, errOut)
 	}
 }
 

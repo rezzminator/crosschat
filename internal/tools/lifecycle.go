@@ -1,12 +1,14 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -580,10 +582,12 @@ type reloadArgs struct {
 	Bin    string            `json:"bin"` // the engine binary from now on
 	Env    map[string]string `json:"env"`
 	Args   []string          `json:"args"`
-	New    bool              `json:"new"`
-	Hide   bool              `json:"hide"` // with new: the chat left behind is hidden as kill hides one
-	Then   []string          `json:"then"` // each sent once the turn before it ended
-	Force  bool              `json:"force"`
+	// Directory is the folder the chat is next started in.
+	Directory string   `json:"directory"`
+	New       bool     `json:"new"`
+	Hide      bool     `json:"hide"` // with new: the chat left behind is hidden as kill hides one
+	Then      []string `json:"then"` // each sent once the turn before it ended
+	Force     bool     `json:"force"`
 }
 
 // reload is `reload`: retune in place where the engine can; a headless chat
@@ -600,6 +604,18 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if slices.Contains(a.Then, "") {
 		return Result{}, errors.New("reload: a then message is empty")
 	}
+	if a.Directory != "" {
+		dir, err := filepath.Abs(a.Directory)
+		if err != nil {
+			return Result{}, fmt.Errorf("reload: directory: %w", err)
+		}
+		if info, err := os.Stat(dir); err != nil {
+			return Result{}, fmt.Errorf("reload: directory: %w", err)
+		} else if !info.IsDir() {
+			return Result{}, fmt.Errorf("reload: directory %s is not a folder", dir)
+		}
+		a.Directory = dir
+	}
 	c, err := chatOrCaller(ctx, reg, "reload", a.Chat, caller)
 	if err != nil {
 		return Result{}, err
@@ -608,7 +624,7 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if err != nil {
 		return Result{}, err
 	}
-	tuneOnly := (a.Model != "" || a.Effort != "") && a.Home == "" && a.Bin == "" && a.Env == nil && a.Args == nil && !a.New
+	tuneOnly := (a.Model != "" || a.Effort != "") && a.Home == "" && a.Bin == "" && a.Env == nil && a.Args == nil && a.Directory == "" && !a.New
 	if r, ok := eng.(engine.Retuner); ok && tuneOnly && c.Running() && c.Hosting == registry.HostingPane {
 		err := r.Retune(ctx, c, a.Model, a.Effort)
 		var noRoute *engine.ErrNoRoute
@@ -629,6 +645,9 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	spec = overlay(spec, a.Bin, a.Env, a.Args)
 	if spec, err = withHome(eng, spec, a.Home); err != nil {
 		return Result{}, err
+	}
+	if a.Directory != "" {
+		spec.Dir = a.Directory
 	}
 	raw := spec.Encode()
 	p := registry.Patch{Launch: &raw, Model: nonEmpty(a.Model), Effort: nonEmpty(a.Effort)}
@@ -652,7 +671,7 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		if a.Home != "" {
 			home = a.Home
 		}
-		if target, err = reg.Mint(ctx, registry.Chat{Engine: c.Engine, Directory: c.Directory, Model: c.Model, Effort: c.Effort, Home: home, Hosting: c.Hosting, Terminal: c.Terminal, Launch: raw, Space: c.Space}); err != nil {
+		if target, err = reg.Mint(ctx, registry.Chat{Engine: c.Engine, Directory: cmp.Or(a.Directory, c.Directory), Model: c.Model, Effort: c.Effort, Home: home, Hosting: c.Hosting, Terminal: c.Terminal, Launch: raw, Space: c.Space}); err != nil {
 			return Result{}, err
 		}
 	}

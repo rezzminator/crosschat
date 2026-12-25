@@ -136,9 +136,7 @@ func (Claude) Refresh(ctx context.Context, c registry.Chat) (registry.Event, err
 	if name != "" && (name != c.Name || source != c.NameSource) {
 		e.Name, e.NameSource = name, source
 	}
-	if s.Status == registry.StateIdle || s.Status == registry.StateBusy || s.Status == registry.StateWaiting {
-		e.State = s.Status
-	}
+	e.State = claudeState(s.Status)
 	if e.State == registry.StateWaiting {
 		e.WaitingFor = s.WaitingFor
 	}
@@ -150,6 +148,18 @@ func (Claude) Refresh(ctx context.Context, c registry.Chat) (registry.Event, err
 		return registry.Event{}, nil
 	}
 	return e, nil
+}
+
+// claudeState is the chat state a sessions file's status states, "" for one it
+// does not. "shell" is a finished turn with a background shell still running.
+func claudeState(status string) string {
+	switch status {
+	case "shell":
+		return registry.StateIdle
+	case registry.StateIdle, registry.StateBusy, registry.StateWaiting:
+		return status
+	}
+	return ""
 }
 
 // Wake writes one user frame to the chat's messaging socket (fallback: this

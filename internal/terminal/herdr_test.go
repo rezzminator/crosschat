@@ -502,6 +502,14 @@ func TestHerdrRespawnKeepsThePlaceAndNeverRunsBoth(t *testing.T) {
 		t.Errorf("Respawn of %s = %s with %d panes; want one new terminal in its place", ref, next, len(f.panes))
 	}
 
+	// A command naming a folder starts there, as a reload into another directory does.
+	cmd.Dir = t.TempDir()
+	if next, err = f.backend(next, f.owner(next)).Respawn(ctx, next, cmd); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "the named folder", f.find(next).Cwd, cmd.Dir)
+	f.took()
+
 	// Whatever goes wrong before the old pane closes leaves the chat as it was.
 	owner = f.owner(next)
 	b = f.backend(next, owner)

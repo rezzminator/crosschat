@@ -421,6 +421,7 @@ func (r *run) hook(command string, s *seat, c registry.Chat, state string) error
 		"CROSSCHAT_CHAT_STATE="+state,
 		"CROSSCHAT_CHAT_ENGINE="+c.Engine,
 		"CROSSCHAT_CHAT_SESSION_ID="+c.SessionID,
+		"CROSSCHAT_CHAT_TERMINAL="+c.Terminal,
 		"CROSSCHAT_CHAT_ERROR="+st.err,
 		"CROSSCHAT_CHAT_IDLE_SECONDS="+strconv.FormatInt(st.idleSeconds, 10),
 	)

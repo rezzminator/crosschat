@@ -186,7 +186,16 @@ func (opencodeReader) Find(home, excerpt string) ([]Hit, error) {
 	}
 	var hits []Hit
 	for id, n := range count {
-		hits = append(hits, Hit{Engine: "opencode", SessionID: id, Path: s.path, Hits: n, Needles: len(needles)})
+		var first, last int64
+		q := `SELECT coalesce(min(time_created), 0), coalesce(max(time_created), 0) FROM ` + s.lay.message + ` WHERE session_id = ?`
+		if err := s.db.QueryRowContext(ctx, q, id).Scan(&first, &last); err != nil {
+			return nil, fmt.Errorf("search OpenCode store %s: %w", s.path, err)
+		}
+		hit := Hit{Engine: "opencode", SessionID: id, Path: s.path, Hits: n, Needles: len(needles)}
+		if first != 0 {
+			hit.First, hit.Last = time.UnixMilli(first).UTC(), time.UnixMilli(last).UTC()
+		}
+		hits = append(hits, hit)
 	}
 	rank(hits)
 	return hits, nil

@@ -64,6 +64,8 @@ func TestClaudeHostIsTheNearestAncestorWithASessionsFileOrNoShell(t *testing.T) 
 func TestClaudeRefreshReadsTheSessionsFile(t *testing.T) {
 	home := t.TempDir()
 	base := registry.Chat{ChatID: "c1", SessionID: "s1", Home: home, HostPID: 500, HostStart: "x", State: registry.StateIdle, Wake: "/w"}
+	busy := base
+	busy.State = registry.StateBusy
 	named := base
 	named.Name, named.NameSource = "alpha", "user"
 	for _, tc := range []struct {
@@ -77,6 +79,9 @@ func TestClaudeRefreshReadsTheSessionsFile(t *testing.T) {
 		{"derived name is not taken", `{"sessionId":"s1","name":"derived-x","nameSource":"derived","status":"idle","messagingSocketPath":"/w"}`, base, registry.Event{}},
 		{"busy", `{"sessionId":"s1","status":"busy","messagingSocketPath":"/w"}`, base,
 			registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "s1", HostPID: 500, HostStart: "x", Home: home, Wake: "/w", State: "busy"}},
+		{"a finished turn with a background shell is idle", `{"sessionId":"s1","status":"shell","messagingSocketPath":"/w"}`, busy,
+			registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "s1", HostPID: 500, HostStart: "x", Home: home, Wake: "/w", State: "idle"}},
+		{"an unknown status changes no state", `{"sessionId":"s1","status":"other","messagingSocketPath":"/w"}`, busy, registry.Event{}},
 		{"user name", `{"sessionId":"s1","name":"alpha","nameSource":"user","status":"idle","messagingSocketPath":"/w"}`, base,
 			registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "s1", HostPID: 500, HostStart: "x", Home: home, Wake: "/w", State: "idle", Name: "alpha", NameSource: "user"}},
 		{"same user name: no change", `{"sessionId":"s1","name":"alpha","nameSource":"user","status":"idle","messagingSocketPath":"/w"}`, named, registry.Event{}},

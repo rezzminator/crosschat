@@ -229,7 +229,9 @@ func TestAliveIsFalseForAnExitedProcessAndAForeignOrMissingPane(t *testing.T) {
 func TestTmuxActsOnlyOnThePaneItsOwnerRunsIn(t *testing.T) {
 	srv := server(t)
 	ctx := context.Background()
-	ref, other := spawn(t, []string{"cat"}, ""), spawn(t, []string{"cat"}, "")
+	// No echo: what the pane shows is what cat read, in order.
+	ref, other := spawn(t, []string{"sh", "-c", "stty -echo; echo ready; exec cat"}, ""), spawn(t, []string{"cat"}, "")
+	waitFor(t, ref, 0, "ready")
 	owner := func(ref Ref) proc.Process {
 		_, pane, _ := splitRef(ref)
 		out, err := run(ctx, srv, "display-message", "-p", "-t", pane, "#{pane_pid}")
@@ -252,8 +254,7 @@ func TestTmuxActsOnlyOnThePaneItsOwnerRunsIn(t *testing.T) {
 	if err := b.Prompt(ctx, ref, "one\r\n\ntwo"); err != nil {
 		t.Fatal(err)
 	}
-	// cat shows each line as typed, then again as it reads it.
-	waitFor(t, ref, 0, "one\none\n\n\ntwo\ntwo")
+	waitFor(t, ref, 0, "ready\none\n\ntwo")
 }
 
 // refusesEveryAct runs every act on ref for each owner that does not run there.

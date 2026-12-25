@@ -173,6 +173,14 @@ func TestWatchTargets(t *testing.T) {
 	for _, n := range []string{"g-1", "g-2", "other"} {
 		event(t, reg, registry.Start, n, nil)
 	}
+	g1, err1 := reg.ByName(context.Background(), "g-1")
+	ref := "tmux:/tmp/s/cc-1:%4"
+	if err1 != nil || len(g1) != 1 {
+		t.Fatalf("g-1 = %v, %v", g1, err1)
+	}
+	if _, err := reg.Set(context.Background(), g1[0].ChatID, registry.Patch{Terminal: &ref}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := Run(context.Background(), reg, &lines{}, &lines{}, []string{"ghost"}, Options{Poll: time.Millisecond}); !errors.As(err, new(*address.ErrNotFound)) {
 		t.Errorf("an unknown target = %v; want ErrNotFound", err)
 	}
@@ -182,7 +190,7 @@ func TestWatchTargets(t *testing.T) {
 	var out lines
 	hooks := filepath.Join(t.TempDir(), "hooks")
 	ctx, cancel := context.WithCancel(context.Background())
-	done, _, err := start(ctx, reg, &out, Options{Once: true, OnIdle: `printf '%s %s\n' "$CROSSCHAT_CHAT_NAME" "$CROSSCHAT_CHAT_STATE" >> ` + hooks}, "g-*")
+	done, _, err := start(ctx, reg, &out, Options{Once: true, OnIdle: `printf '%s %s [%s]\n' "$CROSSCHAT_CHAT_NAME" "$CROSSCHAT_CHAT_STATE" "${CROSSCHAT_CHAT_TERMINAL-unset}" >> ` + hooks}, "g-*")
 	out.await(t, 2)
 	cancel()
 	finish(t, done)
@@ -194,8 +202,8 @@ func TestWatchTargets(t *testing.T) {
 	}
 	hookLines := strings.Split(strings.TrimSpace(string(b)), "\n")
 	slices.Sort(hookLines)
-	if strings.Join(hookLines, "|") != "g-1 idle|g-2 idle" {
-		t.Errorf("hook ran %q; want g-1 idle and g-2 idle", hookLines)
+	if strings.Join(hookLines, "|") != "g-1 idle [tmux:/tmp/s/cc-1:%4]|g-2 idle []" {
+		t.Errorf("hook ran %q; want g-1 idle in its terminal and g-2 idle in none", hookLines)
 	}
 
 	// With transitions a target that never existed is SEEN dead; its end is DEAD, not EXIT.

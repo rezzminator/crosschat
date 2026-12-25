@@ -44,6 +44,7 @@ type lsRow struct {
 	WaitingFor   string `json:"waiting_for"`
 	LastPrompt   string `json:"last_prompt"` // its first lastPromptShown bytes
 	KilledAt     int64  `json:"killed_at"`
+	EndReason    string `json:"end_reason"`
 }
 
 func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
@@ -95,7 +96,7 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		if err != nil {
 			return Result{}, err
 		}
-		rows = append(rows, lsRow{addr, c.ChatID, c.SessionID, c.Engine, c.DisplayName(), c.State, c.Directory, c.LastActivity(), c.Model, c.Home, c.Hosting, c.Terminal, c.WaitingFor, head(c.LastPrompt), c.KilledAt})
+		rows = append(rows, lsRow{addr, c.ChatID, c.SessionID, c.Engine, c.DisplayName(), c.State, c.Directory, c.LastActivity(), c.Model, c.Home, c.Hosting, c.Terminal, c.WaitingFor, head(c.LastPrompt), c.KilledAt, c.EndReason})
 	}
 	if len(rows) == 0 {
 		return Result{Text: "no chats", Data: map[string]any{"chats": rows}}, nil
@@ -136,6 +137,7 @@ type statusData struct {
 	KillAt         int64  `json:"kill_at"`
 	Summary        string `json:"summary,omitempty"`
 	Ask            string `json:"ask,omitempty"`
+	SummaryCached  bool   `json:"summary_cached,omitempty"`
 
 	KilledAt      int64  `json:"killed_at"`
 	Home          string `json:"home"`
@@ -180,12 +182,22 @@ func status(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args 
 	}
 	d := res.Data.(statusData)
 	if a.Summary {
-		prompt, err := summaryPrompt(c)
+		prompt, said, err := summaryPrompt(c)
 		if err != nil {
 			return Result{}, fmt.Errorf("status: summary: %w", err)
 		}
-		if d.Summary, err = oneshot.Run(ctx, a.Engine, a.Model, prompt); err != nil {
+		// The kept summary stands until the transcript grows or another writer is asked for.
+		key := fmt.Sprintf("%s %d %s %s", c.SessionID, said, a.Engine, a.Model)
+		if d.Summary, d.SummaryCached, err = reg.Summary(ctx, c.ChatID, key); err != nil {
 			return Result{}, fmt.Errorf("status: summary: %w", err)
+		}
+		if !d.SummaryCached {
+			if d.Summary, err = oneshot.Run(ctx, a.Engine, a.Model, prompt); err != nil {
+				return Result{}, fmt.Errorf("status: summary: %w", err)
+			}
+			if err := reg.SetSummary(ctx, c.ChatID, key, d.Summary); err != nil {
+				return Result{}, fmt.Errorf("status: summary: %w", err)
+			}
 		}
 		res.Text += "\nsummary: " + d.Summary
 	}
@@ -215,24 +227,25 @@ const (
 )
 
 // summaryPrompt is the instruction, the chat's last prompt and answer and its
-// last summaryEntries transcript entries.
-func summaryPrompt(c registry.Chat) (string, error) {
+// last summaryEntries transcript entries; said is how far the transcript
+// reaches.
+func summaryPrompt(c registry.Chat) (prompt string, said int, err error) {
 	reader, err := transcript.For(c.Engine)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	src, err := reader.Open(c)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	entries, _, err := src.Entries(0)
+	entries, said, err := src.Entries(0)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if len(entries) > summaryEntries {
 		entries = entries[len(entries)-summaryEntries:]
 	}
-	return summaryInstruction + "\n\nLast prompt: " + c.LastPrompt + "\n\nLast answer: " + c.LastAnswer + "\n\nLast entries:\n" + transcript.Render(entries), nil
+	return summaryInstruction + "\n\nLast prompt: " + c.LastPrompt + "\n\nLast answer: " + c.LastAnswer + "\n\nLast entries:\n" + transcript.Render(entries), said, nil
 }
 
 func whoami(ctx context.Context, reg *registry.Registry, caller *registry.Chat, args json.RawMessage) (Result, error) {

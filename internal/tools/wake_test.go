@@ -114,4 +114,24 @@ func TestAWakingScheduleDeliversToAClosedChat(t *testing.T) {
 		t.Errorf("woken turn: message %+v, %v; argv %q; want tick delivered", m, err, argv)
 	}
 	expect(t, "the chat stays closed", byName(t, reg, "z1").State, "ended")
+
+	// call with wake and wait waits for the answer of the turn it starts
+	turned := make(chan error, 1)
+	startWorker = func(context.Context, string, ...string) error {
+		go func() {
+			time.Sleep(50 * time.Millisecond) // the call is already waiting
+			turned <- WorkTurn(context.Background(), reg, z.ChatID)
+		}()
+		return nil
+	}
+	res, err = run(t, reg, nil, "call", `{"to":"z1","message":"and now","wake":true,"wait":20}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d := res.Data.(callData); d.Delivery != "delivered" || !d.Answered || d.Answer != "done" || d.TimedOut {
+		t.Errorf("call --wake --wait to a closed chat = %+v; want delivered and answered done", d)
+	}
+	if err := <-turned; err != nil {
+		t.Fatal(err)
+	}
 }

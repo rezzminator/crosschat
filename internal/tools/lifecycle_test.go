@@ -721,6 +721,29 @@ func TestReloadBinIsStoredAndUsed(t *testing.T) {
 	}
 	expect(t, "open after reload --bin", term.took()[0], "spawn fake:2 title=b1 space= dir=/work/b env=[CODEX_THREAD_ID= CROSSCHAT_CHAT="+b1.ChatID+" CROSSCHAT_SESSION=] /opt/next --session-id "+b1.ChatID+" -n b1")
 
+	// --directory moves the folder the chat is next started in, for one whose folder is gone.
+	moved := t.TempDir()
+	file := filepath.Join(moved, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct{ dir, err string }{
+		{"/no/such/folder", "reload: directory: stat /no/such/folder: no such file or directory"},
+		{file, "reload: directory " + file + " is not a folder"},
+	} {
+		if _, err := run(t, reg, nil, "reload", `{"chat":"`+b1.ChatID+`","directory":"`+row.dir+`"}`); err == nil || err.Error() != row.err {
+			t.Errorf("reload into %s = %v; want %q", row.dir, err, row.err)
+		}
+	}
+	if _, err := run(t, reg, nil, "reload", `{"chat":"`+b1.ChatID+`","directory":"`+moved+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	term.took()
+	if _, err := run(t, reg, nil, "open", `{"chat":"`+b1.ChatID+`"}`); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "open after reload --directory", term.took()[0], "spawn fake:3 title=b1 space= dir="+moved+" env=[CODEX_THREAD_ID= CROSSCHAT_CHAT="+b1.ChatID+" CROSSCHAT_SESSION=] /opt/next --session-id "+b1.ChatID+" -n b1")
+
 	// An engine that retunes in place cannot swap its binary that way: the pane restarts.
 	if _, err := run(t, reg, nil, "new", `{"engine":"opencode","name":"b2","directory":"/work/b","bin":"/opt/oc"}`); err != nil {
 		t.Fatal(err)

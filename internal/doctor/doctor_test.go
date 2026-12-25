@@ -62,7 +62,7 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, false, "1.2.3", db)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
-			"ok database: " + db + ", schema 4\n" +
+			"ok database: " + db + ", schema 5\n" +
 			"ok last event claude: never seen (0 running chats)\n" +
 			"ok last event codex: never seen (0 running chats)\n" +
 			"ok last event opencode: never seen (0 running chats)\n" +
@@ -104,7 +104,7 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, false, "1.2.3", db)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
-			"ok database: " + db + ", schema 4\n" +
+			"ok database: " + db + ", schema 5\n" +
 			"WARN last event claude: 2026-01-02 03:04:05 (1 running chats); nothing captured in 24 h — fix: check that the crosschat plugin's hooks are enabled in claude\n" +
 			"ok last event codex: never seen (0 running chats)\n" +
 			"ok last event opencode: never seen (0 running chats)\n" +

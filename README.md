@@ -33,7 +33,10 @@ The same six tools reach the model in every engine, and the `crosschat` command 
 ```sh
 crosschat ls
 crosschat call codex-review "Please check the migration in src/db" --wait 120
+crosschat schedule set --every 168h --in 5m --prompt "Weekly review" codex-review
 ```
+
+`schedule set` takes one of `--every`, `--in` or `--at`; beside `--every`, `--in` or `--at` says when the first fire is.
 
 ## Chats that were already open
 

@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/adopt"
@@ -156,8 +157,53 @@ func streamAlive(ctx context.Context, reg *registry.Registry, chatID string) fun
 	}
 }
 
+// excerptLimit bounds find's excerpt file: it is searched, not sent, so it is
+// not held to a message's size.
+const excerptLimit = 16 << 20
+
+// findHit is one hit of find --json.
+type findHit struct {
+	Engine    string    `json:"engine"`
+	SessionID string    `json:"session_id"`
+	Address   string    `json:"address"`
+	Path      string    `json:"path"`
+	Hits      int       `json:"hits"`
+	Needles   int       `json:"needles"`
+	First     time.Time `json:"first,omitzero"`
+	Last      time.Time `json:"last,omitzero"`
+}
+
+// findUnread is one part of a store find could not read.
+type findUnread struct {
+	Engine string `json:"engine"`
+	Path   string `json:"path"`
+	Error  string `json:"error"`
+}
+
+type findResult struct {
+	Hits   []findHit    `json:"hits"`
+	Unread []findUnread `json:"unread"`
+}
+
+// unreadOf splits a reader's error into what could not be read; an error that
+// names no part is the whole store in home.
+func unreadOf(engine, home string, err error) []findUnread {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		var out []findUnread
+		for _, one := range joined.Unwrap() {
+			out = append(out, unreadOf(engine, home, one)...)
+		}
+		return out
+	}
+	var part *transcript.UnreadError
+	if errors.As(err, &part) {
+		return []findUnread{{engine, part.Path, part.Err.Error()}}
+	}
+	return []findUnread{{engine, home, err.Error()}}
+}
+
 func runFind(ctx context.Context, e env, c command) int {
-	raw, err := readInput(c.positional[0])
+	raw, err := readFile(c.positional[0], excerptLimit)
 	if err != nil {
 		return fail(e, fmt.Errorf("find: %w", err))
 	}
@@ -171,7 +217,12 @@ func runFind(ctx context.Context, e env, c command) int {
 			fmt.Fprintln(e.stderr, "crosschat: the registry could not be read, only the default homes are searched:", err)
 		}
 		failed := err != nil
-		found := 0
+		for _, home := range c.multi["also-home"] {
+			if home = filepath.Clean(home); !slices.Contains(homes["claude"], home) {
+				homes["claude"] = append(homes["claude"], home)
+			}
+		}
+		found := findResult{Hits: []findHit{}, Unread: []findUnread{}}
 		for _, name := range transcript.Engines {
 			reader, err := transcript.For(name)
 			if err != nil {
@@ -182,15 +233,29 @@ func runFind(ctx context.Context, e env, c command) int {
 				if err != nil {
 					failed = true
 					fmt.Fprintf(e.stderr, "crosschat: %s store in %s: %v\n", name, home, err)
+					found.Unread = append(found.Unread, unreadOf(name, home, err)...)
 				}
 				for _, h := range hits {
-					found++
-					fmt.Fprintf(e.stdout, "%s\t%s\t%s\t%s\n", h.Engine, h.SessionID, addressOfSession(ctx, reg, h), h.Path)
+					found.Hits = append(found.Hits, findHit{h.Engine, h.SessionID, addressOfSession(ctx, reg, h), h.Path, h.Hits, h.Needles, h.First, h.Last})
 				}
 			}
 		}
+		if e.data != nil {
+			*e.data = found
+		}
+		if c.has("json") {
+			out, err := json.MarshalIndent(found, "", "  ")
+			if err != nil {
+				return fail(e, err)
+			}
+			fmt.Fprintln(e.stdout, string(out))
+		} else {
+			for _, h := range found.Hits {
+				fmt.Fprintf(e.stdout, "%s\t%s\t%s\t%s\n", h.Engine, h.SessionID, h.Address, h.Path)
+			}
+		}
 		switch {
-		case found > 0:
+		case len(found.Hits) > 0:
 			return 0
 		case failed:
 			fmt.Fprintln(e.stderr, "crosschat: no match found, but not every store could be read")
@@ -346,7 +411,15 @@ func runSave(ctx context.Context, e env, c command) int {
 	args := map[string]any{"file": c.positional[0]}
 	copyFlags(c, args, "chat", "transcript")
 	return withRegistry(ctx, e, func(reg *registry.Registry) int {
-		return printTool(ctx, e, c, reg, nil, "save", args)
+		// Without a chat or transcript named, save the chat this shell runs inside.
+		var caller *registry.Chat
+		if !c.has("chat") && !c.has("transcript") {
+			var err error
+			if caller, err = callerOf(ctx, reg, c, false); err != nil {
+				return fail(e, err)
+			}
+		}
+		return printTool(ctx, e, c, reg, caller, "save", args)
 	})
 }
 

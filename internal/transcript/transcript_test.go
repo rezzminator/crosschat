@@ -142,14 +142,15 @@ func TestLocate(t *testing.T) {
 }
 
 func TestFind(t *testing.T) {
+	at := func(second int) time.Time { return time.Date(2026, 1, 2, 3, 4, second, 0, time.UTC) }
 	cases := []struct {
 		name, engine, home, excerpt string
 		want                        []Hit
 	}{
-		{"claude two needles", "claude", "testdata/claude", "Please sketch the harbour lighthouse plan\nDrafting the lighthouse plan now\n", []Hit{{"claude", "aaaaaaaa-1111-2222-3333-444444444444", claudeFixture, 2, 2}}},
-		{"claude quotes", "claude", "testdata/claude", `Now add a "foghorn" section`, []Hit{{"claude", "aaaaaaaa-1111-2222-3333-444444444444", claudeFixture, 1, 1}}},
+		{"claude two needles", "claude", "testdata/claude", "Please sketch the harbour lighthouse plan\nDrafting the lighthouse plan now\n", []Hit{{"claude", "aaaaaaaa-1111-2222-3333-444444444444", claudeFixture, 2, 2, at(5), at(11)}}},
+		{"claude quotes", "claude", "testdata/claude", `Now add a "foghorn" section`, []Hit{{"claude", "aaaaaaaa-1111-2222-3333-444444444444", claudeFixture, 1, 1, at(5), at(11)}}},
 		{"claude no match", "claude", "testdata/claude", "nothing like this appears anywhere", nil},
-		{"codex one of two needles", "codex", "testdata/codex", "The lighthouse plan is drafted\n> a line the rollout never holds", []Hit{{"codex", "bbbbbbbb-1111-2222-3333-444444444444", codexFixture, 1, 2}}},
+		{"codex one of two needles", "codex", "testdata/codex", "The lighthouse plan is drafted\n> a line the rollout never holds", []Hit{{"codex", "bbbbbbbb-1111-2222-3333-444444444444", codexFixture, 1, 2, at(5), at(13)}}},
 		{"codex missing home", "codex", "testdata/none", "The lighthouse plan is drafted", nil},
 	}
 	for _, c := range cases {

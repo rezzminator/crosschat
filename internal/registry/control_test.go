@@ -36,8 +36,8 @@ func TestOpenMigratesASchema1Database(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if n, err := r.Schema(ctx); err != nil || n != 4 {
-		t.Fatalf("Schema() after migrating %s = %d, %v; want 4", path, n, err)
+	if n, err := r.Schema(ctx); err != nil || n != 5 {
+		t.Fatalf("Schema() after migrating %s = %d, %v; want 5", path, n, err)
 	}
 	c, err := r.Get(ctx, "c1")
 	if err != nil || c.Hosting != "pane" || c.Terminal != "" || c.KillAt != 0 || c.KilledAt != 0 {

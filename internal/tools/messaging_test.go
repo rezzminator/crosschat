@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,6 +260,13 @@ func TestStatusSummaryAndAsk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	copied := filepath.Join(t.TempDir(), "saver.jsonl")
+	if raw, err := os.ReadFile(fixture); err != nil || os.WriteFile(copied, raw, 0o600) != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: chat.SessionID, TranscriptPath: copied}); err != nil {
+		t.Fatal(err)
+	}
 	stdin := fakeOneshot(t)
 	read := func() string { b, _ := os.ReadFile(stdin); return string(b) }
 	entries := "user: Please sketch the harbour lighthouse plan\n\nassistant: Drafting the lighthouse plan now\n\ntool Write: {\"file_path\":\"plan.md\",\"content\":\"a < b\"}\n\nuser: Now add a \"foghorn\" section\n\n"
@@ -270,6 +278,34 @@ func TestStatusSummaryAndAsk(t *testing.T) {
 	wantSummary := "Summarize this exchange in <= 40 words: what was asked, what was delivered or is still in flight.\n\nLast prompt: \n\nLast answer: \n\nLast entries:\n" + entries
 	if got := read(); got != wantSummary {
 		t.Errorf("summary prompt = %q; want %q", got, wantSummary)
+	}
+
+	// A summary is kept until the transcript grows or another writer is asked for.
+	summary := func(args string, ran, cached bool) {
+		t.Helper()
+		os.Remove(stdin)
+		res, err := run(t, reg, nil, "status", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := res.Data.(statusData)
+		if ranNow := read() != ""; ranNow != ran || d.SummaryCached != cached || d.Summary != "SAID" || !strings.HasSuffix(res.Text, "\nsummary: SAID") {
+			t.Errorf("status %s: writer ran %v, cached %v, %q; want ran %v, cached %v", args, ranNow, d.SummaryCached, d.Summary, ran, cached)
+		}
+	}
+	summary(`{"chat":"saver","summary":true}`, false, true)
+	summary(`{"chat":"saver","summary":true,"model":"other"}`, true, false)
+	summary(`{"chat":"saver","summary":true}`, true, false)
+	f, err := os.OpenFile(copied, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(`{"type":"user","timestamp":"2026-01-02T03:05:00Z","message":{"role":"user","content":"And a jetty"}}` + "\n")
+	f.Close()
+	summary(`{"chat":"saver","summary":true}`, true, false)
+	summary(`{"chat":"saver","summary":true}`, false, true)
+	if res, err := run(t, reg, nil, "status", `{"chat":"saver"}`); err != nil || res.Data.(statusData).SummaryCached || res.Data.(statusData).Summary != "" {
+		t.Errorf("status without summary = %+v, %v; want none", res.Data, err)
 	}
 
 	// ask reads the live screen, which only a chat in a terminal has.
@@ -351,7 +387,8 @@ func TestScheduleSetListRemove(t *testing.T) {
 		{`{"action":"rm","id":999}`, "remove schedule 999: no such schedule"},
 		{`{"action":"rm"}`, "schedule: rm needs the schedule's id"},
 		{`{"action":"set","prompt":"x","chat":"beta"}`, "schedule: give one of every, in or at"},
-		{`{"action":"set","every":"1h","in":"1h","prompt":"x","chat":"beta"}`, "schedule: give one of every, in or at"},
+		{`{"action":"set","in":"1h","at":"23:59","prompt":"x","chat":"beta"}`, "schedule: give one of every, in or at"},
+		{`{"action":"set","every":"1h","in":"1h","at":"23:59","prompt":"x","chat":"beta"}`, "schedule: give one of every, in or at"},
 		{`{"action":"set","every":"1h","chat":"beta"}`, "schedule: prompt is empty"},
 		{`{"action":"set","every":"1h","prompt":"x"}`, "schedule: chat is required (a shell is not a chat)"},
 		{`{"action":"set","every":"500ms","prompt":"x","chat":"beta"}`, `schedule: every: interval "500ms" is too short: minimum 1s`},
@@ -359,6 +396,44 @@ func TestScheduleSetListRemove(t *testing.T) {
 	} {
 		if _, err := run(t, reg, nil, "schedule", bad.args); err == nil || err.Error() != bad.want {
 			t.Errorf("schedule %s: error %v; want %q", bad.args, err, bad.want)
+		}
+	}
+}
+
+// Beside every, in or at says when the first fire is; the interval follows it.
+func TestARepeatingScheduleTakesItsFirstFire(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := fleet(t)
+	withFakes(t, nil)
+	soon := time.Now().Add(48 * time.Hour).Truncate(time.Second)
+	for _, args := range []string{
+		`{"action":"set","every":"1h","prompt":"plain","chat":"beta"}`,
+		`{"action":"set","every":"168h","in":"5m","prompt":"in","chat":"beta"}`,
+		`{"action":"set","every":"168h","at":"` + soon.Format(time.RFC3339) + `","prompt":"at","chat":"beta"}`,
+	} {
+		if _, err := run(t, reg, nil, "schedule", args); err != nil {
+			t.Fatalf("schedule %s: %v", args, err)
+		}
+	}
+	all, err := reg.Schedules(ctx)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("schedules = %+v, %v; want three", all, err)
+	}
+	for _, s := range all {
+		first := time.Until(time.UnixMilli(s.NextAt)).Round(time.Minute)
+		switch s.Body {
+		case "plain":
+			if s.EveryMS != 3_600_000 || first != time.Hour {
+				t.Errorf("every alone = every %d ms, first in %s; want one interval out", s.EveryMS, first)
+			}
+		case "in":
+			if s.EveryMS != 7*24*3_600_000 || first != 5*time.Minute {
+				t.Errorf("every with in = every %d ms, first in %s; want first in 5m", s.EveryMS, first)
+			}
+		case "at":
+			if s.EveryMS != 7*24*3_600_000 || s.NextAt != soon.UnixMilli() {
+				t.Errorf("every with at = every %d ms, next %d; want %d", s.EveryMS, s.NextAt, soon.UnixMilli())
+			}
 		}
 	}
 }

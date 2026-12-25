@@ -10,7 +10,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"time"
 )
 
 // fileSource is a JSONL transcript read forward. It keeps what it parsed and
@@ -106,7 +108,7 @@ func searchFiles(engine, excerpt string, files []string, sessionOf func(path str
 			continue
 		}
 		if err != nil {
-			errs = append(errs, fmt.Errorf("search %s: %w", path, err))
+			errs = append(errs, &UnreadError{"search", path, err})
 			continue
 		}
 		n := 0
@@ -116,11 +118,32 @@ func searchFiles(engine, excerpt string, files []string, sessionOf func(path str
 			}
 		}
 		if n > 0 {
-			hits = append(hits, Hit{Engine: engine, SessionID: sessionOf(path), Path: path, Hits: n, Needles: len(needles)})
+			first, last := span(raw)
+			hits = append(hits, Hit{Engine: engine, SessionID: sessionOf(path), Path: path, Hits: n, Needles: len(needles), First: first, Last: last})
 		}
 	}
 	rank(hits)
 	return hits, errors.Join(errs...)
+}
+
+// timestamp matches a line's own time; one quoted inside a string is escaped and does not.
+var timestamp = regexp.MustCompile(`"timestamp":"([^"\\]+)"`)
+
+// span is the earliest and latest time the transcript states.
+func span(raw []byte) (first, last time.Time) {
+	for _, m := range timestamp.FindAllSubmatch(raw, -1) {
+		at, err := time.Parse(time.RFC3339Nano, string(m[1]))
+		if err != nil {
+			continue
+		}
+		if first.IsZero() || at.Before(first) {
+			first = at
+		}
+		if at.After(last) {
+			last = at
+		}
+	}
+	return first, last
 }
 
 // walkFiles lists the regular files under roots whose base name keep accepts.
@@ -134,7 +157,7 @@ func walkFiles(roots []string, keep func(name string) bool) ([]string, error) {
 				if path == root && errors.Is(err, fs.ErrNotExist) {
 					return fs.SkipAll
 				}
-				errs = append(errs, fmt.Errorf("walk %s: %w", path, err))
+				errs = append(errs, &UnreadError{"walk", path, err})
 				if d != nil && d.IsDir() {
 					return fs.SkipDir
 				}

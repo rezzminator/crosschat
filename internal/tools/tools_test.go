@@ -69,7 +69,7 @@ func TestLsListsRunningChatsAndFilters(t *testing.T) {
 	reg, chats := fleet(t)
 	row := func(n string) lsRow {
 		c := chats[n]
-		return lsRow{n, c.ChatID, c.SessionID, c.Engine, n, c.State, c.Directory, c.LastActivity(), c.Model, "", "pane", "", "", c.LastPrompt, 0}
+		return lsRow{n, c.ChatID, c.SessionID, c.Engine, n, c.State, c.Directory, c.LastActivity(), c.Model, "", "pane", "", "", c.LastPrompt, 0, c.EndReason}
 	}
 	for _, tc := range []struct {
 		args string
@@ -101,6 +101,10 @@ func TestLsListsRunningChatsAndFilters(t *testing.T) {
 		if string(gotJSON) != string(wantJSON) {
 			t.Errorf("ls %s data =\n %s\nwant\n %s", tc.args, gotJSON, wantJSON)
 		}
+	}
+	ended, err := run(t, reg, nil, "ls", `{"engine":"opencode","all":true}`)
+	if rows := ended.Data.(map[string]any)["chats"].([]lsRow); err != nil || rows[0].EndReason != "exit" {
+		t.Errorf("ls end_reason of an ended chat = %+v, %v; want exit", rows, err)
 	}
 	got, err := run(t, reg, nil, "ls", `{"all":true}`)
 	want := "ADDRESS  ENGINE    STATE  FOLDER  LAST ACTIVITY\n" +
@@ -412,4 +416,22 @@ func TestLastNamesEngineAndState(t *testing.T) {
 			t.Errorf("last %s data = %s; want %v", name, got, want)
 		}
 	}
+}
+
+// What capture's tail argument gets is said as the terminal backends do it.
+func TestCaptureSaysWhatTailGets(t *testing.T) {
+	for _, s := range Specs {
+		if s.Name != "capture" {
+			continue
+		}
+		var schema struct {
+			Properties map[string]struct{ Description string } `json:"properties"`
+		}
+		want := "Only the last this many lines of the screen and its scrollback; 0 (the default) everything the terminal still holds, scrollback included."
+		if err := json.Unmarshal(s.InputSchema, &schema); err != nil || schema.Properties["tail"].Description != want {
+			t.Errorf("capture tail = %q, %v; want %q", schema.Properties["tail"].Description, err, want)
+		}
+		return
+	}
+	t.Error("no capture tool in Specs")
 }

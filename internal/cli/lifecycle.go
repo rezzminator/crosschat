@@ -29,8 +29,8 @@ func lifecycleVerbs() []verb {
 		{"unkill", "CHAT [--json]", js, 1, chatTool("unkill")},
 		{"end", "CHAT [--json]", js, 1, chatTool("end")},
 		{"exit", "[--json]", js, 0, runExit},
-		{"reload", "[--chat CHAT] [--model M] [--effort E] [--home H] [--env K=V]... [--bin PATH] [--new [--hide]] [--then PROMPT]... [--force] [--json] [-- ENGINE_ARGS...]",
-			map[string]bool{"chat": true, "model": true, "effort": true, "home": true, "env": true, "bin": true, "new": false, "hide": false, "then": true, "force": false, "json": false}, -1, runReload},
+		{"reload", "[--chat CHAT] [--model M] [--effort E] [--home H] [--directory D] [--env K=V]... [--bin PATH] [--new [--hide]] [--then PROMPT]... [--force] [--json] [-- ENGINE_ARGS...]",
+			map[string]bool{"chat": true, "model": true, "effort": true, "home": true, "directory": true, "env": true, "bin": true, "new": false, "hide": false, "then": true, "force": false, "json": false}, -1, runReload},
 		{"branch", "[--chat CHAT] [--name N] [--directory D] [--terminal auto|tmux|herdr|none] [--space S] [--home H] [--bin PATH] [--env K=V]... [--json] [PROMPT] [-- ENGINE_ARGS...]",
 			map[string]bool{"chat": true, "name": true, "directory": true, "terminal": true, "space": true, "home": true, "bin": true, "env": true, "json": false}, -1, runBranch},
 		{"join", "CHAT|--all [--json]", map[string]bool{"all": false, "json": false}, -1, runJoin},
@@ -274,7 +274,7 @@ func runReload(ctx context.Context, e env, c command) int {
 		return usageError(e, "reload", "takes no arguments before --; engine arguments follow --")
 	}
 	args := map[string]any{"new": c.has("new"), "hide": c.has("hide"), "force": c.has("force"), "then": c.multi["then"]}
-	copyFlags(c, args, "model", "effort", "home", "bin")
+	copyFlags(c, args, "model", "effort", "home", "directory", "bin")
 	env, err := envFlags(c)
 	if err != nil {
 		return usageError(e, "reload", "%v", err)

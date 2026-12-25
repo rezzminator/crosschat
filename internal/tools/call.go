@@ -186,15 +186,18 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	if err := worker.StartTurns(ctx, reg, to.ChatID); err != nil {
 		return d, fmt.Errorf("call: message %d queued, but its turn did not start: %w", id, err)
 	}
+	woken := false
 	if !to.Running() {
 		d.Reason = "the receiver is not running; it gets the message when it is resumed"
 		if a.Wake && to.KilledAt == 0 {
 			if err := wakeClosed(ctx, reg, to.ChatID); err != nil {
 				return d, fmt.Errorf("call: message %d queued, but its turn did not start: %w", id, err)
 			}
-			d.Reason = "the receiver is not running; one headless turn delivers it"
+			woken, d.Reason = true, "the receiver is not running; one headless turn delivers it"
 		}
-		return d, nil
+		if !woken || a.Wait == 0 {
+			return d, nil
+		}
 	}
 	limit := deliveryWait
 	if w := time.Duration(a.Wait) * time.Second; w > limit {
@@ -205,6 +208,10 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 		return d, err
 	}
 	if m.DeliveredAt == 0 {
+		if woken {
+			d.TimedOut = true
+			return d, nil
+		}
 		d.Reason = "the receiver is running and has not picked it up yet"
 		why, _, err := unreached(ctx, reg, to)
 		if err != nil {
@@ -219,6 +226,9 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 		return d, nil
 	}
 	d.Delivery = "delivered"
+	if woken {
+		d.Reason = ""
+	}
 	if a.Wait == 0 {
 		return d, nil
 	}
@@ -232,7 +242,7 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 			return d, nil
 		}
 	}
-	c, answered, err := pollAnswer(ctx, reg, to.ChatID, m.DeliveredAt, start.Add(time.Duration(a.Wait)*time.Second))
+	c, answered, err := pollAnswer(ctx, reg, to.ChatID, m.DeliveredAt, woken, start.Add(time.Duration(a.Wait)*time.Second))
 	if err != nil {
 		return d, err
 	}
@@ -310,17 +320,18 @@ func pollDelivery(ctx context.Context, reg *registry.Registry, id int64, deadlin
 }
 
 // pollAnswer reads chat chatID until it answered after deliveredAt and is
-// idle, or deadline passes.
-func pollAnswer(ctx context.Context, reg *registry.Registry, chatID string, deliveredAt int64, deadline time.Time) (registry.Chat, bool, error) {
+// idle, or deadline passes. A woken chat is closed before its turn starts and
+// again after it, so being closed ends its wait only once that turn failed.
+func pollAnswer(ctx context.Context, reg *registry.Registry, chatID string, deliveredAt int64, woken bool, deadline time.Time) (registry.Chat, bool, error) {
 	for {
 		c, err := reg.Get(ctx, chatID)
 		if err != nil {
 			return c, false, err
 		}
-		if c.LastAnswerAt > deliveredAt && c.State == registry.StateIdle {
+		if c.LastAnswerAt > deliveredAt && (c.State == registry.StateIdle || woken && !c.Running()) {
 			return c, true, nil
 		}
-		if !time.Now().Before(deadline) || !c.Running() {
+		if !time.Now().Before(deadline) || !c.Running() && (!woken || c.LastErrorAt >= deliveredAt) {
 			return c, false, nil
 		}
 		if err := sleep(ctx, answerPoll); err != nil {
