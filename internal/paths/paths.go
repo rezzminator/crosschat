@@ -1,7 +1,7 @@
 // Package paths names where crosschat keeps its state: the state directory,
 // the database inside it and the log file.
 //
-//   - StateDir: ${CROSSCHAT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/crosschat}
+//   - StateDir, StateDirOf (another process's): ${CROSSCHAT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/crosschat}
 //   - Database: {state}/crosschat.db
 //   - LogDir: ${PLUGIN_LOG_DIR}/crosschat, else {state}/logs (the level files live there)
 package paths
@@ -14,14 +14,17 @@ import (
 
 // StateDir is the directory holding the database; an unset HOME with no
 // override is an error, never a relative path.
-func StateDir() (string, error) {
-	if dir := os.Getenv("CROSSCHAT_STATE"); dir != "" {
+func StateDir() (string, error) { return StateDirOf(os.Getenv) }
+
+// StateDirOf is the state directory a process with the environment getenv uses.
+func StateDirOf(getenv func(string) string) (string, error) {
+	if dir := getenv("CROSSCHAT_STATE"); dir != "" {
 		return dir, nil
 	}
-	if xdg := os.Getenv("XDG_STATE_HOME"); xdg != "" {
+	if xdg := getenv("XDG_STATE_HOME"); xdg != "" {
 		return filepath.Join(xdg, "crosschat"), nil
 	}
-	home := os.Getenv("HOME")
+	home := getenv("HOME")
 	if home == "" {
 		return "", errors.New("crosschat state directory: HOME is unset and neither CROSSCHAT_STATE nor XDG_STATE_HOME is set")
 	}

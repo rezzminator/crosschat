@@ -41,6 +41,14 @@ func Run(m *testing.M) int {
 		"CODEX_THREAD_ID":              "",
 		"TMUX":                         "",
 		"TMUX_PANE":                    "",
+		"HERDR_ENV":                    "",
+		"HERDR_PANE_ID":                "",
+		"HERDR_TAB_ID":                 "",
+		"HERDR_WORKSPACE_ID":           "",
+		"HERDR_SOCKET_PATH":            "",
+		"HERDR_BIN_PATH":               "",
+		"HERDR_SESSION":                "",
+		"HERDR_CONFIG_PATH":            "",
 		"PATH":                         filepath.Join(root, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
 	} {
 		if err := os.Setenv(name, value); err != nil {

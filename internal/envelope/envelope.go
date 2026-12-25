@@ -20,8 +20,12 @@ const Separator = "-----"
 
 // Text is the delivered text of m; sender is nil when the sender is not a
 // chat, and m.FromLabel is the address (or, for a shell, the user) the
-// envelope names.
+// envelope names. A command of the receiver's engine is delivered bare: with
+// anything after it, it would be another command.
 func Text(m registry.Message, sender *registry.Chat) string {
+	if registry.IsCommand(m.Body) {
+		return m.Body
+	}
 	if sender == nil {
 		return fmt.Sprintf("%s\n\n— crosschat message from a shell (%s); it has no reply address.", m.Body, m.FromLabel)
 	}

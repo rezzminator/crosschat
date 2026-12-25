@@ -63,6 +63,10 @@ func (r *Registry) Mint(ctx context.Context, c Chat) (Chat, error) {
 type Patch struct {
 	Hosting, Terminal, Launch, Space, ParentChat, Model, Effort *string
 	KillAt                                                      *int64
+	KilledAt                                                    *int64 // hidden from ls, 0 shown
+	// HostGone is the pid of a host crosschat replaced: while it is still the
+	// recorded one, the chat has no host until its new process's first event.
+	HostGone int
 }
 
 // Set writes crosschat's own columns of one chat: how it is hosted and
@@ -85,6 +89,15 @@ func (r *Registry) Set(ctx context.Context, chatID string, p Patch) (Chat, error
 	if p.KillAt != nil {
 		sets = append(sets, "kill_at = ?")
 		args = append(args, *p.KillAt)
+	}
+	if p.KilledAt != nil {
+		sets = append(sets, "killed_at = ?")
+		args = append(args, *p.KilledAt)
+	}
+	if p.HostGone != 0 {
+		// every right-hand side reads the row as it was before the update
+		sets = append(sets, "host_start = CASE host_pid WHEN ? THEN '' ELSE host_start END", "host_pid = CASE host_pid WHEN ? THEN 0 ELSE host_pid END")
+		args = append(args, p.HostGone, p.HostGone)
 	}
 	ms := clock().UnixMilli()
 	args = append(args, ms, chatID)

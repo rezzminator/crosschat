@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/adopt"
 	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/oneshot"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/transcript"
@@ -34,11 +36,19 @@ type lsRow struct {
 	State        string `json:"state"`
 	Directory    string `json:"directory"`
 	LastActivity int64  `json:"last_activity"`
+	Model        string `json:"model"`
+	Home         string `json:"home"`
+	Hosting      string `json:"hosting"`
+	Terminal     string `json:"terminal"`
+	WaitingFor   string `json:"waiting_for"`
+	LastPrompt   string `json:"last_prompt"` // its first lastPromptShown bytes
+	KilledAt     int64  `json:"killed_at"`
 }
 
 func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
 	var a struct {
 		All       bool   `json:"all"`
+		Killed    bool   `json:"killed"`
 		Engine    string `json:"engine"`
 		Directory string `json:"directory"`
 	}
@@ -54,16 +64,26 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 	if err := reg.Reap(ctx); err != nil {
 		return Result{}, err
 	}
-	chats, err := reg.Running(ctx)
-	if err != nil {
-		return Result{}, err
+	if _, err := adopt.Scan(ctx, reg); err != nil {
+		jsonlog.Error("tools", "ls may miss a chat: not every running engine process could be read", "error", err.Error())
 	}
-	if a.All {
-		ended, err := reg.Ended(ctx, endedListed)
+	var chats []registry.Chat
+	for _, part := range []struct {
+		asked bool
+		list  func() ([]registry.Chat, error)
+	}{
+		{a.All || !a.Killed, func() ([]registry.Chat, error) { return reg.Running(ctx) }},
+		{a.All, func() ([]registry.Chat, error) { return reg.Hidden(ctx, false, endedListed) }},
+		{a.Killed, func() ([]registry.Chat, error) { return reg.Hidden(ctx, true, endedListed) }},
+	} {
+		if !part.asked {
+			continue
+		}
+		some, err := part.list()
 		if err != nil {
 			return Result{}, err
 		}
-		chats = append(chats, ended...)
+		chats = append(chats, some...)
 	}
 	rows := []lsRow{}
 	for _, c := range chats {
@@ -74,7 +94,7 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		if err != nil {
 			return Result{}, err
 		}
-		rows = append(rows, lsRow{addr, c.ChatID, c.SessionID, c.Engine, c.DisplayName(), c.State, c.Directory, c.LastActivity()})
+		rows = append(rows, lsRow{addr, c.ChatID, c.SessionID, c.Engine, c.DisplayName(), c.State, c.Directory, c.LastActivity(), c.Model, c.Home, c.Hosting, c.Terminal, c.WaitingFor, head(c.LastPrompt), c.KilledAt})
 	}
 	if len(rows) == 0 {
 		return Result{Text: "no chats", Data: map[string]any{"chats": rows}}, nil
@@ -115,6 +135,18 @@ type statusData struct {
 	KillAt         int64  `json:"kill_at"`
 	Summary        string `json:"summary,omitempty"`
 	Ask            string `json:"ask,omitempty"`
+
+	KilledAt      int64  `json:"killed_at"`
+	Home          string `json:"home"`
+	LastAnswer    string `json:"last_answer"`     // its first lastPromptShown bytes; last gives it whole
+	IdleSeconds   int64  `json:"idle_seconds"`    // since the last turn ended, 0 while one runs
+	TurnStartedAt int64  `json:"turn_started_at"` // 0 while idle
+	// What the last request filled of the context window, 0 where the engine's
+	// transcript does not state it; ContextError says why it could not be read.
+	ContextTokens int64  `json:"context_tokens"`
+	ContextWindow int64  `json:"context_window"`
+	ContextPct    int64  `json:"context_pct"`
+	ContextError  string `json:"context_error,omitempty"`
 }
 
 func status(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
@@ -217,11 +249,28 @@ func statusResult(ctx context.Context, reg *registry.Registry, c registry.Chat) 
 	if err != nil {
 		return Result{}, err
 	}
-	prompt := c.LastPrompt
-	if len(prompt) > lastPromptShown {
-		prompt = strings.ToValidUTF8(prompt[:lastPromptShown], "")
+	d := statusData{Address: addr, ChatID: c.ChatID, SessionID: c.SessionID, Engine: c.Engine, Name: c.DisplayName(), State: c.State, Model: c.Model, Effort: c.Effort,
+		Directory: c.Directory, TranscriptPath: c.TranscriptPath, PromptCount: c.PromptCount, LastPrompt: head(c.LastPrompt), LastAnswerAt: c.LastAnswerAt, BornAt: c.BornAt,
+		EndedAt: c.EndedAt, EndReason: c.EndReason, Hosting: c.Hosting, Terminal: c.Terminal, WaitingFor: c.WaitingFor, LastError: c.LastError, LastErrorAt: c.LastErrorAt,
+		KillAt: c.KillAt, KilledAt: c.KilledAt, Home: c.Home, LastAnswer: head(c.LastAnswer)}
+	switch c.State {
+	case registry.StateIdle:
+		d.IdleSeconds = max(0, time.Now().UnixMilli()-max(c.BornAt, c.LastAnswerAt, c.LastErrorAt)) / 1000
+	case registry.StateBusy, registry.StateWaiting:
+		d.TurnStartedAt = c.LastPromptAt
 	}
-	d := statusData{addr, c.ChatID, c.SessionID, c.Engine, c.DisplayName(), c.State, c.Model, c.Effort, c.Directory, c.TranscriptPath, c.PromptCount, prompt, c.LastAnswerAt, c.BornAt, c.EndedAt, c.EndReason, c.Hosting, c.Terminal, c.WaitingFor, c.LastError, c.LastErrorAt, c.KillAt, "", ""}
+	if !c.Pending() {
+		f, err := transcript.FactsOf(c)
+		switch {
+		case err == nil:
+			d.ContextTokens, d.ContextWindow = f.ContextTokens, f.ContextWindow
+			if f.ContextWindow > 0 {
+				d.ContextPct = f.ContextTokens * 100 / f.ContextWindow
+			}
+		case !errors.Is(err, transcript.ErrNotFound):
+			d.ContextError = err.Error()
+		}
+	}
 	lines := []string{
 		"address: " + d.Address,
 		"chat id: " + d.ChatID,
@@ -239,6 +288,14 @@ func statusResult(ctx context.Context, reg *registry.Registry, c registry.Chat) 
 		"hosting: " + dash(d.Hosting),
 		"terminal: " + dash(d.Terminal),
 	}
+	switch {
+	case d.ContextError != "":
+		lines = append(lines, "context: unreadable: "+d.ContextError)
+	case d.ContextWindow > 0:
+		lines = append(lines, fmt.Sprintf("context: %d of %d tokens (%d%%)", d.ContextTokens, d.ContextWindow, d.ContextPct))
+	case d.ContextTokens > 0:
+		lines = append(lines, fmt.Sprintf("context: %d tokens", d.ContextTokens))
+	}
 	if d.WaitingFor != "" {
 		lines = append(lines, "waiting for: "+d.WaitingFor)
 	}
@@ -252,6 +309,15 @@ func statusResult(ctx context.Context, reg *registry.Registry, c registry.Chat) 
 		lines = append(lines, "ended: "+when(d.EndedAt)+" ("+dash(d.EndReason)+")")
 	}
 	return Result{Text: strings.Join(lines, "\n"), Data: d}, nil
+}
+
+// head is the first lastPromptShown bytes of a prompt or answer, cut on a
+// character boundary.
+func head(text string) string {
+	if len(text) <= lastPromptShown {
+		return text
+	}
+	return strings.ToValidUTF8(text[:lastPromptShown], "")
 }
 
 func last(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
@@ -279,8 +345,8 @@ func name(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 		return Result{}, err
 	}
 	newName := registry.CleanName(a.Name)
-	if newName == "" || strings.Contains(newName, "#") || newName != strings.TrimSpace(a.Name) {
-		return Result{}, fmt.Errorf("name: %q is not a name (no '#', ':' or line breaks, not empty)", a.Name)
+	if newName == "" || address.IsSelf(newName) || strings.Contains(newName, "#") || newName != strings.TrimSpace(a.Name) {
+		return Result{}, fmt.Errorf("name: %q is not a name (no '#', ':' or line breaks, not empty, not self or me)", a.Name)
 	}
 	var c registry.Chat
 	switch {

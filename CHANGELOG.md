@@ -9,5 +9,10 @@ Every release of crosschat. Versions follow [semantic versioning](https://semver
 - One record of every Claude Code, Codex and OpenCode chat on the machine: engine, session id, folder, name, state, last prompt and last answer, read with `crosschat ls`, `status` and `last`.
 - Messages between chats of different engines with no terminal multiplexer: `call` delivers the text to the receiving chat, which starts a turn on its own, and `wait` returns its answer.
 - The tools `ls`, `status`, `last`, `call`, `whoami` and `name`, as an MCP server for Claude Code and Codex and as native tools for OpenCode.
+- Chats open, reload, show, move between spaces, take keys and close in tmux or in [Herdr](https://herdr.dev), a crosschat window being a tmux window or a Herdr tab. `--terminal auto` takes the terminal the caller runs in, else a running Herdr, else tmux, else none; a Herdr that is named, or runs and cannot be used, is an error, never another terminal.
+- Chats open before crosschat was installed are listed with their last prompt and answer, and `join CHAT` or `join --all` brings crosschat into them: a Claude Code chat loads it in its running session, by itself when a message waits; a Codex or OpenCode chat restarts in its pane on the same session, only when asked.
+- A message that is an engine's own command (`/compact`) is typed into the receiving chat's input once it is idle and the input is empty.
+- `ask --progress` shows what the chat does while it works, `ask --json` its tools and trace; `new --wait S` returns the first answer.
+- `reload` takes `--then` more than once and `--hide`; a killed chat leaves `ls` (`ls --killed` lists it, `unkill` brings it back); `self` and a terminal name a chat; a session closed before crosschat was installed opens by its id.
 - `crosschat doctor`, one health line per check.
 - No daemon, no listening port and no network use: every crosschat process is a child of an engine process and exits with it.

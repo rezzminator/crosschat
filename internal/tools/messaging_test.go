@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -187,6 +188,53 @@ func TestAskOutcomes(t *testing.T) {
 	}
 }
 
+// ask tells what the chat did for this answer: its tool calls and entries from
+// the question on, each handed to the progress reader as it comes.
+func TestAskFactsAndProgress(t *testing.T) {
+	reg, chats := fleet(t)
+	alpha := chats["alpha"]
+	path := filepath.Join(t.TempDir(), "rollout-2026-01-02T03-04-05-bbbbbbbb-1111-2222-3333-444444444444.jsonl")
+	add := func(lines ...string) {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer f.Close()
+		for _, l := range lines {
+			if _, err := f.WriteString(l + "\n"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	said := func(role, kind, text string) string {
+		return `{"type":"response_item","timestamp":"2026-01-02T03:04:08Z","payload":{"type":"message","role":"` + role + `","content":[{"type":"` + kind + `","text":"` + text + `"}]}}`
+	}
+	add(`{"type":"session_meta","payload":{"id":"s-beta","cwd":"/work/two","source":"cli"}}`, said("user", "input_text", "an earlier question"), said("assistant", "output_text", "an earlier answer"))
+	if _, err := reg.Record(context.Background(), registry.Event{Kind: registry.Refresh, Engine: "codex", SessionID: "s-beta", TranscriptPath: path}); err != nil {
+		t.Fatal(err)
+	}
+	receiver(t, reg, func([]registry.Message) {
+		add(said("user", "input_text", "how many"), `{"type":"response_item","timestamp":"2026-01-02T03:04:09Z","payload":{"type":"function_call","name":"shell","arguments":"{}"}}`, said("assistant", "output_text", "four"))
+		betaStop(reg, "four", "")
+	})
+	var seen []string
+	res, err := Run(WithProgress(context.Background(), func(line string) { seen = append(seen, line) }), reg, &alpha, "ask", json.RawMessage(`{"to":"beta","message":"how many","settle":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := res.Data.(askData)
+	want := []string{"U how many", "T shell|{}", "A four"}
+	if !slices.Equal(d.Trace, want) || !slices.Equal(seen, want) || d.Tools != 1 || d.Engine != "codex" || d.State != "idle" || d.WaitedSeconds <= 0 || d.WaitedSeconds > 60 || d.TraceError != "" {
+		t.Errorf("ask = %+v, progress %q; want %q in both, 1 tool, codex idle", d, seen, want)
+	}
+	raw, err := json.Marshal(d)
+	var flat map[string]any
+	if err := errors.Join(err, json.Unmarshal(raw, &flat)); err != nil || flat["answer"] != "four" || flat["tools"] != 1.0 || flat["to"] != "beta" {
+		t.Errorf("ask --json = %s, %v; want one flat object", raw, err)
+	}
+}
+
 // fakeOneshot puts a claude on PATH that keeps its stdin in the returned file
 // and answers "SAID".
 func fakeOneshot(t *testing.T) string {
@@ -269,6 +317,27 @@ func TestScheduleSetListRemove(t *testing.T) {
 	}
 	if _, err := run(t, reg, nil, "schedule", `{"action":"ls"}`); err != nil {
 		t.Fatal(err)
+	}
+	// ls tells when a schedule last fired and why that message still waits.
+	if _, err := reg.AddSchedule(ctx, registry.Schedule{ToChat: chats["gamma"].ChatID, Body: "often", NextAt: time.Now().Add(-time.Minute).UnixMilli(), EveryMS: 3_600_000}); err != nil {
+		t.Fatal(err)
+	}
+	if err := FireDue(ctx, reg); err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{"", "no way in"} {
+		if err := reg.NotePending(ctx, chats["gamma"].ChatID, reason); err != nil {
+			t.Fatal(err)
+		}
+		listed, err := run(t, reg, nil, "schedule", `{"action":"ls"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, r := range listed.Data.([]scheduleRow) {
+			if fired := r.Body == "often"; (r.LastAt != "") != fired || fired && r.LastError != reason {
+				t.Errorf("schedule %q last fired %q, error %q; want fired %v, error %q", r.Body, r.LastAt, r.LastError, fired, reason)
+			}
+		}
 	}
 	msgs, err := reg.Claim(ctx, chats["beta"].ChatID, registry.ByHook)
 	if err != nil || len(msgs) != 1 || msgs[0].Body != "overdue" || msgs[0].FromLabel != "schedule #3" {

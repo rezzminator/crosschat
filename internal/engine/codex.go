@@ -6,11 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -20,6 +20,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
+	"github.com/rezzminator/crosschat/internal/transcript"
 )
 
 // Codex is the Codex adapter: one thread at a time per process, named in
@@ -30,9 +31,6 @@ const (
 	// codexIndexTail is how much of the session index Refresh reads from its end.
 	codexIndexTail = 64 << 10
 )
-
-// codexSubmitPause is how long typed text rests before its Enter.
-const codexSubmitPause = time.Second
 
 // codexQueueTimeout bounds one `codex queue` run; tests shorten it.
 var codexQueueTimeout = 15 * time.Second
@@ -51,7 +49,8 @@ func (Codex) Home() string {
 }
 
 // Host is the nearest ancestor whose executable's base name is codex; with
-// none, the direct parent (the process that runs hooks and MCP children).
+// none, the direct parent (the process that runs hooks and MCP children). It
+// may be the shared app server (see SharedServer).
 func (Codex) Host(ancestors []proc.Process, _ string) (proc.Process, error) {
 	for _, p := range ancestors {
 		if len(p.Args) > 0 && filepath.Base(p.Args[0]) == "codex" {
@@ -67,29 +66,21 @@ func (Codex) Host(ancestors []proc.Process, _ string) (proc.Process, error) {
 	return ancestors[0], nil
 }
 
+// SharedServer reports whether host is Codex's background app server, which
+// runs the hooks and MCP children of every chat of its home whose screen was
+// started without --no-daemon: it is no one chat's process, and its
+// environment is that of the screen that started it first.
+func (Codex) SharedServer(host proc.Process) bool { return slices.Contains(host.Args, "app-server") }
+
 // CodexName is the thread_name of the last line of the session index in
 // home whose id is session, read from the last 64 KiB; "" when it has none.
 func CodexName(home, session string) (string, error) {
-	f, err := os.Open(filepath.Join(home, "session_index.jsonl"))
+	lines, err := transcript.TailLines(filepath.Join(home, "session_index.jsonl"), codexIndexTail)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil
 	}
 	if err != nil {
 		return "", fmt.Errorf("read codex session index: %w", err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return "", fmt.Errorf("read codex session index: %w", err)
-	}
-	offset := max(info.Size()-codexIndexTail, 0)
-	tail, err := io.ReadAll(io.NewSectionReader(f, offset, info.Size()-offset))
-	if err != nil {
-		return "", fmt.Errorf("read codex session index: %w", err)
-	}
-	lines := bytes.Split(tail, []byte("\n"))
-	if offset > 0 {
-		lines = lines[1:] // the first line is cut by the window
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		var line struct {
@@ -159,26 +150,12 @@ func (Codex) Refresh(ctx context.Context, c registry.Chat) (registry.Event, erro
 // tail, is turn_aborted rather than a task_started or task_complete, and when
 // it was written in Unix ms (0 when the line carries no timestamp).
 func codexTurnAborted(path string) (bool, int64, error) {
-	f, err := os.Open(path)
+	lines, err := transcript.TailLines(path, codexIndexTail)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, 0, nil
 	}
 	if err != nil {
 		return false, 0, fmt.Errorf("read codex rollout: %w", err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return false, 0, fmt.Errorf("read codex rollout: %w", err)
-	}
-	offset := max(info.Size()-codexIndexTail, 0)
-	tail, err := io.ReadAll(io.NewSectionReader(f, offset, info.Size()-offset))
-	if err != nil {
-		return false, 0, fmt.Errorf("read codex rollout: %w", err)
-	}
-	lines := bytes.Split(tail, []byte("\n"))
-	if offset > 0 {
-		lines = lines[1:]
 	}
 	for i := len(lines) - 1; i >= 0; i-- {
 		var line struct {
@@ -236,34 +213,14 @@ func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
 	return nil
 }
 
-// codexType types text into the chat's pane as one prompt: a line break is
-// Ctrl+J (a newline in Codex's composer; Enter would submit), then Enter.
+// codexType types text into the chat's pane as one prompt.
 func codexType(ctx context.Context, c registry.Chat, text string) error {
-	backend, err := terminal.For(terminal.Ref(c.Terminal))
+	ref := terminal.Ref(c.Terminal)
+	backend, err := terminal.For(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	if err == nil {
+		err = backend.Prompt(ctx, ref, text)
+	}
 	if err != nil {
-		return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
-	}
-	for i, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
-		if i > 0 {
-			if err := backend.Keys(ctx, terminal.Ref(c.Terminal), []string{"C-j"}, false, 0); err != nil {
-				return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
-			}
-		}
-		if line == "" {
-			continue
-		}
-		if err := backend.Keys(ctx, terminal.Ref(c.Terminal), []string{line}, true, 0); err != nil {
-			return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
-		}
-	}
-	// Enter right behind typed text reads as part of a paste (run live) and
-	// adds a line break instead of submitting.
-	select {
-	case <-time.After(codexSubmitPause):
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	if err := backend.Keys(ctx, terminal.Ref(c.Terminal), []string{"Enter"}, false, 0); err != nil {
 		return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
 	}
 	return nil
@@ -289,7 +246,10 @@ func (Codex) Caller(ctx context.Context, reg *registry.Registry, host proc.Proce
 	if err != nil {
 		return nil, fmt.Errorf("codex caller: %w", err)
 	}
-	e := registry.Event{Kind: registry.Refresh, Engine: "codex", SessionID: thread, Home: home, HostPID: host.PID, HostStart: host.Start}
+	e := registry.Event{Kind: registry.Refresh, Engine: "codex", SessionID: thread, Home: home}
+	if !(Codex{}).SharedServer(host) {
+		e.HostPID, e.HostStart = host.PID, host.Start
+	}
 	if name != "" {
 		e.Name, e.NameSource = name, "engine"
 	}
@@ -341,14 +301,24 @@ func codexDir(c registry.Chat, s launch.Spec) []string {
 	return []string{"-C", dir}
 }
 
+// codexScreen is codexArgv for a screen: with --no-daemon, so the chat's
+// hooks and MCP child run under its own process, in its own pane. Codex
+// refuses the flag beside --remote and given twice.
+func codexScreen(s launch.Spec, own []string, c registry.Chat, text string) []string {
+	if !slices.ContainsFunc(s.Args, func(a string) bool { return a == "--no-daemon" || a == "--remote" || strings.HasPrefix(a, "--remote=") }) {
+		own = append(own, "--no-daemon")
+	}
+	return codexArgv(s, own, c, text)
+}
+
 // Interactive is `codex [-C DIR]` for a pending chat, whose thread id arrives
 // with its first hook (rule 8), else `codex resume {thread}`; the prompt
 // opens the first turn.
 func (Codex) Interactive(c registry.Chat, s launch.Spec, prompt string) (terminal.Command, error) {
 	if c.Pending() {
-		return terminal.Command{Argv: codexArgv(s, codexDir(c, s), c, prompt)}, nil
+		return terminal.Command{Argv: codexScreen(s, codexDir(c, s), c, prompt)}, nil
 	}
-	return terminal.Command{Argv: codexArgv(s, []string{"resume", c.SessionID}, c, prompt)}, nil
+	return terminal.Command{Argv: codexScreen(s, []string{"resume", c.SessionID}, c, prompt)}, nil
 }
 
 // codexExec is the flags every headless run carries: the JSON event stream,
@@ -425,7 +395,7 @@ func (Codex) Fork(from, c registry.Chat, s launch.Spec, headless bool, prompt st
 		return terminal.Command{}, &ErrNoRoute{Engine: "codex", What: "fork " + from.ChatID, Why: "it has no thread yet"}
 	}
 	if !headless {
-		return terminal.Command{Argv: codexArgv(s, []string{"fork", from.SessionID}, c, prompt)}, nil
+		return terminal.Command{Argv: codexScreen(s, []string{"fork", from.SessionID}, c, prompt)}, nil
 	}
 	if prompt == "" {
 		return terminal.Command{}, errors.New("codex fork: a headless fork needs a prompt")
@@ -506,4 +476,11 @@ func (Codex) Rename(ctx context.Context, c registry.Chat, name string) error {
 		return fmt.Errorf("codex rename of chat %s: %w", c.ChatID, err)
 	}
 	return nil
+}
+
+// Input is Codex's composer, from its "›": between two rules, or in an older
+// Codex between two blank lines.
+func (Codex) Input(screen string) (string, bool) {
+	edge := func(line string) bool { return strings.TrimSpace(line) == "" || strings.HasPrefix(line, "───") }
+	return boxed(screen, "›", edge, edge)
 }

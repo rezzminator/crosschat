@@ -3,6 +3,9 @@
 // chat, wake a chat with text, and name the chat a tool call came from.
 //
 //   - Engine, For, Home: this file; For is the only lookup.
+//   - adopt.go: Adopter, the chat of a process no hook reported, per engine.
+//   - capability.go: what an engine may add: Launcher, Interrupter, Renamer and the rest.
+//   - input.go: InputFree, whether text typed into a chat's screen is a prompt of its own.
 //   - claude.go: Claude Code (sessions files, the messaging socket).
 //   - codex.go: Codex (session_index.jsonl names, `codex queue`).
 //   - opencode.go: OpenCode (the plugin's lines; Wake always fails, the waker injects).
@@ -42,6 +45,12 @@ type SessionLister interface {
 // host's command line, "" when the host resumes none.
 type Resumer interface {
 	Resumed(host proc.Process) string
+}
+
+// ServerSharer is an engine some of whose chats run their hooks and MCP
+// children under one background server: such a host is no chat's own process.
+type ServerSharer interface {
+	SharedServer(host proc.Process) bool
 }
 
 // ErrNotBuilt marks an engine adapter whose part is not built yet.

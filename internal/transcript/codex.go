@@ -36,13 +36,18 @@ func threadOf(path string) string {
 	return strings.TrimSuffix(filepath.Base(path), ".jsonl")
 }
 
+// path is c's recorded transcript, else the one its home holds.
+func (codexReader) path(c registry.Chat) (string, error) {
+	if statFile(c.TranscriptPath) == nil {
+		return c.TranscriptPath, nil
+	}
+	return (codexReader{}).Locate(c.Home, c.SessionID)
+}
+
 func (codexReader) Open(c registry.Chat) (Source, error) {
-	path := c.TranscriptPath
-	if statFile(path) != nil {
-		var err error
-		if path, err = (codexReader{}).Locate(c.Home, c.SessionID); err != nil {
-			return nil, err
-		}
+	path, err := (codexReader{}).path(c)
+	if err != nil {
+		return nil, err
 	}
 	return &fileSource{path: path, parse: codexEntries}, nil
 }
@@ -72,32 +77,48 @@ func (codexReader) Locate(home, sessionID string) (string, error) {
 
 // rolloutFromState is the rollout path state_5.sqlite holds for the exact thread id, when the file exists.
 func rolloutFromState(home, thread string) (string, error) {
-	db := filepath.Join(home, "state_5.sqlite")
-	if _, err := os.Stat(db); err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", nil
-		}
-		return "", fmt.Errorf("stat %s: %w", db, err)
+	rows, done, err := codexState(home, `SELECT rollout_path FROM threads WHERE id = ?`, thread)
+	if err != nil || rows == nil {
+		return "", err
 	}
-	conn, err := sql.Open("sqlite", "file:"+db+"?mode=ro&_pragma=busy_timeout(2000)")
-	if err != nil {
-		return "", fmt.Errorf("open %s: %w", db, err)
-	}
-	defer conn.Close()
+	defer done()
 	var path string
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	err = conn.QueryRowContext(ctx, `SELECT rollout_path FROM threads WHERE id = ?`, thread).Scan(&path)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", nil
+	if rows.Next() {
+		if err := rows.Scan(&path); err != nil {
+			return "", fmt.Errorf("read the threads of %s: %w", home, err)
+		}
 	}
-	if err != nil {
-		return "", fmt.Errorf("read %s: %w", db, err)
+	if err := rows.Err(); err != nil {
+		return "", fmt.Errorf("read the threads of %s: %w", home, err)
 	}
-	if statFile(path) != nil {
+	if path == "" || statFile(path) != nil {
 		return "", nil
 	}
 	return path, nil
+}
+
+// codexState runs query on home's state_5.sqlite, read-only; nil rows when
+// home has none. The caller calls done once it read the rows.
+func codexState(home, query string, args ...any) (rows *sql.Rows, done func(), err error) {
+	db := filepath.Join(home, "state_5.sqlite")
+	if _, err := os.Stat(db); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil, nil
+		}
+		return nil, nil, fmt.Errorf("stat %s: %w", db, err)
+	}
+	conn, err := sql.Open("sqlite", "file:"+db+"?mode=ro&_pragma=busy_timeout(2000)")
+	if err != nil {
+		return nil, nil, fmt.Errorf("open %s: %w", db, err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	rows, err = conn.QueryContext(ctx, query, args...)
+	if err != nil {
+		cancel()
+		conn.Close()
+		return nil, nil, fmt.Errorf("read %s: %w", db, err)
+	}
+	return rows, func() { rows.Close(); cancel(); conn.Close() }, nil
 }
 
 func (codexReader) Find(home, excerpt string) ([]Hit, error) {

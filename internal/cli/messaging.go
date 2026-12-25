@@ -13,6 +13,7 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/tools"
 	"github.com/rezzminator/crosschat/internal/watch"
 )
 
@@ -103,10 +104,19 @@ func runCall(ctx context.Context, e env, c command) int {
 	})
 }
 
+// progressTo prints what an awaited chat does meanwhile on stderr, stdout
+// keeping the answer alone.
+func progressTo(ctx context.Context, e env) context.Context {
+	return tools.WithProgress(ctx, func(line string) { fmt.Fprintln(e.stderr, line) })
+}
+
 func runAsk(ctx context.Context, e env, c command) int {
 	args := map[string]any{"to": c.positional[0], "message": c.positional[1], "now": c.has("now")}
 	if !secondsFlags(e, c, "ask", args, "timeout", "settle") {
 		return exitUsage
+	}
+	if c.has("progress") {
+		ctx = progressTo(ctx, e)
 	}
 	return withRegistry(ctx, e, func(reg *registry.Registry) int {
 		caller, err := detectCaller(ctx, reg)

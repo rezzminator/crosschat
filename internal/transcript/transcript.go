@@ -5,6 +5,7 @@
 //   - Condensed, Render, Truncate, ExcerptNeedles: this file, the text side.
 //   - jsonl.go: the file source and the searches Claude Code and Codex share.
 //   - claude.go, codex.go, opencode.go: one Reader per engine.
+//   - facts.go: Facts, what a transcript says about the run; TailLines; the Codex and OpenCode store lookups.
 //   - follow.go: Follow, the stream loop with its grep -C window.
 package transcript
 
@@ -66,6 +67,8 @@ type Reader interface {
 	// first. Hits and an error come together when some of the store could not
 	// be read: an error is never "no match".
 	Find(home, excerpt string) ([]Hit, error)
+	// Facts reads what c's transcript says about the run.
+	Facts(c registry.Chat) (Facts, error)
 }
 
 // ErrNotFound marks a transcript the engine home does not hold, as against one

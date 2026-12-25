@@ -16,6 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/proc"
@@ -98,16 +99,19 @@ func dispatch(model, verb mcp.ToolHandler) mcp.ToolHandler {
 func handler(reg *registry.Registry, eng engine.Engine, host *proc.Process, hostErr error, name string) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		args := req.Params.Arguments
+		who := func(ctx context.Context, reg *registry.Registry) (*registry.Chat, error) {
+			return callerOf(ctx, reg, eng, host, hostErr, req.Params.GetMeta(), args)
+		}
 		var caller *registry.Chat
 		if tools.NeedsCaller(name, args) {
-			c, err := callerOf(ctx, reg, eng, host, hostErr, req.Params.GetMeta(), args)
+			c, err := who(ctx, reg)
 			if err != nil {
 				jsonlog.Error("mcp", "caller unknown", "engine", engineName(eng), "tool", name, "error", err.Error())
 				return failed(err), nil
 			}
 			caller = c
 		}
-		res, err := tools.Run(ctx, reg, caller, name, args)
+		res, err := tools.Run(address.WithSelf(ctx, who), reg, caller, name, args)
 		if err != nil {
 			jsonlog.Error("mcp", "tool failed", "engine", engineName(eng), "tool", name, "error", err.Error())
 			return failed(err), nil

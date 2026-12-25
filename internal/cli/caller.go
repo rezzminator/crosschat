@@ -6,6 +6,7 @@ import (
 	"os"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/adopt"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 )
@@ -43,7 +44,20 @@ func callerOf(ctx context.Context, reg *registry.Registry, c command, required b
 	return chat, nil
 }
 
+// detectCaller is the recorded chat this process runs inside; after a miss it
+// looks once more with the chats no hook reported brought in.
 func detectCaller(ctx context.Context, reg *registry.Registry) (*registry.Chat, error) {
+	chat, err := recordedCaller(ctx, reg)
+	if chat != nil || err != nil {
+		return chat, err
+	}
+	if _, err := adopt.Scan(ctx, reg); err != nil {
+		return nil, fmt.Errorf("find the calling chat: %w", err)
+	}
+	return recordedCaller(ctx, reg)
+}
+
+func recordedCaller(ctx context.Context, reg *registry.Registry) (*registry.Chat, error) {
 	if s := os.Getenv("CROSSCHAT_SESSION"); s != "" {
 		return oneSession(ctx, reg, "", s)
 	}

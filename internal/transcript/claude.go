@@ -13,13 +13,18 @@ import (
 // claudeReader reads Claude Code's {home}/projects/{folder}/{session}.jsonl.
 type claudeReader struct{}
 
+// path is c's recorded transcript, else the one its home holds.
+func (claudeReader) path(c registry.Chat) (string, error) {
+	if statFile(c.TranscriptPath) == nil {
+		return c.TranscriptPath, nil
+	}
+	return (claudeReader{}).Locate(c.Home, c.SessionID)
+}
+
 func (claudeReader) Open(c registry.Chat) (Source, error) {
-	path := c.TranscriptPath
-	if statFile(path) != nil {
-		var err error
-		if path, err = (claudeReader{}).Locate(c.Home, c.SessionID); err != nil {
-			return nil, err
-		}
+	path, err := (claudeReader{}).path(c)
+	if err != nil {
+		return nil, err
 	}
 	return &fileSource{path: path, parse: claudeEntries}, nil
 }

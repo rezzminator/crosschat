@@ -3,7 +3,6 @@ package capture
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/proc"
@@ -11,10 +10,6 @@ import (
 )
 
 func init() { RegisterLine("opencode", opencodeLine) }
-
-// placeholderTitle starts the title OpenCode gives a session before it
-// names it.
-const placeholderTitle = "New session - "
 
 // opencodeLineInput is one line the OpenCode plugin writes to `crosschat watch`.
 type opencodeLineInput struct {
@@ -47,14 +42,14 @@ func opencodeLine(line []byte, host proc.Process) (registry.Event, bool, error) 
 	switch in.Op {
 	case "start":
 		e.Kind, e.Source, e.Directory, e.ChatID = registry.Start, "startup", in.Directory, in.Chat
-		e.Name, e.NameSource = opencodeName(in.Title)
+		e.Name, e.NameSource = engine.OpenCodeTitle(in.Title)
 	case "prompt":
 		e.Kind, e.Prompt, e.Model, e.ChatID = registry.Prompt, in.Text, in.Model, in.Chat
 	case "stop":
 		e.Kind, e.Answer = registry.Stop, in.Answer
 	case "title":
 		e.Kind = registry.Refresh
-		e.Name, e.NameSource = opencodeName(in.Title)
+		e.Name, e.NameSource = engine.OpenCodeTitle(in.Title)
 	case "waiting":
 		e.Kind, e.State, e.WaitingFor = registry.Refresh, registry.StateBusy, ""
 		if in.For != "" {
@@ -66,16 +61,4 @@ func opencodeLine(line []byte, host proc.Process) (registry.Event, bool, error) 
 		return registry.Event{}, false, fmt.Errorf("opencode line %q is not captured", in.Op)
 	}
 	return e, true, nil
-}
-
-// opencodeName is a session title as a name: source auto while OpenCode's
-// placeholder title holds, else engine; no title is no name.
-func opencodeName(title string) (name, source string) {
-	switch {
-	case title == "":
-		return "", ""
-	case strings.HasPrefix(title, placeholderTitle):
-		return title, "auto"
-	}
-	return title, "engine"
 }

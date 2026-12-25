@@ -1,22 +1,16 @@
 package capture
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
-	"io"
-	"os"
 
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/transcript"
 )
 
 func init() { hookMappers["codex"] = codexHook }
-
-// codexMetaLimit bounds the first transcript line read: the session_meta line
-// carries the base instructions.
-const codexMetaLimit = 4 << 20
 
 // codexHookInput is the part of Codex's hook stdin crosschat reads.
 type codexHookInput struct {
@@ -31,30 +25,11 @@ type codexHookInput struct {
 	LastAssistantMessage string `json:"last_assistant_message"`
 }
 
-// codexSubagent reports whether the transcript's first line is a session_meta
-// whose payload.source is a JSON object (a sub-agent thread). A transcript
-// that cannot be read is not a sub-agent: a failure to look records the event.
+// codexSubagent reports whether the transcript is a sub-agent thread's. A
+// transcript that cannot be read is not: a failure to look records the event.
 func codexSubagent(path string) bool {
-	f, err := os.Open(path)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	line, err := bufio.NewReader(io.LimitReader(f, codexMetaLimit)).ReadBytes('\n')
-	if err != nil && err != io.EOF {
-		return false
-	}
-	var meta struct {
-		Type    string `json:"type"`
-		Payload struct {
-			Source json.RawMessage `json:"source"`
-		} `json:"payload"`
-	}
-	if json.Unmarshal(line, &meta) != nil || meta.Type != "session_meta" {
-		return false
-	}
-	src := meta.Payload.Source
-	return len(src) > 0 && src[0] == '{'
+	meta, err := transcript.ReadCodexMeta(path)
+	return err == nil && meta.SubAgent
 }
 
 // codexHook maps SessionStart, UserPromptSubmit, Stop, PermissionRequest (the
@@ -93,6 +68,8 @@ func codexHook(input []byte, ancestors []proc.Process) (HookInput, error) {
 	if err != nil {
 		return HookInput{}, err
 	}
-	e.HostPID, e.HostStart = host.PID, host.Start
+	if !codex.SharedServer(host) { // else adopt.Scan finds the screen's own process
+		e.HostPID, e.HostStart = host.PID, host.Start
+	}
 	return HookInput{Event: e, HookEvent: in.HookEventName, Record: true}, nil
 }

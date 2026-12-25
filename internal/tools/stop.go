@@ -10,8 +10,10 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // Waits of the stop door: the finisher's clean stop and end's hard one.
@@ -24,12 +26,12 @@ const (
 type stopData struct {
 	Address string `json:"address"`
 	ChatID  string `json:"chat_id"`
-	Outcome string `json:"outcome"` // pending | stopped | cleared | none
+	Outcome string `json:"outcome"` // pending | stopped | hidden | cleared | restored | none
 }
 
 // kill is `kill`: a pending kill the finisher carries out when the chat's
 // turn ends (at once with now); a headless chat with no turn running ends
-// here.
+// here, and one that had ended is only hidden from ls.
 func kill(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
 	var a struct {
 		Chat string `json:"chat"`
@@ -62,7 +64,12 @@ func exitChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat
 
 func requestKill(ctx context.Context, reg *registry.Registry, c registry.Chat, now bool) (Result, error) {
 	if !c.Running() {
-		return Result{}, fmt.Errorf("kill: chat %s: %w", c.ChatID, ErrNotRunning)
+		at := time.Now().UnixMilli()
+		c, err := reg.Set(ctx, c.ChatID, registry.Patch{KilledAt: &at})
+		if err != nil {
+			return Result{}, err
+		}
+		return stopResult(ctx, reg, c, "hidden", "%q (%s) had ended; ls lists it no more, unkill brings it back")
 	}
 	if c.Hosting == registry.HostingHeadless && !runnerLive(c) {
 		c, err := stopChat(ctx, reg, c, "killed", killGrace)
@@ -89,7 +96,7 @@ func requestKill(ctx context.Context, reg *registry.Registry, c registry.Chat, n
 	return stopResult(ctx, reg, c, "pending", "kill pending: %q (%s) stops when its turn ends; unkill cancels it")
 }
 
-// unkill is `unkill`: clears a pending kill.
+// unkill is `unkill`: clears a pending kill, or lists a killed chat again.
 func unkill(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
 	c, err := chatArgument(ctx, reg, "unkill", args)
 	if err != nil {
@@ -98,6 +105,13 @@ func unkill(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args 
 	claimed, ok, err := reg.ClaimKill(ctx, c.ChatID)
 	if err != nil {
 		return Result{}, err
+	}
+	if !ok && c.KilledAt != 0 {
+		shown := int64(0)
+		if c, err = reg.Set(ctx, c.ChatID, registry.Patch{KilledAt: &shown}); err != nil {
+			return Result{}, err
+		}
+		return stopResult(ctx, reg, c, "restored", "%q (%s) is listed again; open resumes it")
 	}
 	if !ok {
 		return stopResult(ctx, reg, c, "none", "%q (%s) had no pending kill")
@@ -150,6 +164,21 @@ func stopChat(ctx context.Context, reg *registry.Registry, c registry.Chat, reas
 	if shared {
 		return reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: reason})
 	}
+	// The pane is proven to be the chat's while its process still runs to prove
+	// it by; a pane that cannot be proven is left open.
+	// shortcut: Origin "created" stands for "crosschat spawned its terminal";
+	// an outside chat crosschat later opened in a window keeps that window.
+	ours := false
+	if c.Origin == "created" && c.Hosting == registry.HostingPane && c.Terminal != "" {
+		b, ref, err := paneOf(c)
+		if err == nil {
+			ours, err = b.Alive(ctx, ref)
+		}
+		if err != nil {
+			ours = false
+			jsonlog.Error("tools", "terminal left open: cannot tell whether it holds the chat", "chat", c.ChatID, "terminal", c.Terminal, "error", err.Error())
+		}
+	}
 	if pid != 0 && proc.Alive(pid, start) {
 		stopped := false
 		if reason == "killed" && c.Hosting != registry.HostingHeadless {
@@ -174,14 +203,23 @@ func stopChat(ctx context.Context, reg *registry.Registry, c registry.Chat, reas
 			proc.WaitGone(ctx, pid, start, grace)
 		}
 	}
-	// shortcut: Origin "created" stands for "crosschat spawned its terminal";
-	// an outside chat crosschat later opened in a window keeps that window.
-	if c.Origin == "created" && c.Hosting == registry.HostingPane && c.Terminal != "" {
-		if b, ref, err := paneOf(c); err == nil && b.Alive(ctx, ref) {
-			if err := b.Close(ctx, ref); err != nil {
-				return c, fmt.Errorf("stop chat %s: close its terminal: %w", c.ChatID, err)
-			}
+	if ours {
+		if err := closePane(ctx, terminal.Ref(c.Terminal)); err != nil {
+			return c, fmt.Errorf("stop chat %s: close its terminal: %w", c.ChatID, err)
 		}
 	}
 	return reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: reason})
+}
+
+// closePane closes the pane a stopped chat ran in, when it outlived the process.
+func closePane(ctx context.Context, ref terminal.Ref) error {
+	b, err := terminalFor(ref, proc.Process{})
+	if err != nil {
+		return err
+	}
+	alive, err := b.Alive(ctx, ref)
+	if err != nil || !alive {
+		return err
+	}
+	return b.Close(ctx, ref)
 }

@@ -306,15 +306,18 @@ func TestCodexLauncherCommandLines(t *testing.T) {
 		run  func() (terminal.Command, error)
 		want string
 	}{
-		{"new", func() (terminal.Command, error) { return c.Interactive(pending, launch.Spec{}, "") }, "codex -C /work/demo -m gpt-5.6-luna -c model_reasoning_effort=low"},
-		{"new in the spec's folder with args and a prompt", func() (terminal.Command, error) { return c.Interactive(pending, spec, "-hi") }, "/opt/codex -C /spec/dir -m gpt-5.6-luna -c model_reasoning_effort=low --add-dir /x -- -hi"},
-		{"resume", func() (terminal.Command, error) { return c.Interactive(resumed, spec, "") }, "/opt/codex resume " + thread + " --add-dir /x"},
-		{"resume with a prompt", func() (terminal.Command, error) { return c.Interactive(resumed, launch.Spec{}, "hi") }, "codex resume " + thread + " -- hi"},
+		{"new", func() (terminal.Command, error) { return c.Interactive(pending, launch.Spec{}, "") }, "codex -C /work/demo --no-daemon -m gpt-5.6-luna -c model_reasoning_effort=low"},
+		{"new in the spec's folder with args and a prompt", func() (terminal.Command, error) { return c.Interactive(pending, spec, "-hi") }, "/opt/codex -C /spec/dir --no-daemon -m gpt-5.6-luna -c model_reasoning_effort=low --add-dir /x -- -hi"},
+		{"resume on a remote server", func() (terminal.Command, error) {
+			return c.Interactive(resumed, launch.Spec{Args: []string{"--remote", "ws://x"}}, "")
+		}, "codex resume " + thread + " --remote ws://x"},
+		{"resume", func() (terminal.Command, error) { return c.Interactive(resumed, spec, "") }, "/opt/codex resume " + thread + " --no-daemon --add-dir /x"},
+		{"resume with a prompt", func() (terminal.Command, error) { return c.Interactive(resumed, launch.Spec{}, "hi") }, "codex resume " + thread + " --no-daemon -- hi"},
 		{"first turn", func() (terminal.Command, error) { return c.Turn(pending, spec, "do it") }, "/opt/codex exec --json --skip-git-repo-check -C /spec/dir -m gpt-5.6-luna -c model_reasoning_effort=low --add-dir /x -- do it"},
 		{"next turn", func() (terminal.Command, error) { return c.Turn(resumed, spec, "again") }, "/opt/codex exec resume " + thread + " --json --skip-git-repo-check --add-dir /x -- again"},
 		{"empty turn", func() (terminal.Command, error) { return c.Turn(resumed, spec, "") }, "error: codex turn: no text"},
-		{"fork", func() (terminal.Command, error) { return c.Fork(resumed, pending, spec, false, "") }, "/opt/codex fork " + thread + " -m gpt-5.6-luna -c model_reasoning_effort=low --add-dir /x"},
-		{"fork with a prompt", func() (terminal.Command, error) { return c.Fork(resumed, resumed, launch.Spec{}, false, "go") }, "codex fork " + thread + " -- go"},
+		{"fork", func() (terminal.Command, error) { return c.Fork(resumed, pending, spec, false, "") }, "/opt/codex fork " + thread + " --no-daemon -m gpt-5.6-luna -c model_reasoning_effort=low --add-dir /x"},
+		{"fork with a prompt", func() (terminal.Command, error) { return c.Fork(resumed, resumed, launch.Spec{}, false, "go") }, "codex fork " + thread + " --no-daemon -- go"},
 		{"headless fork", func() (terminal.Command, error) { return c.Fork(resumed, resumed, launch.Spec{}, true, "go") }, "codex exec fork " + thread + " --json --skip-git-repo-check -- go"},
 		{"headless fork without a prompt", func() (terminal.Command, error) { return c.Fork(resumed, resumed, launch.Spec{}, true, "") }, "error: codex fork: a headless fork needs a prompt"},
 		{"fork of a pending chat", func() (terminal.Command, error) { return c.Fork(pending, pending, spec, false, "") }, "error: codex cannot fork " + id + ": it has no thread yet"},

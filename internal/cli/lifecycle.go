@@ -19,8 +19,8 @@ import (
 func lifecycleVerbs() []verb {
 	js := map[string]bool{"json": false}
 	return []verb{
-		{"new", "[--engine claude|codex|opencode] [--name N] [--directory D] [--model M] [--effort E] [--home H] [--terminal auto|tmux|none] [--space S] [--prompt-file F] [--attach] [--env K=V]... [--bin PATH] [--json] [PROMPT] [-- ENGINE_ARGS...]",
-			map[string]bool{"engine": true, "name": true, "directory": true, "model": true, "effort": true, "home": true, "terminal": true, "space": true, "prompt-file": true, "attach": false, "env": true, "bin": true, "json": false}, -1, runNew},
+		{"new", "[--engine claude|codex|opencode] [--name N] [--directory D] [--model M] [--effort E] [--home H] [--terminal auto|tmux|herdr|none] [--space S] [--prompt-file F] [--attach] [--wait S [--settle S] [--progress]] [--env K=V]... [--bin PATH] [--json] [PROMPT] [-- ENGINE_ARGS...]",
+			map[string]bool{"engine": true, "name": true, "directory": true, "model": true, "effort": true, "home": true, "terminal": true, "space": true, "prompt-file": true, "attach": false, "wait": true, "settle": true, "progress": false, "env": true, "bin": true, "json": false}, -1, runNew},
 		{"open", "CHAT [--json]", js, 1, runOpen("open")},
 		{"switch", "CHAT [--json]", js, 1, runOpen("switch")},
 		{"capture", "CHAT [--tail N] [--json]", map[string]bool{"tail": true, "json": false}, 1, runCapture},
@@ -29,13 +29,14 @@ func lifecycleVerbs() []verb {
 		{"unkill", "CHAT [--json]", js, 1, chatTool("unkill")},
 		{"end", "CHAT [--json]", js, 1, chatTool("end")},
 		{"exit", "[--json]", js, 0, runExit},
-		{"reload", "[--chat CHAT] [--model M] [--effort E] [--home H] [--env K=V]... [--new] [--then PROMPT] [--force] [--json] [-- ENGINE_ARGS...]",
-			map[string]bool{"chat": true, "model": true, "effort": true, "home": true, "env": true, "new": false, "then": true, "force": false, "json": false}, -1, runReload},
-		{"branch", "[--chat CHAT] [--name N] [--directory D] [--terminal auto|tmux|none] [--space S] [--home H] [--json] [PROMPT]",
+		{"reload", "[--chat CHAT] [--model M] [--effort E] [--home H] [--env K=V]... [--new [--hide]] [--then PROMPT]... [--force] [--json] [-- ENGINE_ARGS...]",
+			map[string]bool{"chat": true, "model": true, "effort": true, "home": true, "env": true, "new": false, "hide": false, "then": true, "force": false, "json": false}, -1, runReload},
+		{"branch", "[--chat CHAT] [--name N] [--directory D] [--terminal auto|tmux|herdr|none] [--space S] [--home H] [--json] [PROMPT]",
 			map[string]bool{"chat": true, "name": true, "directory": true, "terminal": true, "space": true, "home": true, "json": false}, -1, runBranch},
+		{"join", "CHAT|--all [--json]", map[string]bool{"all": false, "json": false}, -1, runJoin},
 		{"space", "[NAME] [--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, -1, runSpace},
 		{"resolve", "ADDRESS [--json]", js, 1, chatTool("resolve")},
-		{"work", "turn|finish|reload --chat ID [--now] [--force] [--new ID] [--then TEXT] | schedule", map[string]bool{"chat": true, "now": false, "force": false, "new": true, "then": true}, 1, runWork},
+		{"work", "turn|finish|reload|join --chat ID [--now] [--force] [--new ID] [--hide] [--then TEXT]... | schedule", map[string]bool{"chat": true, "now": false, "force": false, "new": true, "hide": false, "then": true}, 1, runWork},
 	}
 }
 
@@ -105,6 +106,15 @@ func runNew(ctx context.Context, e env, c command) int {
 	}
 	if c.rest != nil {
 		args["args"] = c.rest
+	}
+	if !secondsFlags(e, c, "new", args, "wait", "settle") {
+		return exitUsage
+	}
+	if c.has("progress") {
+		if !c.has("wait") {
+			return usageError(e, "new", "--progress needs --wait")
+		}
+		ctx = progressTo(ctx, e)
 	}
 	attach := c.has("attach") && onTerminal(e)
 	args["attach"] = attach
@@ -261,11 +271,8 @@ func runReload(ctx context.Context, e env, c command) int {
 	if len(beforeRest(c)) != 0 {
 		return usageError(e, "reload", "takes no arguments before --; engine arguments follow --")
 	}
-	if len(c.multi["then"]) > 1 {
-		return usageError(e, "reload", "--then is given once")
-	}
-	args := map[string]any{"new": c.has("new"), "force": c.has("force")}
-	copyFlags(c, args, "model", "effort", "home", "then")
+	args := map[string]any{"new": c.has("new"), "hide": c.has("hide"), "force": c.has("force"), "then": c.multi["then"]}
+	copyFlags(c, args, "model", "effort", "home")
 	env, err := envFlags(c)
 	if err != nil {
 		return usageError(e, "reload", "%v", err)
@@ -291,6 +298,17 @@ func runBranch(ctx context.Context, e env, c command) int {
 	return onCaller(ctx, e, c, "branch", args)
 }
 
+func runJoin(ctx context.Context, e env, c command) int {
+	args := map[string]any{"all": c.has("all")}
+	if len(c.positional) > 1 {
+		return usageError(e, "join", "takes one CHAT, got %d", len(c.positional))
+	}
+	if len(c.positional) == 1 {
+		args["chat"] = c.positional[0]
+	}
+	return withRegistry(ctx, e, func(reg *registry.Registry) int { return printTool(ctx, e, c, reg, nil, "join", args) })
+}
+
 func runSpace(ctx context.Context, e env, c command) int {
 	if len(c.positional) > 1 {
 		return usageError(e, "space", "takes at most one NAME, got %d", len(c.positional))
@@ -302,7 +320,7 @@ func runSpace(ctx context.Context, e env, c command) int {
 	return onCaller(ctx, e, c, "space", args)
 }
 
-// runWork is `work turn|finish|reload|schedule`, the body of a detached worker
+// runWork is `work turn|finish|reload|join|schedule`, the body of a detached worker
 // (internal/worker starts it); errors go to its log on stderr.
 func runWork(ctx context.Context, e env, c command) int {
 	chat, ok := c.flags["chat"]
@@ -318,8 +336,10 @@ func runWork(ctx context.Context, e env, c command) int {
 			err = tools.WorkTurn(ctx, reg, chat)
 		case "finish":
 			err = tools.WorkFinish(ctx, reg, chat, c.has("now"))
+		case "join":
+			err = tools.WorkJoin(ctx, reg, chat)
 		case "reload":
-			err = tools.WorkReload(ctx, reg, chat, c.has("force"), c.flags["new"], c.flags["then"])
+			err = tools.WorkReload(ctx, reg, chat, c.has("force"), c.flags["new"], c.has("hide"), c.multi["then"])
 		default:
 			return usageError(e, "work", "unknown worker %q", kind)
 		}

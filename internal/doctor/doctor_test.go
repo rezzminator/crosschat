@@ -59,11 +59,12 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, false, "1.2.3", db)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
-			"ok database: " + db + ", schema 2\n" +
+			"ok database: " + db + ", schema 3\n" +
 			"ok last event claude: never seen (0 running chats)\n" +
 			"ok last event codex: never seen (0 running chats)\n" +
 			"ok last event opencode: never seen (0 running chats)\n" +
 			"ok dead hosts: none among 0 running chats\n" +
+			"ok unjoined chats: none among 0 running chats\n" +
 			"ok missing claude sessions: all 0 running sessions recorded\n" +
 			"ok missing codex sessions: not checked: codex keeps no list of running sessions crosschat can read\n" +
 			"ok missing opencode sessions: not checked: opencode keeps no list of running sessions crosschat can read\n" +
@@ -91,18 +92,20 @@ func TestRunReportsEachCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 		at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
-		if _, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "old", HostPID: os.Getpid(), HostStart: start, At: at}); err != nil {
+		old, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "old", HostPID: os.Getpid(), HostStart: start, At: at})
+		if err != nil {
 			t.Fatal(err)
 		}
 		reg.Close()
 		var out bytes.Buffer
 		code := Run(ctx, &out, false, "1.2.3", db)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
-			"ok database: " + db + ", schema 2\n" +
+			"ok database: " + db + ", schema 3\n" +
 			"WARN last event claude: 2026-01-02 03:04:05 (1 running chats); nothing captured in 24 h — fix: check that the crosschat plugin's hooks are enabled in claude\n" +
 			"ok last event codex: never seen (0 running chats)\n" +
 			"ok last event opencode: never seen (0 running chats)\n" +
 			"ok dead hosts: none among 1 running chats\n" +
+			"WARN unjoined chats: 1 running chats have not loaded crosschat and take no messages yet: " + old.ChatID + " — fix: run crosschat join --all\n" +
 			"WARN missing claude sessions: 1 of 1 running sessions are not recorded: unrecorded — fix: enable the crosschat plugin in those sessions; each is recorded at its next event\n" +
 			"ok missing codex sessions: not checked: codex keeps no list of running sessions crosschat can read\n" +
 			"ok missing opencode sessions: not checked: opencode keeps no list of running sessions crosschat can read\n" +
@@ -117,11 +120,11 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, true, "1.2.3", filepath.Join(t.TempDir(), "crosschat.db"))
 		var rows []Row
-		if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 15 {
-			t.Fatalf("Run --json output = %s, %v; want 15 rows", out.String(), err)
+		if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 16 {
+			t.Fatalf("Run --json output = %s, %v; want 16 rows", out.String(), err)
 		}
-		if want := (Row{"ok", "codex queue", codex + " queue is available", ""}); code != 0 || rows[14] != want {
-			t.Fatalf("Run --json = %d, last row %+v; want 0, %+v", code, rows[10], want)
+		if want := (Row{"ok", "codex queue", codex + " queue is available", ""}); code != 0 || rows[15] != want {
+			t.Fatalf("Run --json = %d, last row %+v; want 0, %+v", code, rows[len(rows)-1], want)
 		}
 	})
 	t.Run("database cannot open", func(t *testing.T) {
@@ -147,7 +150,7 @@ func TestNewRowsWarn(t *testing.T) {
 	}
 
 	t.Setenv("PATH", t.TempDir())
-	if got, want := terminalBackend(), (Row{"WARN", "terminal", "tmux is not on PATH: new chats start headless and capture, keys and space fail", "install tmux"}); got != want {
+	if got, want := terminalBackend(), (Row{"WARN", "terminal", "no Herdr server runs and tmux is not on PATH: new chats start headless and capture, keys and space fail", "start Herdr or install tmux"}); got != want {
 		t.Errorf("terminal without tmux = %+v; want %+v", got, want)
 	}
 

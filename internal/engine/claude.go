@@ -37,6 +37,9 @@ type ClaudeSession struct {
 	Status              string `json:"status"`     // idle | busy | waiting
 	MessagingSocketPath string `json:"messagingSocketPath"`
 	WaitingFor          string `json:"waitingFor"`
+	Kind                string `json:"kind"` // interactive, else no person's chat
+	Cwd                 string `json:"cwd"`
+	StartedAt           int64  `json:"startedAt"` // Unix ms
 }
 
 // wakeTimeout bounds one socket write.
@@ -568,4 +571,10 @@ func (Claude) Rename(ctx context.Context, c registry.Chat, name string) error {
 		return err
 	}
 	return runQuiet(ctx, s, c, []string{s.BinOr("claude"), "-p", "--output-format", "json", "--resume", c.SessionID, "/rename " + name})
+}
+
+// Input is the text between the two rules around Claude Code's input.
+func (Claude) Input(screen string) (string, bool) {
+	rule := func(line string) bool { return strings.HasPrefix(line, "───") }
+	return boxed(screen, "❯", rule, rule)
 }

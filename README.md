@@ -13,7 +13,7 @@
 
 > **Status: not yet released.** Version 0.1.0 is in development. No release, tag or published binary exists, so the install commands below do not work yet.
 
-crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer, window manager or keystroke injection is involved.
+crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer or window manager is needed, and no message is typed into a window; only an engine's own command (a message such as `/compact`) is, into the chat's tmux or Herdr pane, once its input is empty.
 
 There is no daemon, no listening port and no network use. Every crosschat process is a child of an engine process and exits with it.
 
@@ -34,6 +34,15 @@ The same six tools reach the model in every engine, and the `crosschat` command 
 crosschat ls
 crosschat call codex-review "Please check the migration in src/db" --wait 120
 ```
+
+## Chats that were already open
+
+A chat that was open before crosschat was installed is listed at once, with its last prompt and answer. To take messages it must load crosschat:
+
+- **Claude Code** loads it without a restart: when a message waits for such a chat in tmux or Herdr, crosschat types `/reload-plugins` into it as soon as it is idle with an empty input. In any other terminal, type it yourself.
+- **Codex and OpenCode** load it only at a start: `crosschat join CHAT` restarts the chat in its own pane, on the same session, once its turn ends. crosschat never does that unasked; the waiting message says so.
+
+`crosschat join --all` does it for every such chat, and `crosschat doctor` names them.
 
 ## Install
 

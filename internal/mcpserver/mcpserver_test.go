@@ -138,6 +138,10 @@ func TestServeRunsEveryToolForTheCallingChatAndWakesItsHost(t *testing.T) {
 	if got := <-eng.woken; got != "t-two: ping\n\n— crosschat message from \"t-one\" (codex, unknown folder). To answer, call the crosschat call tool with to \"t-one\"." {
 		t.Fatalf("woken with %q", got)
 	}
+	text, isErr, _ = callTool(t, cs, "resolve", map[string]any{"chat": "self"}, mcp.Meta{"threadId": "t-two"})
+	if isErr || strings.Split(text, "\t")[2] != "t-two" {
+		t.Fatalf("resolve self = %q (error %v); want t-two, the calling thread", text, isErr)
+	}
 	text, isErr, _ = callTool(t, cs, "status", map[string]any{"chat": "nobody"}, nil)
 	if !isErr || text != `no chat matches "nobody"` {
 		t.Fatalf("status of nobody = %q (error %v)", text, isErr)

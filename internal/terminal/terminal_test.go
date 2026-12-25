@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
@@ -73,8 +75,8 @@ func TestSpawnKeysCaptureRespawnPlaceCloseOnPrivateServer(t *testing.T) {
 	if got := sessionOf(t, srv, ref); got != "crosschat" {
 		t.Fatalf("default space session = %q; want crosschat", got)
 	}
-	if !b.Alive(ctx, ref) {
-		t.Fatal("Alive of a running pane = false")
+	if alive, err := b.Alive(ctx, ref); !alive || err != nil {
+		t.Fatalf("Alive of a running pane = %v, %v", alive, err)
 	}
 
 	if err := b.Keys(ctx, ref, []string{"hello world"}, true, 0); err != nil {
@@ -87,8 +89,8 @@ func TestSpawnKeysCaptureRespawnPlaceCloseOnPrivateServer(t *testing.T) {
 	waitFor(t, ref, 2, "X\nX")
 
 	// Respawn replaces the process in the same pane.
-	if err := b.Respawn(ctx, ref, Command{Argv: []string{"sh", "-c", "echo $CC_VAR; pwd; exec cat"}, Env: map[string]string{"CC_VAR": "set-by-respawn"}, Dir: "/tmp"}); err != nil {
-		t.Fatal(err)
+	if next, err := b.Respawn(ctx, ref, Command{Argv: []string{"sh", "-c", "echo $CC_VAR; pwd; exec cat"}, Env: map[string]string{"CC_VAR": "set-by-respawn"}, Dir: "/tmp"}); err != nil || next != ref {
+		t.Fatalf("Respawn = %q, %v; want %q", next, err, ref)
 	}
 	waitFor(t, ref, 0, "set-by-respawn\n/tmp")
 
@@ -113,8 +115,8 @@ func TestSpawnKeysCaptureRespawnPlaceCloseOnPrivateServer(t *testing.T) {
 	if err := b.Close(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
-	if b.Alive(ctx, ref) {
-		t.Fatal("Alive after Close = true")
+	if alive, err := b.Alive(ctx, ref); alive || err != nil {
+		t.Fatalf("Alive after Close = %v, %v; want false", alive, err)
 	}
 }
 
@@ -167,12 +169,80 @@ func TestAliveIsFalseForAnExitedProcessAndAForeignOrMissingPane(t *testing.T) {
 	} {
 		var got bool
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-			if got = (tmuxBackend{}).Alive(ctx, row.ref); got == row.want {
+			var err error
+			if got, err = (tmuxBackend{}).Alive(ctx, row.ref); err != nil {
+				t.Fatalf("%s: Alive: %v", row.name, err)
+			}
+			if got == row.want {
 				break
 			}
 		}
 		if got != row.want {
 			t.Errorf("%s: Alive = %v; want %v", row.name, got, row.want)
+		}
+	}
+	// A tmux that could not be asked is an error, never a dead pane.
+	t.Setenv("PATH", t.TempDir())
+	if got, err := (tmuxBackend{}).Alive(ctx, keep); got || !errors.Is(err, exec.ErrNotFound) {
+		t.Errorf("Alive without tmux on PATH = %v, %v; want the lookup's error", got, err)
+	}
+}
+
+// Every act proves the owner first; a process of another pane, and one that ended, are refused with the pane untouched.
+func TestTmuxActsOnlyOnThePaneItsOwnerRunsIn(t *testing.T) {
+	srv := server(t)
+	ctx := context.Background()
+	ref, other := spawn(t, []string{"cat"}, ""), spawn(t, []string{"cat"}, "")
+	owner := func(ref Ref) proc.Process {
+		_, pane, _ := splitRef(ref)
+		out, err := run(ctx, srv, "display-message", "-p", "-t", pane, "#{pane_pid}")
+		if err != nil {
+			t.Fatal(err)
+		}
+		pid, _ := strconv.Atoi(out)
+		start, err := proc.Start(pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return proc.Process{PID: pid, Start: start}
+	}
+	mine := owner(ref)
+	refusesEveryAct(t, ref, []proc.Process{owner(other), {PID: mine.PID, Start: "an earlier process"}})
+	b, err := For(ref, mine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Prompt(ctx, ref, "one\r\n\ntwo"); err != nil {
+		t.Fatal(err)
+	}
+	// cat shows each line as typed, then again as it reads it.
+	waitFor(t, ref, 0, "one\none\n\n\ntwo\ntwo")
+}
+
+// refusesEveryAct runs every act on ref for each owner that does not run there.
+func refusesEveryAct(t *testing.T, ref Ref, strangers []proc.Process) {
+	t.Helper()
+	ctx := context.Background()
+	for _, owner := range strangers {
+		b, err := For(ref, owner)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for name, act := range map[string]func() error{
+			"Respawn": func() error { _, err := b.Respawn(ctx, ref, Command{Argv: []string{"cat"}}); return err },
+			"Capture": func() error { _, err := b.Capture(ctx, ref, 0); return err },
+			"Keys":    func() error { return b.Keys(ctx, ref, []string{"x"}, true, 0) },
+			"Prompt":  func() error { return b.Prompt(ctx, ref, "x") },
+			"Show":    func() error { _, err := b.Show(ctx, ref, ref); return err },
+			"Place":   func() error { return b.Place(ctx, ref, "elsewhere") },
+			"Close":   func() error { return b.Close(ctx, ref) },
+		} {
+			if err := act(); !errors.Is(err, ErrNoTerminal) {
+				t.Errorf("%s for process %+v = %v; want ErrNoTerminal", name, owner, err)
+			}
+		}
+		if alive, err := b.Alive(ctx, ref); alive || err != nil {
+			t.Errorf("Alive for process %+v = %v, %v; want false", owner, alive, err)
 		}
 	}
 }
@@ -245,21 +315,24 @@ func TestCaptureRefusesANegativeTail(t *testing.T) {
 func TestForPickAndHere(t *testing.T) {
 	for _, row := range []struct {
 		ref  Ref
-		want bool
+		want string
 	}{
-		{"tmux:/tmp/tmux-1/default:%3", true},
-		{"tmux:/tmp/a:b/c:%12", true},
-		{"", false},
-		{"tmux:", false},
-		{"tmux:/tmp/x", false},
-		{"tmux:/tmp/x:3", false},
-		{"herdr:1:2", false},
+		{"tmux:/tmp/tmux-1/default:%3", "tmux"},
+		{"tmux:/tmp/a:b/c:%12", "tmux"},
+		{"herdr:/tmp/a:b/herdr.sock:term_1", "herdr"},
+		{"", ""},
+		{"tmux:", ""},
+		{"tmux:/tmp/x", ""},
+		{"tmux:/tmp/x:3", ""},
+		{"herdr:1:2", ""},
+		{"herdr:/tmp/herdr.sock:term_", ""},
+		{"herdr:term_1", ""},
 	} {
-		b, err := For(row.ref)
-		if row.want && (err != nil || b == nil || b.Name() != "tmux") {
-			t.Errorf("For(%q) = %v, %v; want the tmux backend", row.ref, b, err)
+		b, err := For(row.ref, proc.Process{})
+		if row.want != "" && (err != nil || b == nil || b.Name() != row.want) {
+			t.Errorf("For(%q) = %v, %v; want the %s backend", row.ref, b, err, row.want)
 		}
-		if !row.want && (b != nil || !errors.Is(err, ErrNoTerminal)) {
+		if row.want == "" && (b != nil || !errors.Is(err, ErrNoTerminal)) {
 			t.Errorf("For(%q) = %v, %v; want ErrNoTerminal", row.ref, b, err)
 		}
 	}
@@ -272,8 +345,8 @@ func TestForPickAndHere(t *testing.T) {
 	if b, err := Pick("none"); b != nil || err != nil {
 		t.Errorf("Pick(none) = %v, %v; want nil, nil", b, err)
 	}
-	if b, err := Pick("herdr"); b != nil || err == nil {
-		t.Errorf("Pick(herdr) = %v, %v; want an error", b, err)
+	if b, err := Pick("screen"); b != nil || err == nil || err.Error() != `unknown terminal "screen": want auto, tmux, herdr or none` {
+		t.Errorf("Pick(screen) = %v, %v; want the unknown-terminal error", b, err)
 	}
 	t.Setenv("PATH", t.TempDir())
 	if b, err := Pick("auto"); b != nil || err != nil {
@@ -295,8 +368,8 @@ func TestForPickAndHere(t *testing.T) {
 		{"no TMUX", map[string]string{"TMUX_PANE": "%1"}, ""},
 		{"malformed TMUX", map[string]string{"TMUX": "/tmp/s", "TMUX_PANE": "%1"}, ""},
 	} {
-		if got := Here(func(k string) string { return row.env[k] }); got != row.want {
-			t.Errorf("Here(%s) = %q; want %q", row.name, got, row.want)
+		if got, err := Here(context.Background(), func(k string) string { return row.env[k] }); got != row.want || err != nil {
+			t.Errorf("Here(%s) = %q, %v; want %q", row.name, got, err, row.want)
 		}
 	}
 }

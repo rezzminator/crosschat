@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,12 +30,9 @@ const (
 
 // askData is ask's structured result.
 type askData struct {
-	MessageID   int64   `json:"message_id"`
-	To          string  `json:"to"`
-	Outcome     string  `json:"outcome"` // answered | superseded | timeout | undelivered | turn_error
-	Answer      string  `json:"answer,omitempty"`
-	Error       string  `json:"error,omitempty"`
-	Interleaved []int64 `json:"interleaved,omitempty"` // other messages delivered to the chat during the wait
+	MessageID int64  `json:"message_id"`
+	To        string `json:"to"`
+	turnData
 }
 
 // ask sends a message and waits for the answer of the turn that took it.
@@ -49,18 +47,12 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 	if err := decode("ask", args, &a); err != nil {
 		return Result{}, err
 	}
-	timeout, settle := AskTimeout, AskSettle
-	if a.Timeout != nil {
-		timeout = *a.Timeout
-	}
-	if a.Settle != nil {
-		settle = *a.Settle
-	}
 	if a.Message == "" {
 		return Result{}, errors.New("ask: message is empty")
 	}
-	if timeout < 0 || settle < 0 {
-		return Result{}, errors.New("ask: timeout and settle are seconds, not negative")
+	deadline, settle, err := waitFlags("ask", a.Timeout, a.Settle, AskTimeout)
+	if err != nil {
+		return Result{}, err
 	}
 	if err := FireDue(ctx, reg); err != nil {
 		return Result{}, err
@@ -83,10 +75,7 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 	if err != nil {
 		return Result{}, err
 	}
-	var deadline time.Time // zero: no timeout
-	if timeout > 0 {
-		deadline = time.Now().Add(time.Duration(timeout) * time.Second)
-	}
+	log := startLog(ctx, to)
 	id, err := reg.Post(ctx, registry.Mail{To: to, From: caller, FromLabel: label, Body: a.Message, AwaitsAnswer: true, Interrupt: a.Now})
 	if err != nil {
 		return Result{}, err
@@ -94,47 +83,39 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 	if err := worker.StartTurns(ctx, reg, to.ChatID); err != nil {
 		return Result{}, fmt.Errorf("ask: message %d queued, but its turn did not start: %w", id, err)
 	}
+	why, restart, err := unreached(ctx, reg, to)
+	if err != nil {
+		return Result{}, err
+	}
+	if restart {
+		deadline = time.Now() // no waiting brings it in
+	}
 	d := askData{MessageID: id, To: toAddress}
 	m, err := pollDeliveryUntil(ctx, reg, to.ChatID, id, deadline)
 	if err != nil {
 		return Result{}, err
 	}
 	if m.DeliveredAt == 0 {
-		d.Outcome = "undelivered"
-		if m.FailedReason != "" {
-			d.Error = m.FailedReason
+		d.Outcome, d.Error = "undelivered", m.FailedReason
+		if why != "" {
+			d.Error = "not delivered, the message waits: " + cmp.Or(m.FailedReason, why)
 		}
+		if to, err = reg.Get(ctx, to.ChatID); err != nil {
+			return Result{}, err
+		}
+		log.into(&d.turnData, to)
 		return askEnd(d, ErrAskUndelivered)
 	}
-	c, finished, err := pollSettled(ctx, reg, to.ChatID, m.DeliveredAt, time.Duration(settle)*time.Second, deadline)
-	if err != nil {
-		return Result{}, err
-	}
-	if !finished {
-		d.Outcome = "timeout"
-		if !c.Running() {
-			return Result{}, fmt.Errorf("ask: message %d was delivered, then the chat ended: %w", id, ErrNotRunning)
-		}
-		return askEnd(d, ErrAskTimeout)
-	}
-	until := max(c.LastAnswerAt, c.LastErrorAt)
-	between, err := reg.DeliveredBetween(ctx, to.ChatID, m.DeliveredAt, until, id)
-	if err != nil {
-		return Result{}, err
-	}
-	for _, o := range between {
-		d.Interleaved = append(d.Interleaved, o.ID)
-	}
+	err = awaitTurn(ctx, reg, to.ChatID, m.DeliveredAt, id, settle, deadline, log, &d.turnData)
 	switch {
-	case c.LastErrorAt > m.DeliveredAt && c.LastErrorAt >= c.LastAnswerAt:
-		d.Outcome, d.Error = "turn_error", c.LastError
-		return askEnd(d, ErrAskTurnFailed)
-	case len(between) > 0:
-		d.Outcome, d.Answer = "superseded", c.LastAnswer
-		return askEnd(d, ErrAskSuperseded)
+	case err == nil:
+		return Result{Text: d.Answer, Data: d}, nil
+	case errors.Is(err, ErrNotRunning):
+		return Result{}, fmt.Errorf("ask: message %d was delivered, then the chat ended: %w", id, err)
+	case d.Outcome == "":
+		return Result{}, err
 	}
-	d.Outcome, d.Answer = "answered", c.LastAnswer
-	return Result{Text: d.Answer, Data: d}, nil
+	return askEnd(d, err)
 }
 
 // askEnd is the result of an ask that did not simply get its answer.
@@ -170,8 +151,8 @@ func pollDeliveryUntil(ctx context.Context, reg *registry.Registry, chatID strin
 // pollSettled reads chat chatID until its turn after deliveredAt ended, with
 // an answer or an error, and it then stayed idle and unchanged for settle; a
 // follow-on turn inside the settle restarts it. It gives up at deadline (zero:
-// never) or when the chat ends, with finished false.
-func pollSettled(ctx context.Context, reg *registry.Registry, chatID string, deliveredAt int64, settle time.Duration, deadline time.Time) (registry.Chat, bool, error) {
+// never) or when the chat ends, with finished false. each sees every read.
+func pollSettled(ctx context.Context, reg *registry.Registry, chatID string, deliveredAt int64, settle time.Duration, deadline time.Time, each func(registry.Chat)) (registry.Chat, bool, error) {
 	var since time.Time
 	var seen [2]int64
 	for {
@@ -179,6 +160,7 @@ func pollSettled(ctx context.Context, reg *registry.Registry, chatID string, del
 		if err != nil {
 			return c, false, err
 		}
+		each(c)
 		done := c.State == registry.StateIdle && (c.LastAnswerAt > deliveredAt || c.LastErrorAt > deliveredAt)
 		if !done {
 			since = time.Time{}

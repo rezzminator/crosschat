@@ -14,14 +14,12 @@ import (
 	"syscall"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/adopt"
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/recovery"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/transcript"
 )
-
-// endedScan is how many ended chats find and history look through for homes.
-const endedScan = 100000
 
 // lookupFailures is how many registry lookups in a row end a stream.
 const lookupFailures = 3
@@ -157,34 +155,6 @@ func streamAlive(ctx context.Context, reg *registry.Registry, chatID string) fun
 	}
 }
 
-// homesByEngine are the engine homes find and history look in: each engine's
-// default home and every home the registry has seen.
-func homesByEngine(ctx context.Context, reg *registry.Registry) (map[string][]string, error) {
-	homes := map[string][]string{}
-	seen := map[string]bool{}
-	add := func(name, home string) {
-		if home != "" && !seen[name+"\x00"+home] {
-			seen[name+"\x00"+home] = true
-			homes[name] = append(homes[name], home)
-		}
-	}
-	for _, name := range transcript.Engines {
-		add(name, engine.Home(name))
-	}
-	running, err := reg.Running(ctx)
-	if err != nil {
-		return homes, err
-	}
-	ended, err := reg.Ended(ctx, endedScan)
-	if err != nil {
-		return homes, err
-	}
-	for _, ch := range append(running, ended...) {
-		add(ch.Engine, ch.Home)
-	}
-	return homes, nil
-}
-
 func runFind(ctx context.Context, e env, c command) int {
 	raw, err := readInput(c.positional[0])
 	if err != nil {
@@ -195,7 +165,7 @@ func runFind(ctx context.Context, e env, c command) int {
 		return exitUsage
 	}
 	return withRegistry(ctx, e, func(reg *registry.Registry) int {
-		homes, err := homesByEngine(ctx, reg)
+		homes, err := adopt.Homes(ctx, reg)
 		if err != nil {
 			fmt.Fprintln(e.stderr, "crosschat: the registry could not be read, only the default homes are searched:", err)
 		}
@@ -305,7 +275,7 @@ func historySource(ctx context.Context, reg *registry.Registry, target string) (
 		}
 	}
 	if len(chats) == 0 {
-		homes, err := homesByEngine(ctx, reg)
+		homes, err := adopt.Homes(ctx, reg)
 		if err != nil {
 			return nil, "", err
 		}

@@ -1,5 +1,5 @@
 // Package worker is the one place a detached crosschat process is born: a
-// headless turn, a kill finisher, a reload.
+// headless turn, a kill finisher, a reload, a joiner.
 //
 //   - Start, StartTurns: this file.
 package worker
@@ -14,12 +14,14 @@ import (
 	"syscall"
 
 	"github.com/rezzminator/crosschat/internal/paths"
+	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 )
 
-// StartTurns starts a turn runner for each of chatIDs that is headless,
-// holds mail and has no live runner: the one step after any message insert
-// (a send, a fired schedule).
+// StartTurns is the one step after any message insert (a send, a fired
+// schedule): it starts a turn runner for each of chatIDs that is headless,
+// holds mail and has no live runner, and a joiner for each that runs on a
+// screen without crosschat loaded.
 func StartTurns(ctx context.Context, reg *registry.Registry, chatIDs ...string) error {
 	chats, err := reg.Runnable(ctx, chatIDs...)
 	if err != nil {
@@ -28,6 +30,18 @@ func StartTurns(ctx context.Context, reg *registry.Registry, chatIDs ...string) 
 	var errs error
 	for _, c := range chats {
 		errs = errors.Join(errs, Start(ctx, "turn", "--chat", c.ChatID))
+	}
+	for _, id := range chatIDs {
+		c, err := reg.Get(ctx, id)
+		if err != nil {
+			errs = errors.Join(errs, err)
+			continue
+		}
+		unjoined, err := reg.Unjoined(ctx, c)
+		errs = errors.Join(errs, err)
+		if unjoined && (c.RunnerPID == 0 || !proc.Alive(c.RunnerPID, c.RunnerStart)) {
+			errs = errors.Join(errs, Start(ctx, "join", "--chat", id))
+		}
 	}
 	return errs
 }

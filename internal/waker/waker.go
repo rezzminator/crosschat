@@ -9,7 +9,9 @@ package waker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/engine"
@@ -47,6 +49,9 @@ var (
 	interruptPoll = 500 * time.Millisecond
 )
 
+// terminalFor is the terminal door; tests replace it.
+var terminalFor = terminal.For
+
 // Run first records the session a Resumer's host was started on, then
 // delivers the mail and performs the ops of every running chat of eng on
 // host through inject and perform, once a tick, and refreshes those chats
@@ -60,6 +65,13 @@ func Run(ctx context.Context, reg *registry.Registry, eng engine.Engine, host pr
 				jsonlog.Error("waker", "record resumed session", "engine", eng.Name(), "session", session, "error", err.Error())
 			}
 		}
+	}
+	self, err := own()
+	if err == nil {
+		err = reg.Load(ctx, eng.Name(), host, self)
+	}
+	if err != nil {
+		jsonlog.Error("waker", "adapter not recorded: the chat reads as not joined", "engine", eng.Name(), "host_pid", host.PID, "error", err.Error())
 	}
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
@@ -83,6 +95,13 @@ func Run(ctx context.Context, reg *registry.Registry, eng engine.Engine, host pr
 	}
 }
 
+// own is this process.
+func own() (proc.Process, error) {
+	pid := os.Getpid()
+	start, err := proc.Start(pid)
+	return proc.Process{PID: pid, Start: start}, err
+}
+
 // Pass is one tick of Run: fire due schedules (starting headless runners),
 // Reap, perform the ops of the chats on host, then for each running pane
 // chat on host an optional refresh (with the terminal this process runs in)
@@ -98,12 +117,20 @@ func Pass(ctx context.Context, reg *registry.Registry, eng engine.Engine, host p
 	if err := reg.Reap(ctx); err != nil {
 		return errors.Join(errs, err)
 	}
-	chats, err := reg.OnHost(ctx, eng.Name(), host.PID, host.Start)
+	shared := false
+	if s, ok := eng.(engine.ServerSharer); ok {
+		shared = s.SharedServer(host)
+	}
+	chats, err := served(ctx, reg, eng, host, shared)
 	if err != nil {
 		return errors.Join(errs, err)
 	}
 	errs = errors.Join(errs, performOps(ctx, reg, chats, perform))
-	here := string(terminal.Here(os.Getenv))
+	here := ""
+	if refresh && len(chats) > 0 && !shared { // a shared server runs in no chat's pane
+		ref, err := terminal.Here(ctx, os.Getenv)
+		here, errs = string(ref), errors.Join(errs, err)
+	}
 	for _, c := range chats {
 		if c.Hosting == registry.HostingHeadless {
 			continue
@@ -127,6 +154,45 @@ func Pass(ctx context.Context, reg *registry.Registry, eng engine.Engine, host p
 		errs = errors.Join(errs, deliver(ctx, reg, eng, c, inject, perform))
 	}
 	return errs
+}
+
+// served is the running chats whose mail this process, a waker on host,
+// delivers: those of host, or for a server chats share, every chat of its
+// home whose own process has no other adapter. It records itself as theirs,
+// so they read as joined.
+func served(ctx context.Context, reg *registry.Registry, eng engine.Engine, host proc.Process, shared bool) ([]registry.Chat, error) {
+	if !shared {
+		return reg.OnHost(ctx, eng.Name(), host.PID, host.Start)
+	}
+	self, err := own()
+	if err != nil {
+		return nil, err
+	}
+	running, err := reg.Running(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []registry.Chat
+	for _, c := range running {
+		if c.Engine != eng.Name() || c.Home != engine.Home(eng.Name()) || c.Hosting != registry.HostingPane || c.Pending() {
+			continue
+		}
+		if c.HostPID != 0 { // zero: no scan has found its screen yet
+			screen := proc.Process{PID: c.HostPID, Start: c.HostStart}
+			a, err := reg.Adapter(ctx, c.Engine, screen)
+			if err == nil && a.PID == 0 {
+				err = reg.Load(ctx, c.Engine, screen, self)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if a.PID != 0 && a.PID != self.PID {
+				continue
+			}
+		}
+		out = append(out, c)
+	}
+	return out, nil
 }
 
 // performOps claims and performs every op of chats, finishing each with its
@@ -169,7 +235,7 @@ func interrupt(ctx context.Context, reg *registry.Registry, eng engine.Engine, c
 	if err != nil {
 		// The in-process route's failure is kept even when Escape then works.
 		jsonlog.Info("waker", "interrupt falls back to Escape", "engine", c.Engine, "chat", c.ChatID, "error", err.Error())
-		backend, terr := terminal.For(terminal.Ref(c.Terminal))
+		backend, terr := terminalFor(terminal.Ref(c.Terminal), proc.Process{PID: c.HostPID, Start: c.HostStart})
 		if terr == nil {
 			terr = backend.Keys(ctx, terminal.Ref(c.Terminal), []string{"Escape"}, false, 0)
 		}
@@ -201,9 +267,32 @@ func interrupt(ctx context.Context, reg *registry.Registry, eng engine.Engine, c
 	return "still busy " + interruptWait.String() + " after the interrupt"
 }
 
+// errInputHeld is a chat whose input is not free: what is typed would join
+// the draft a person left there.
+var errInputHeld = errors.New("the chat's input holds a draft, or its screen shows no input; the command waits until it is free")
+
+// typeCommand types an engine's own command into c's input, as a person
+// would: no engine takes one through its message route.
+func typeCommand(ctx context.Context, eng engine.Engine, c registry.Chat, command string) error {
+	ref := terminal.Ref(c.Terminal)
+	backend, err := terminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	if err != nil {
+		return fmt.Errorf("a command is typed into the chat's own terminal: %w", err)
+	}
+	free, err := engine.InputFree(ctx, eng, backend, ref)
+	if err != nil {
+		return err
+	}
+	if !free {
+		return errInputHeld
+	}
+	return backend.Prompt(ctx, ref, command)
+}
+
 // deliver claims c's mail for the wake path and injects it as one text,
 // interrupting a running turn first when a row asks; success marks it
-// delivered, failure releases it with the error's text.
+// delivered, failure releases it with the error's text. An unconfirmed
+// injection may have landed, so it counts as delivered, the doubt noted.
 func deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c registry.Chat, inject Inject, perform Perform) error {
 	msgs, err := reg.Claim(ctx, c.ChatID, registry.ByWake)
 	if err != nil || len(msgs) == 0 {
@@ -219,8 +308,20 @@ func deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 		}
 	}
 	text, err := envelope.Messages(ctx, reg, msgs)
-	if err == nil {
+	switch {
+	case err != nil:
+	case registry.IsCommand(msgs[0].Body): // Claim gives a command alone
+		err = typeCommand(ctx, eng, c, text)
+	default:
 		err = inject(ctx, c, text)
+	}
+	if errors.Is(err, errInputHeld) {
+		return reg.Defer(ctx, msgs[0].ID, err.Error())
+	}
+	doubt := ""
+	if errors.Is(err, terminal.ErrUnconfirmed) {
+		jsonlog.Error("waker", "delivery unconfirmed", "chat", c.ChatID, "error", err.Error())
+		doubt, err = err.Error(), nil
 	}
 	if err != nil {
 		reason := err.Error()
@@ -236,12 +337,13 @@ func deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 	if err := reg.Delivered(ctx, ids...); err != nil {
 		return err
 	}
-	if caveat == "" {
-		return nil
-	}
 	for _, m := range msgs {
-		if m.Interrupt {
-			err = errors.Join(err, reg.Note(ctx, m.ID, caveat))
+		note := doubt
+		if m.Interrupt && caveat != "" {
+			note = strings.TrimSuffix(caveat+"; "+doubt, "; ")
+		}
+		if note != "" {
+			err = errors.Join(err, reg.Note(ctx, m.ID, note))
 		}
 	}
 	return err

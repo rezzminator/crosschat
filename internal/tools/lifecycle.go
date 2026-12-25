@@ -23,20 +23,21 @@ import (
 var (
 	terminalFor  = terminal.For
 	terminalPick = terminal.Pick
-	terminalHere = func() terminal.Ref { return terminal.Here(os.Getenv) }
+	terminalHere = func(ctx context.Context) (terminal.Ref, error) { return terminal.Here(ctx, os.Getenv) }
 	startWorker  = worker.Start
 )
 
 // launchData is the structured result of new, open, switch and branch.
 type launchData struct {
-	Address  string   `json:"address"`
-	ChatID   string   `json:"chat_id"`
-	Hosting  string   `json:"hosting"`
-	Terminal string   `json:"terminal,omitempty"`
-	Attach   []string `json:"attach,omitempty"` // the command the caller's terminal execs to show the chat
-	Run      []string `json:"run,omitempty"`    // open with no terminal backend: the command to run in the caller's own terminal
-	Dir      string   `json:"dir,omitempty"`
-	Env      []string `json:"env,omitempty"`
+	Address   string   `json:"address"`
+	ChatID    string   `json:"chat_id"`
+	Hosting   string   `json:"hosting"`
+	Terminal  string   `json:"terminal,omitempty"`
+	Attach    []string `json:"attach,omitempty"` // the command the caller's terminal execs to show the chat
+	Run       []string `json:"run,omitempty"`    // open with no terminal backend: the command to run in the caller's own terminal
+	Dir       string   `json:"dir,omitempty"`
+	Env       []string `json:"env,omitempty"`
+	*turnData          // new with wait: how the first turn ended
 }
 
 // launcherOf is the engine of c and its Launcher.
@@ -121,7 +122,7 @@ func spawn(ctx context.Context, reg *registry.Registry, backend terminal.Backend
 		return c, fmt.Errorf("start chat %s in %s: %w", c.ChatID, backend.Name(), err)
 	}
 	pane, t := registry.HostingPane, string(ref)
-	return reg.Set(ctx, c.ChatID, registry.Patch{Hosting: &pane, Terminal: &t})
+	return reg.Set(ctx, c.ChatID, registry.Patch{Hosting: &pane, Terminal: &t, HostGone: c.HostPID})
 }
 
 // postTo stores one message to c from caller and starts c's turn runner
@@ -158,8 +159,17 @@ func runnerLive(c registry.Chat) bool {
 	return c.RunnerPID != 0 && proc.Alive(c.RunnerPID, c.RunnerStart)
 }
 
-// paneOf is the terminal backend of a pane chat; ErrNoTerminal when
-// crosschat drives none for it.
+// showHere brings the pane in front of the terminal this process runs in.
+func showHere(ctx context.Context, backend terminal.Backend, ref terminal.Ref) ([]string, error) {
+	caller, err := terminalHere(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return backend.Show(ctx, ref, caller)
+}
+
+// paneOf is the terminal backend of a pane chat, which proves the chat's
+// process before each act; ErrNoTerminal when crosschat drives none for it.
 func paneOf(c registry.Chat) (terminal.Backend, terminal.Ref, error) {
 	if c.Hosting == registry.HostingHeadless {
 		return nil, "", fmt.Errorf("chat %s is headless: %w", c.ChatID, terminal.ErrNoTerminal)
@@ -168,7 +178,7 @@ func paneOf(c registry.Chat) (terminal.Backend, terminal.Ref, error) {
 	if ref == "" {
 		return nil, "", fmt.Errorf("chat %s runs in a terminal crosschat does not know: %w", c.ChatID, terminal.ErrNoTerminal)
 	}
-	b, err := terminalFor(ref)
+	b, err := terminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
 	if err != nil {
 		return nil, "", fmt.Errorf("chat %s: %w", c.ChatID, err)
 	}
@@ -202,6 +212,8 @@ type newArgs struct {
 	Bin       string            `json:"bin"`
 	Args      []string          `json:"args"`
 	Attach    bool              `json:"attach"`
+	Wait      *int              `json:"wait"` // seconds to wait for the answer to prompt, 0 no limit; absent: no wait
+	Settle    *int              `json:"settle"`
 }
 
 // newChat is `new`: mint the chat (rule 8), store its launch, then start it
@@ -216,6 +228,13 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	}
 	if a.Terminal == "" {
 		a.Terminal = "auto"
+	}
+	if a.Wait == nil && a.Settle != nil || a.Wait != nil && a.Prompt == "" {
+		return Result{}, errors.New("new: wait needs a prompt to wait for, and settle needs wait")
+	}
+	deadline, settle, err := waitFlags("new", a.Wait, a.Settle, 0)
+	if err != nil {
+		return Result{}, err
 	}
 	eng, launcher, err := launcherOf(a.Engine)
 	if err != nil {
@@ -243,13 +262,22 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 		return Result{}, err
 	}
 	var d launchData
+	// A chat this new has said nothing: whatever it answers is the answer.
+	started := func(own int64) (Result, error) {
+		res, err := launchResult(ctx, reg, c, "started", d)
+		if err != nil || a.Wait == nil {
+			return res, err
+		}
+		return firstAnswer(ctx, reg, c, own, settle, deadline, res)
+	}
 	if backend == nil {
+		var own int64
 		if a.Prompt != "" {
-			if _, err := postTo(ctx, reg, c, caller, registry.Mail{Body: a.Prompt}); err != nil {
+			if own, err = postTo(ctx, reg, c, caller, registry.Mail{Body: a.Prompt}); err != nil {
 				return Result{}, err
 			}
 		}
-		return launchResult(ctx, reg, c, "started", d)
+		return started(own)
 	}
 	cmd, err := launcher.Interactive(c, spec, a.Prompt)
 	if err != nil {
@@ -259,11 +287,27 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 		return Result{}, err
 	}
 	if a.Attach {
-		if d.Attach, err = backend.Show(ctx, terminal.Ref(c.Terminal), terminalHere()); err != nil {
+		if d.Attach, err = showHere(ctx, backend, terminal.Ref(c.Terminal)); err != nil {
 			return Result{}, err
 		}
 	}
-	return launchResult(ctx, reg, c, "started", d)
+	return started(0)
+}
+
+// firstAnswer waits for the first turn of the chat res says was started: its
+// answer is the text, a failure keeps the address to go on with.
+func firstAnswer(ctx context.Context, reg *registry.Registry, c registry.Chat, own int64, settle time.Duration, deadline time.Time, res Result) (Result, error) {
+	d := res.Data.(launchData)
+	d.turnData = &turnData{}
+	err := awaitTurn(ctx, reg, c.ChatID, 0, own, settle, deadline, startLog(ctx, c), d.turnData)
+	if err == nil {
+		return Result{Text: d.Answer, Data: d}, nil
+	}
+	if c, gerr := reg.Get(ctx, c.ChatID); gerr == nil && c.Pending() && errors.Is(err, ErrAskTimeout) {
+		d.Outcome = "undelivered"
+		err = fmt.Errorf("%w: its process has begun no session yet; its screen may ask something", ErrAskUndelivered)
+	}
+	return Result{Data: d}, &PartialError{Text: res.Text, Err: fmt.Errorf("new: %q: %w", d.Address, err)}
 }
 
 type openArgs struct {
@@ -292,7 +336,7 @@ func open(ctx context.Context, reg *registry.Registry, c registry.Chat, here boo
 		if err != nil {
 			return Result{}, err
 		}
-		if d.Attach, err = backend.Show(ctx, ref, terminalHere()); err != nil {
+		if d.Attach, err = showHere(ctx, backend, ref); err != nil {
 			return Result{}, err
 		}
 		return launchResult(ctx, reg, c, verb, d)
@@ -330,7 +374,7 @@ func open(ctx context.Context, reg *registry.Registry, c registry.Chat, here boo
 	if c, err = spawn(ctx, reg, backend, c, cmd); err != nil {
 		return Result{}, err
 	}
-	if d.Attach, err = backend.Show(ctx, terminal.Ref(c.Terminal), terminalHere()); err != nil {
+	if d.Attach, err = showHere(ctx, backend, terminal.Ref(c.Terminal)); err != nil {
 		return Result{}, err
 	}
 	return launchResult(ctx, reg, c, verb, d)
@@ -446,7 +490,8 @@ type reloadArgs struct {
 	Env    map[string]string `json:"env"`
 	Args   []string          `json:"args"`
 	New    bool              `json:"new"`
-	Then   string            `json:"then"`
+	Hide   bool              `json:"hide"` // with new: the chat left behind is hidden as kill hides one
+	Then   []string          `json:"then"` // each sent once the turn before it ended
 	Force  bool              `json:"force"`
 }
 
@@ -457,6 +502,12 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	var a reloadArgs
 	if err := decode("reload", args, &a); err != nil {
 		return Result{}, err
+	}
+	if a.Hide && !a.New {
+		return Result{}, errors.New("reload: hide needs new: it hides the chat left behind")
+	}
+	if slices.Contains(a.Then, "") {
+		return Result{}, errors.New("reload: a then message is empty")
 	}
 	c, err := chatOrCaller(ctx, reg, "reload", a.Chat, caller)
 	if err != nil {
@@ -519,14 +570,12 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	}
 	if c.Hosting == registry.HostingHeadless || !c.Running() {
 		if a.New {
-			if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "replaced"}); err != nil {
+			if err := replaced(ctx, reg, c, a.Hide); err != nil {
 				return Result{}, err
 			}
 		}
-		if a.Then != "" {
-			if _, err := postTo(ctx, reg, target, caller, registry.Mail{Body: a.Then}); err != nil {
-				return Result{}, err
-			}
+		if err := postChain(ctx, reg, target, caller, "", 0, a.Then); err != nil {
+			return Result{}, err
 		}
 		return launchResult(ctx, reg, target, "reloaded", launchData{})
 	}
@@ -537,8 +586,11 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if a.New {
 		w = append(w, "--new", target.ChatID)
 	}
-	if a.Then != "" {
-		w = append(w, "--then", a.Then)
+	if a.Hide {
+		w = append(w, "--hide")
+	}
+	for _, t := range a.Then {
+		w = append(w, "--then", t)
 	}
 	if err := startWorker(ctx, "reload", w...); err != nil {
 		return Result{}, err
@@ -548,6 +600,27 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		res.Text += " once its turn ends"
 	}
 	return res, err
+}
+
+// replaced ends c, whose place a reload gave to a new chat.
+func replaced(ctx context.Context, reg *registry.Registry, c registry.Chat, hide bool) error {
+	c, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "replaced"})
+	if err == nil && hide {
+		_, err = reg.Set(ctx, c.ChatID, registry.Patch{KilledAt: &c.EndedAt})
+	}
+	return err
+}
+
+// postChain stores bodies for c, each held until the turn of the one before
+// it ended; after is the message the first one follows, 0 none.
+func postChain(ctx context.Context, reg *registry.Registry, c registry.Chat, caller *registry.Chat, label string, after int64, bodies []string) error {
+	for i, body := range bodies {
+		var err error
+		if after, err = postTo(ctx, reg, c, caller, registry.Mail{Body: body, FromLabel: label, AfterID: after}); err != nil {
+			return fmt.Errorf("then message %d of %d: %w", i+1, len(bodies), err)
+		}
+	}
+	return nil
 }
 
 func nonEmpty(s string) *string {

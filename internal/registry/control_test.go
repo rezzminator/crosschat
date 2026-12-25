@@ -36,11 +36,11 @@ func TestOpenMigratesASchema1Database(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if n, err := r.Schema(ctx); err != nil || n != 2 {
-		t.Fatalf("Schema() after migrating %s = %d, %v; want 2", path, n, err)
+	if n, err := r.Schema(ctx); err != nil || n != 3 {
+		t.Fatalf("Schema() after migrating %s = %d, %v; want 3", path, n, err)
 	}
 	c, err := r.Get(ctx, "c1")
-	if err != nil || c.Hosting != "pane" || c.Terminal != "" || c.KillAt != 0 {
+	if err != nil || c.Hosting != "pane" || c.Terminal != "" || c.KillAt != 0 || c.KilledAt != 0 {
 		t.Fatalf("migrated chat = hosting %q terminal %q kill %d, %v; want pane, '', 0", c.Hosting, c.Terminal, c.KillAt, err)
 	}
 }

@@ -97,6 +97,52 @@ func TestResolveAndOfRoundTrip(t *testing.T) {
 			t.Errorf("%s: Resolve(%q) = %s, %v; want %s", row.name, row.text, got.ChatID, err, row.want)
 		}
 	}
+	// A terminal names the running chat it shows; self and me the calling one,
+	// even beside a chat of that name, whose own address stays usable.
+	pane := "tmux:/run/tmux.sock:%4"
+	for _, session := range []string{"solo-1", "gone"} {
+		if _, err := reg.Set(ctx, chats[session].ChatID, registry.Patch{Terminal: &pane}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mine, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "called-me", Name: "me", NameSource: "engine"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	asks := 0
+	as := func(c *registry.Chat, err error) context.Context {
+		return WithSelf(ctx, func(context.Context, *registry.Registry) (*registry.Chat, error) { asks++; return c, err })
+	}
+	addr, err := Of(ctx, reg, mine)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		name, text string
+		ctx        context.Context
+		want, err  string
+	}{
+		{"a terminal", pane, ctx, solo.ChatID, ""},
+		{"another pane of it", pane + "2", ctx, "", `no chat matches "` + pane + `2"`},
+		{"self", "self", as(&solo, nil), solo.ChatID, ""},
+		{"me", "ME", as(&solo, nil), solo.ChatID, ""},
+		{"a chat named me", addr, as(&solo, nil), mine.ChatID, ""},
+		{"self, unknown", "self", as(nil, nil), "", `no chat matches "self"`},
+		{"self, not told", "self", ctx, "", `no chat matches "self"`},
+		{"self, unreadable", "me", as(nil, errors.New("no host")), "", `"me" is the calling chat: no host`},
+	} {
+		got, err := Resolve(row.ctx, reg, row.text)
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		if got.ChatID != row.want || msg != row.err {
+			t.Errorf("%s: Resolve(%q) = %q, %q; want %q, %q", row.name, row.text, got.ChatID, msg, row.want, row.err)
+		}
+	}
+	if asks != 4 {
+		t.Errorf("the calling chat was looked for %d times; want 4: only when an address says so", asks)
+	}
 	_, err = Resolve(ctx, reg, "twin")
 	var amb *ErrAmbiguous
 	if !errors.As(err, &amb) || len(amb.Candidates) != 2 {

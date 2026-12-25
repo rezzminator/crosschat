@@ -62,6 +62,18 @@ type Event struct {
 	WaitingFor     string // rule 10: what a waiting chat waits for
 	Error          string // rule 10: the turn ended in this error
 	Terminal       string // rule 11: the terminal.Ref the engine process runs in
+	Said           Said   // rule 12: what the transcript of a chat no hook reports on says
+	BornAt         int64  // when a chat this event mints began, 0 now
+	Read           bool   // crosschat read this off the machine; no engine reported it
+}
+
+// Said is a chat's last prompt and answer as its transcript has them, with
+// their times (Unix ms). Each is taken only when newer than what is stored.
+type Said struct {
+	Prompt   string
+	PromptAt int64
+	Answer   string
+	AnswerAt int64
 }
 
 // Engines are the engines a chat can run on.
@@ -152,7 +164,7 @@ func (r *Registry) Record(ctx context.Context, e Event) (Chat, error) {
 				return fmt.Errorf("record: end the chats chat %s replaced: %w", c.ChatID, err)
 			}
 		}
-		if e.Kind != Refresh {
+		if e.Kind != Refresh && !e.Read {
 			if _, err := tx.ExecContext(ctx, "INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", lastEventKey(e.Engine), fmt.Sprint(ms)); err != nil {
 				return fmt.Errorf("record: note the last event of %s: %w", e.Engine, err)
 			}
@@ -222,8 +234,12 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 	if e.Kind == Start {
 		origin = "started"
 	}
-	c := Chat{ChatID: id.String(), Engine: e.Engine, SessionID: e.SessionID, Origin: origin, State: StateIdle, BornAt: ms, UpdatedAt: ms, Hosting: HostingPane}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO chat(chat_id, engine, session_id, origin, state, born_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", c.ChatID, c.Engine, c.SessionID, c.Origin, c.State, ms, ms); err != nil {
+	born := ms
+	if e.BornAt > 0 {
+		born = e.BornAt
+	}
+	c := Chat{ChatID: id.String(), Engine: e.Engine, SessionID: e.SessionID, Origin: origin, State: StateIdle, BornAt: born, UpdatedAt: ms, Hosting: HostingPane}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO chat(chat_id, engine, session_id, origin, state, born_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)", c.ChatID, c.Engine, c.SessionID, c.Origin, c.State, born, ms); err != nil {
 		return Chat{}, false, fmt.Errorf("mint chat: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO session(engine, session_id, chat_id, source, started_at) VALUES (?, ?, ?, ?, ?)", e.Engine, e.SessionID, c.ChatID, sessionSource(e), ms); err != nil {
@@ -236,13 +252,14 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 // kill, end and reload; any other End is its turn's process exiting.
 var headlessEnds = map[string]bool{"killed": true, "ended": true, "replaced": true}
 
-// apply is rules 3 to 6 and 9 to 11: state, fields, name, the stored text,
-// the wait, the turn error and the terminal.
+// apply is rules 3 to 6 and 9 to 12: state, fields, name, the stored text,
+// the wait, the turn error, the terminal and the transcript's word.
 func apply(c *Chat, e Event, ms int64) {
 	revive := func(state string) {
 		c.State = state
 		c.EndedAt = 0
 		c.EndReason = ""
+		c.KilledAt = 0
 	}
 	switch e.Kind {
 	case Start:
@@ -268,6 +285,9 @@ func apply(c *Chat, e Event, ms int64) {
 		c.State = StateEnded
 		c.EndedAt = ms
 		c.EndReason = e.Source
+		if e.Source == "killed" {
+			c.KilledAt = ms
+		}
 	case Refresh:
 		if e.State != "" && c.Running() {
 			c.State = e.State
@@ -288,6 +308,12 @@ func apply(c *Chat, e Event, ms int64) {
 	if e.Terminal != "" {
 		c.Terminal = e.Terminal
 	}
+	if e.Said.PromptAt > c.LastPromptAt {
+		c.LastPrompt, c.LastPromptAt = cut(e.Said.Prompt), e.Said.PromptAt
+	}
+	if e.Said.AnswerAt > c.LastAnswerAt {
+		c.LastAnswer, c.LastAnswerAt = cut(e.Said.Answer), e.Said.AnswerAt
+	}
 	for _, field := range []struct {
 		dst *string
 		src string
@@ -299,12 +325,16 @@ func apply(c *Chat, e Event, ms int64) {
 	if e.HostPID != 0 {
 		c.HostPID = e.HostPID
 	}
-	if name := CleanName(e.Name); name != "" && nameRank[e.NameSource] >= nameRank[c.NameSource] {
+	if name := CleanName(e.Name); name != "" && c.Takes(e.NameSource) {
 		c.Name = name
 		c.NameSource = e.NameSource
 	}
 	c.UpdatedAt = ms
 }
+
+// Takes reports whether a name from source replaces c's: one a person gave
+// outranks the engine's, which outranks an automatic one.
+func (c Chat) Takes(source string) bool { return nameRank[source] >= nameRank[c.NameSource] }
 
 // CleanName strips what a name may not hold: ':' (reserved for a machine
 // prefix) and line breaks.
@@ -326,8 +356,8 @@ func cut(text string) string {
 }
 
 func updateChat(ctx context.Context, tx *sql.Tx, c Chat) error {
-	_, err := tx.ExecContext(ctx, `UPDATE chat SET session_id = ?, home = ?, name = ?, name_source = ?, directory = ?, transcript_path = ?, model = ?, effort = ?, host_pid = ?, host_start = ?, wake = ?, state = ?, prompt_count = ?, last_prompt = ?, last_prompt_at = ?, last_answer = ?, last_answer_at = ?, updated_at = ?, ended_at = ?, end_reason = ?, terminal = ?, waiting_for = ?, last_error = ?, last_error_at = ? WHERE chat_id = ?`,
-		c.SessionID, c.Home, c.Name, c.NameSource, c.Directory, c.TranscriptPath, c.Model, c.Effort, c.HostPID, c.HostStart, c.Wake, c.State, c.PromptCount, c.LastPrompt, c.LastPromptAt, c.LastAnswer, c.LastAnswerAt, c.UpdatedAt, c.EndedAt, c.EndReason, c.Terminal, c.WaitingFor, c.LastError, c.LastErrorAt, c.ChatID)
+	_, err := tx.ExecContext(ctx, `UPDATE chat SET session_id = ?, home = ?, name = ?, name_source = ?, directory = ?, transcript_path = ?, model = ?, effort = ?, host_pid = ?, host_start = ?, wake = ?, state = ?, prompt_count = ?, last_prompt = ?, last_prompt_at = ?, last_answer = ?, last_answer_at = ?, updated_at = ?, ended_at = ?, end_reason = ?, terminal = ?, waiting_for = ?, last_error = ?, last_error_at = ?, killed_at = ? WHERE chat_id = ?`,
+		c.SessionID, c.Home, c.Name, c.NameSource, c.Directory, c.TranscriptPath, c.Model, c.Effort, c.HostPID, c.HostStart, c.Wake, c.State, c.PromptCount, c.LastPrompt, c.LastPromptAt, c.LastAnswer, c.LastAnswerAt, c.UpdatedAt, c.EndedAt, c.EndReason, c.Terminal, c.WaitingFor, c.LastError, c.LastErrorAt, c.KilledAt, c.ChatID)
 	if err != nil {
 		return fmt.Errorf("write chat %s: %w", c.ChatID, err)
 	}

@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/rezzminator/crosschat/internal/adopt"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"io"
 	"maps"
 	"os"
@@ -144,6 +146,10 @@ func (r *run) finished() bool {
 func (r *run) poll(ctx context.Context) error {
 	if err := r.reg.Reap(ctx); err != nil {
 		return fmt.Errorf("watch: reap: %w", err)
+	}
+	// keeps the state of a chat no hook reports on current; a fault is no end
+	if _, err := adopt.Scan(ctx, r.reg); err != nil {
+		jsonlog.Error("watch", "not every running engine process could be read", "error", err.Error())
 	}
 	for _, s := range r.named {
 		if s.ended {

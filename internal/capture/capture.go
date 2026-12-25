@@ -19,6 +19,7 @@ import (
 	"os"
 
 	"github.com/rezzminator/crosschat/internal/envelope"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
@@ -72,7 +73,7 @@ func Hook(ctx context.Context, reg *registry.Registry, engine string, stdin io.R
 	if !in.Record {
 		return nil
 	}
-	fromProcess(&in.Event, os.Getenv)
+	fromProcess(ctx, &in.Event, os.Getenv)
 	chat, err := reg.Record(ctx, in.Event)
 	if err != nil {
 		return fmt.Errorf("hook %s: %w", engine, err)
@@ -86,8 +87,19 @@ func Hook(ctx context.Context, reg *registry.Registry, engine string, stdin io.R
 // fromProcess adds what the hook's own environment, inherited from the engine
 // process, knows: the pane it runs in (rule 11) and, on a Start or Prompt,
 // the chat crosschat minted for that process (rule 8).
-func fromProcess(e *registry.Event, getenv func(string) string) {
-	e.Terminal = string(terminal.Here(getenv))
+//
+// An event with no host ran under a server several chats share, whose
+// environment is another chat's.
+func fromProcess(ctx context.Context, e *registry.Event, getenv func(string) string) {
+	if e.HostPID == 0 {
+		return
+	}
+	here, err := terminal.Here(ctx, getenv)
+	if err != nil {
+		// the chat keeps the terminal it was last seen in
+		jsonlog.Error("capture", "terminal unknown", "engine", e.Engine, "session", e.SessionID, "error", err.Error())
+	}
+	e.Terminal = string(here)
 	if e.Kind == registry.Start || e.Kind == registry.Prompt {
 		e.ChatID = getenv("CROSSCHAT_CHAT")
 	}

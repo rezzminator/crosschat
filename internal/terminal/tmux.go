@@ -11,15 +11,21 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rezzminator/crosschat/internal/proc"
 )
 
 const (
 	tmuxBin       = "tmux"
 	defaultSocket = "crosschat"
 	defaultSpace  = "crosschat"
+	// submitPause is how long typed text rests before its Enter: Enter right
+	// behind typed text reads as part of a paste (run live on Codex) and adds
+	// a line break instead of submitting.
+	submitPause = time.Second
 )
 
-type tmuxBackend struct{}
+type tmuxBackend struct{ owner proc.Process }
 
 func (tmuxBackend) Name() string { return "tmux" }
 
@@ -57,6 +63,49 @@ func own() []string {
 		return []string{"-S", name}
 	}
 	return []string{"-L", name}
+}
+
+// tmuxHere is the pane TMUX and TMUX_PANE name, "" when they name none.
+func tmuxHere(getenv func(string) string) Ref {
+	// TMUX is "{socket path},{server pid},{session id}"; the path itself may hold a comma.
+	fields := strings.Split(getenv("TMUX"), ",")
+	pane := getenv("TMUX_PANE")
+	if len(fields) < 3 || pane == "" {
+		return ""
+	}
+	socket := strings.Join(fields[:len(fields)-2], ",")
+	if socket == "" {
+		return ""
+	}
+	return Ref("tmux:" + socket + ":" + pane)
+}
+
+// tmuxHolds reports whether p runs in ref's pane.
+func tmuxHolds(ctx context.Context, p proc.Process, ref Ref) bool {
+	_, _, err := tmuxBackend{owner: p}.pane(ctx, ref)
+	return err == nil
+}
+
+// pane is the server and pane id of ref, once the owner is proven to run in
+// it: a tmux server started anew counts its pane ids from %0 again.
+func (b tmuxBackend) pane(ctx context.Context, ref Ref) (server []string, pane string, err error) {
+	socket, pane, ok := splitRef(ref)
+	if !ok {
+		return nil, "", unknownRef(ref)
+	}
+	server = serverOf(socket)
+	holders, err := lineageOf(b.owner)
+	if err != nil || holders == nil {
+		return server, pane, err
+	}
+	out, err := run(ctx, server, "display-message", "-p", "-t", pane, "#{pane_pid}")
+	if err != nil {
+		return nil, "", err
+	}
+	if root, err := strconv.Atoi(out); err != nil || !holders[root] {
+		return nil, "", fmt.Errorf("%w: the chat's process %d does not run in %s (pane process %q)", ErrNoTerminal, b.owner.PID, ref, out)
+	}
+	return server, pane, nil
 }
 
 func serverOf(socket string) []string { return []string{"-S", socket} }
@@ -114,69 +163,119 @@ func (tmuxBackend) Spawn(ctx context.Context, cmd Command, title, space string) 
 	return Ref("tmux:" + socket + ":" + pane), nil
 }
 
-func (tmuxBackend) Respawn(ctx context.Context, ref Ref, cmd Command) error {
-	socket, pane, ok := splitRef(ref)
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrNoTerminal, string(ref))
+func (b tmuxBackend) Respawn(ctx context.Context, ref Ref, cmd Command) (Ref, error) {
+	server, pane, err := b.pane(ctx, ref)
+	if err != nil {
+		return "", err
 	}
 	tail, err := command(cmd)
 	if err != nil {
-		return err
+		return "", err
 	}
-	_, err = run(ctx, serverOf(socket), append([]string{"respawn-pane", "-k", "-t", pane}, tail...)...)
-	return err
+	if _, err := run(ctx, server, append([]string{"respawn-pane", "-k", "-t", pane}, tail...)...); err != nil {
+		return "", err
+	}
+	return ref, nil
 }
 
 // Capture drops the blank lines tmux pads the screen with below the last text.
-func (tmuxBackend) Capture(ctx context.Context, ref Ref, tail int) (string, error) {
-	socket, pane, ok := splitRef(ref)
-	if !ok {
-		return "", fmt.Errorf("%w: %q", ErrNoTerminal, string(ref))
+func (b tmuxBackend) Capture(ctx context.Context, ref Ref, tail int) (string, error) {
+	server, pane, err := b.pane(ctx, ref)
+	if err != nil {
+		return "", err
 	}
 	if tail < 0 {
 		return "", fmt.Errorf("terminal: negative tail %d", tail)
 	}
-	out, err := run(ctx, serverOf(socket), "capture-pane", "-p", "-J", "-S", "-", "-t", pane)
+	out, err := run(ctx, server, "capture-pane", "-p", "-J", "-S", "-", "-t", pane)
 	if err != nil {
 		return "", err
 	}
-	lines := strings.Split(strings.TrimRight(out, "\n \t"), "\n")
+	return lastLines(out, tail), nil
+}
+
+// lastLines is the last tail lines of a screen, all of them for 0, without the blank ones below its last text.
+func lastLines(screen string, tail int) string {
+	lines := strings.Split(strings.TrimRight(screen, "\n \t"), "\n")
 	if tail > 0 && len(lines) > tail {
 		lines = lines[len(lines)-tail:]
 	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n")
 }
 
-func (tmuxBackend) Keys(ctx context.Context, ref Ref, keys []string, literal bool, pause time.Duration) error {
-	socket, pane, ok := splitRef(ref)
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrNoTerminal, string(ref))
+func (b tmuxBackend) Keys(ctx context.Context, ref Ref, keys []string, literal bool, pause time.Duration) error {
+	server, pane, err := b.pane(ctx, ref)
+	if err != nil {
+		return err
 	}
+	return each(ctx, keys, pause, func(key string) error { return tmuxKey(ctx, server, pane, key, literal) })
+}
+
+func tmuxKey(ctx context.Context, server []string, pane, key string, literal bool) error {
+	args := []string{"send-keys", "-t", pane}
+	if literal {
+		args = append(args, "-l")
+	}
+	_, err := run(ctx, server, append(args, "--", key)...)
+	return err
+}
+
+// each runs press on every key in order, pause apart.
+func each(ctx context.Context, keys []string, pause time.Duration, press func(string) error) error {
 	for i, key := range keys {
 		if i > 0 && pause > 0 {
-			select {
-			case <-time.After(pause):
-			case <-ctx.Done():
-				return ctx.Err()
+			if err := rest(ctx, pause); err != nil {
+				return err
 			}
 		}
-		args := []string{"send-keys", "-t", pane}
-		if literal {
-			args = append(args, "-l")
-		}
-		if _, err := run(ctx, serverOf(socket), append(args, "--", key)...); err != nil {
+		if err := press(key); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (tmuxBackend) Show(ctx context.Context, ref Ref, caller Ref) ([]string, error) {
-	socket, pane, ok := splitRef(ref)
-	if !ok {
-		return nil, fmt.Errorf("%w: %q", ErrNoTerminal, string(ref))
+func rest(ctx context.Context, pause time.Duration) error {
+	select {
+	case <-time.After(pause):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	server := serverOf(socket)
+}
+
+// Prompt types text line by line: a line break is Ctrl+J (a newline in a
+// composer; Enter would submit), then Enter.
+func (b tmuxBackend) Prompt(ctx context.Context, ref Ref, text string) error {
+	server, pane, err := b.pane(ctx, ref)
+	if err != nil {
+		return err
+	}
+	for i, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		if i > 0 {
+			if err := tmuxKey(ctx, server, pane, "C-j", false); err != nil {
+				return err
+			}
+		}
+		if line == "" {
+			continue
+		}
+		if err := tmuxKey(ctx, server, pane, line, true); err != nil {
+			return err
+		}
+	}
+	if err := rest(ctx, submitPause); err != nil {
+		return err
+	}
+	return tmuxKey(ctx, server, pane, "Enter", false)
+}
+
+func (b tmuxBackend) Show(ctx context.Context, ref Ref, caller Ref) ([]string, error) {
+	server, pane, err := b.pane(ctx, ref)
+	if err != nil {
+		return nil, err
+	}
+	socket, _, _ := splitRef(ref)
 	if _, err := run(ctx, server, "select-window", "-t", pane); err != nil {
 		return nil, err
 	}
@@ -207,12 +306,12 @@ func callerClient(ctx context.Context, server []string, pane string) (string, er
 	return client, nil
 }
 
-func (tmuxBackend) Place(ctx context.Context, ref Ref, space string) error {
-	socket, pane, ok := splitRef(ref)
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrNoTerminal, string(ref))
+func (b tmuxBackend) Place(ctx context.Context, ref Ref, space string) error {
+	server, pane, err := b.pane(ctx, ref)
+	if err != nil {
+		return err
 	}
-	server, session := serverOf(socket), spaceName(space)
+	session := spaceName(space)
 	current, err := run(ctx, server, "display-message", "-p", "-t", pane, "#{session_name}")
 	if err != nil {
 		return err
@@ -237,22 +336,33 @@ func (tmuxBackend) Place(ctx context.Context, ref Ref, space string) error {
 	return err
 }
 
-func (tmuxBackend) Close(ctx context.Context, ref Ref) error {
-	socket, pane, ok := splitRef(ref)
-	if !ok {
-		return fmt.Errorf("%w: %q", ErrNoTerminal, string(ref))
+func (b tmuxBackend) Close(ctx context.Context, ref Ref) error {
+	server, pane, err := b.pane(ctx, ref)
+	if err != nil {
+		return err
 	}
-	_, err := run(ctx, serverOf(socket), "kill-window", "-t", pane)
+	_, err = run(ctx, server, "kill-window", "-t", pane)
 	return err
 }
 
 // Alive is false for a pane that does not exist and for one whose process has exited, a server that is gone included.
-func (tmuxBackend) Alive(ctx context.Context, ref Ref) bool {
-	socket, pane, ok := splitRef(ref)
-	if !ok {
-		return false
+func (b tmuxBackend) Alive(ctx context.Context, ref Ref) (bool, error) {
+	server, pane, err := b.pane(ctx, ref)
+	var out string
+	if err == nil {
+		out, err = run(ctx, server, "display-message", "-p", "-t", pane, "#{pane_dead}")
 	}
-	out, err := run(ctx, serverOf(socket), "display-message", "-p", "-t", pane, "#{pane_dead}")
-	dead, perr := strconv.Atoi(out)
-	return err == nil && perr == nil && dead == 0
+	if err != nil {
+		for _, gone := range []string{"no server running", "No such file or directory", "Connection refused", "can't find"} {
+			if strings.Contains(err.Error(), gone) && ctx.Err() == nil {
+				return false, nil
+			}
+		}
+		if errors.Is(err, ErrNoTerminal) {
+			return false, nil
+		}
+		return false, err
+	}
+	dead, err := strconv.Atoi(out)
+	return err == nil && dead == 0, nil // tmux prints nothing for a pane it does not have
 }

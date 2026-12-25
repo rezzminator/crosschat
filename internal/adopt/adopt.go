@@ -1,0 +1,253 @@
+// Package adopt brings the chats that were open before crosschat's hooks
+// were installed into the registry: it reads this user's engine processes
+// and the engines' own stores, and types or starts nothing.
+//
+//   - Scan: this file.
+//   - stored.go: Stored, a session closed before crosschat saw it; Homes, where engines keep theirs.
+package adopt
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/paths"
+	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
+	"github.com/rezzminator/crosschat/internal/transcript"
+)
+
+// Fresh is how long a scan's result stands for the next one of this process.
+var Fresh = 2 * time.Second
+
+var last struct {
+	sync.Mutex
+	reg     *registry.Registry
+	at      time.Time
+	unnamed []error
+	err     error
+}
+
+// Scan records every interactive chat of this user whose process has not
+// loaded crosschat, and what changed in one recorded before. It leaves alone
+// a process with another HOME or another crosschat state (it belongs to
+// another registry) and one with CROSSCHAT_OFF=1. unnamed says, per process,
+// why its session cannot be told yet; err is what could not be read.
+func Scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err error) {
+	last.Lock()
+	defer last.Unlock()
+	if last.reg == reg && time.Since(last.at) < Fresh {
+		return last.unnamed, last.err
+	}
+	last.unnamed, last.err = scan(ctx, reg)
+	last.reg, last.at = reg, time.Now()
+	return last.unnamed, last.err
+}
+
+func scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err error) {
+	state, err := paths.StateDir()
+	if err != nil {
+		return nil, err
+	}
+	procs, err := proc.List()
+	if err != nil {
+		return nil, err
+	}
+	var errs error
+	for _, p := range procs {
+		name, a := adopterOf(p.Args)
+		if a == nil {
+			continue
+		}
+		err := one(ctx, reg, name, a, p, state)
+		switch {
+		case errors.Is(err, engine.ErrNoSession):
+			unnamed = append(unnamed, fmt.Errorf("%s process %d: %w", name, p.PID, err))
+		case err != nil && proc.Alive(p.PID, p.Start): // one that ended meanwhile is no chat
+			errs = errors.Join(errs, fmt.Errorf("read the chat of %s process %d: %w", name, p.PID, err))
+		}
+	}
+	return unnamed, errs
+}
+
+func adopterOf(args []string) (string, engine.Adopter) {
+	for _, name := range registry.Engines {
+		if eng, err := engine.For(name); err == nil {
+			if a, ok := eng.(engine.Adopter); ok && a.Candidate(args) {
+				return name, a
+			}
+		}
+	}
+	return "", nil
+}
+
+// one records the chat of process p, when it is ours and has none loaded.
+func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adopter, p proc.Process, state string) error {
+	env, err := proc.Env(p.PID)
+	if err != nil {
+		return err
+	}
+	getenv := func(k string) string { return env[k] }
+	theirs, err := paths.StateDirOf(getenv)
+	if err != nil || theirs != state || env["HOME"] != os.Getenv("HOME") || env["CROSSCHAT_OFF"] == "1" {
+		return nil // it answers to another registry, or to none
+	}
+	adapter, err := reg.Adapter(ctx, name, p)
+	if err != nil {
+		return err
+	}
+	if adapter.PID != 0 { // a server chats share may only deliver this one's mail
+		up, err := proc.Ancestors(adapter.PID)
+		if err != nil || slices.ContainsFunc(up, func(a proc.Process) bool { return a.PID == p.PID }) {
+			return err
+		}
+	}
+	dir, dirErr := proc.Dir(p.PID)
+	found, err := a.Adopt(engine.Running{Process: p, Env: env, Dir: dir})
+	if errors.Is(err, engine.ErrNotAChat) {
+		return nil
+	}
+	if err != nil {
+		return errors.Join(err, dirErr)
+	}
+	e := found.Event
+	e.HostPID, e.HostStart, e.Read = p.PID, p.Start, true
+	if e.BornAt == 0 {
+		if began, err := proc.StartedAt(p.Start); err == nil {
+			e.BornAt = began.UnixMilli()
+		}
+	}
+	c, held, err := place(ctx, reg, &e, getenv)
+	if err != nil || e.Kind == 0 {
+		return err
+	}
+	if err := say(&e, c); err != nil {
+		return err
+	}
+	if c.Terminal == "" || c.HostPID != p.PID || c.HostStart != p.Start {
+		ref, err := terminal.Of(ctx, p, getenv)
+		if err != nil {
+			return err
+		}
+		e.Terminal = string(ref)
+	}
+	if held && e.Kind == registry.Refresh && same(c, e) {
+		return nil
+	}
+	if c, err = reg.Record(ctx, e); err != nil {
+		return err
+	}
+	if c.Launch == "" {
+		raw := found.Launch.Encode()
+		_, err = reg.Set(ctx, c.ChatID, registry.Patch{Launch: &raw})
+	}
+	return err
+}
+
+// place decides what e tells the registry: its Kind, and the chat it is
+// about when one is held. A Kind of 0 is nothing.
+func place(ctx context.Context, reg *registry.Registry, e *registry.Event, getenv func(string) string) (registry.Chat, bool, error) {
+	c, held, err := reg.BySession(ctx, e.Engine, e.SessionID)
+	if err != nil {
+		return c, false, err
+	}
+	here := c.HostPID == e.HostPID && c.HostStart == e.HostStart
+	switch {
+	case held && c.Running() && (here || c.HostPID == 0):
+		e.Kind = registry.Refresh
+		return c, true, nil
+	case held && here && c.EndReason != "replaced":
+		return c, true, nil // the process reported its own end and is on its way out
+	case held && c.Running() && proc.Alive(c.HostPID, c.HostStart):
+		return c, true, nil // open in two processes: the one recorded keeps it
+	case held: // the session was resumed in this process
+		e.Kind, e.Source = registry.Start, "resume"
+		return c, true, nil
+	}
+	if e.Engine == "claude" { // one session at a time, listed as it changes: a /clear
+		chats, err := reg.OnHost(ctx, e.Engine, e.HostPID, e.HostStart)
+		if err != nil {
+			return c, false, err
+		}
+		if len(chats) == 1 {
+			e.Kind, e.Source = registry.Start, "clear"
+			return chats[0], true, nil
+		}
+	}
+	e.Kind = registry.Refresh
+	if e.ChatID = getenv("CROSSCHAT_CHAT"); e.ChatID != "" {
+		e.Kind, e.Source = registry.Start, "startup"
+	}
+	return registry.Chat{Engine: e.Engine, SessionID: e.SessionID, Home: e.Home, TranscriptPath: e.TranscriptPath}, false, nil
+}
+
+// say adds what the chat's transcript says to e, unless the file has not
+// changed since the chat was last written. A chat with no transcript yet has
+// said nothing.
+func say(e *registry.Event, c registry.Chat) error {
+	c.Engine, c.SessionID, c.Home = e.Engine, e.SessionID, e.Home
+	if e.TranscriptPath != "" {
+		c.TranscriptPath = e.TranscriptPath
+	} else if e.Kind == registry.Start {
+		c.TranscriptPath = ""
+	}
+	r, err := transcript.For(e.Engine)
+	if err != nil {
+		return err
+	}
+	if c.TranscriptPath == "" {
+		c.TranscriptPath, err = r.Locate(e.Home, e.SessionID)
+		if errors.Is(err, transcript.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		e.TranscriptPath = c.TranscriptPath
+	} else if info, err := os.Stat(c.TranscriptPath); err == nil && e.Kind == registry.Refresh && e.Engine != "opencode" && info.ModTime().UnixMilli() < c.UpdatedAt {
+		return nil
+	}
+	e.At = time.Now() // before the read: what is written after it is read next time
+	f, err := r.Facts(c)
+	if err != nil {
+		return err
+	}
+	e.Said = registry.Said{Prompt: f.Prompt, PromptAt: f.PromptAt, Answer: f.Answer, AnswerAt: f.AnswerAt}
+	if e.State == "" {
+		switch f.Turn {
+		case transcript.TurnOpen:
+			e.State = registry.StateBusy
+		case transcript.TurnEnded:
+			e.State = registry.StateIdle
+		}
+	}
+	for _, field := range []struct {
+		dst *string
+		src string
+	}{{&e.Directory, f.Directory}, {&e.Model, f.Model}, {&e.Effort, f.Effort}} {
+		if field.src != "" {
+			*field.dst = field.src
+		}
+	}
+	return nil
+}
+
+// same reports whether e tells nothing new about c.
+func same(c registry.Chat, e registry.Event) bool {
+	for _, f := range [][2]string{{c.State, e.State}, {c.WaitingFor, e.WaitingFor}, {c.Wake, e.Wake},
+		{c.Terminal, e.Terminal}, {c.Directory, e.Directory}, {c.TranscriptPath, e.TranscriptPath}, {c.Model, e.Model}, {c.Effort, e.Effort}} {
+		if f[1] != "" && f[0] != f[1] {
+			return false
+		}
+	}
+	if name := registry.CleanName(e.Name); name != "" && name != c.Name && c.Takes(e.NameSource) {
+		return false
+	}
+	return c.HostPID == e.HostPID && e.Said.PromptAt <= c.LastPromptAt && e.Said.AnswerAt <= c.LastAnswerAt
+}

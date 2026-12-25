@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
@@ -252,6 +254,23 @@ func TestPassRefreshesThenDeliversOrReleases(t *testing.T) {
 	if m, err := reg.Message(ctx, id); err != nil || m.DeliveredAt == 0 {
 		t.Fatalf("message after inject = %+v, %v; want delivered", m, err)
 	}
+	// A terminal that took the prompt and never answered may have typed it: sent once, never again.
+	doubted, err := reg.Send(ctx, chat, nil, "tester", "two", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sent := 0
+	for range 2 {
+		if err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, func(context.Context, registry.Chat, string) error {
+			sent++
+			return fmt.Errorf("wake: %w", terminal.ErrUnconfirmed)
+		}, noPerform, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if m, err := reg.Message(ctx, doubted); err != nil || sent != 1 || m.DeliveredAt == 0 || m.FailedReason != "wake: sent, not confirmed" {
+		t.Fatalf("unconfirmed message sent %d times = %+v, %v; want once, delivered with the doubt noted", sent, m, err)
+	}
 	if m, err := reg.Message(ctx, elsewhere); err != nil || m.ClaimedAt != 0 || m.DeliveredAt != 0 || m.Attempts != 0 {
 		t.Fatalf("other host's message = %+v, %v; want untouched", m, err)
 	}
@@ -380,5 +399,155 @@ func TestInterruptReadsTheChatAgainBeforeJudgingItIdle(t *testing.T) {
 	why := interrupt(ctx, reg, fakeEngine{name: "claude"}, stale, perform)
 	if why != "" || strings.Join(performed, ",") != "interrupt" {
 		t.Fatalf("interrupt = %q, performed %q; want \"\", [interrupt]", why, performed)
+	}
+}
+
+// paneBackend is a pane that shows screen and records what is typed.
+type paneBackend struct {
+	terminal.Backend // every other act panics
+	screen           string
+	err              error
+	typed            *[]string
+}
+
+func (b paneBackend) Capture(context.Context, terminal.Ref, int) (string, error) {
+	return b.screen, nil
+}
+func (b paneBackend) Prompt(_ context.Context, _ terminal.Ref, text string) error {
+	*b.typed = append(*b.typed, text)
+	return b.err
+}
+
+// inputEngine is a fakeEngine whose screen is its input's text.
+type inputEngine struct{ fakeEngine }
+
+func (inputEngine) Input(screen string) (string, bool) { return screen, true }
+
+func TestDeliverTypesACommandIntoTheChatsOwnInput(t *testing.T) {
+	ctx := context.Background()
+	defer func(f func(terminal.Ref, proc.Process) (terminal.Backend, error)) { terminalFor = f }(terminalFor)
+	host := self(t)
+	for _, row := range []struct {
+		name, terminal, screen string
+		err                    error
+		typed                  []string
+		delivered              bool
+		attempts               int
+		reason                 string
+	}{
+		{"typed bare", "tmux:/s:%1", "", nil, []string{"/compact keep the plan"}, true, 1, ""},
+		{"unconfirmed", "tmux:/s:%2", "", terminal.ErrUnconfirmed, []string{"/compact keep the plan"}, true, 1, "sent, not confirmed"},
+		{"a draft", "tmux:/s:%3", "half a", nil, nil, false, 0, errInputHeld.Error()},
+		{"no terminal", "", "", nil, nil, false, 1, `a command is typed into the chat's own terminal: no terminal: ""`},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+			c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start, Terminal: row.terminal})
+			if err != nil {
+				t.Fatal(err)
+			}
+			id, err := reg.Send(ctx, c, nil, "tester", "/compact keep the plan", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var typed []string
+			terminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
+				if ref == "" || owner.PID != host.PID || owner.Start != host.Start {
+					return terminal.For(ref, owner)
+				}
+				return paneBackend{screen: row.screen, err: row.err, typed: &typed}, nil
+			}
+			inject := func(context.Context, registry.Chat, string) error { return fmt.Errorf("injected a command") }
+			err = Pass(ctx, reg, inputEngine{fakeEngine{name: "claude"}}, host, inject, noPerform, false)
+			if (err != nil) != (row.terminal == "") {
+				t.Fatalf("Pass = %v", err)
+			}
+			m, err := reg.Message(ctx, id)
+			if err != nil || !slices.Equal(typed, row.typed) || (m.DeliveredAt != 0) != row.delivered || m.ClaimedAt != 0 != row.delivered || m.Attempts != row.attempts || m.FailedReason != row.reason {
+				t.Fatalf("typed %q, message %+v, %v; want %q, delivered %v, attempts %d, reason %q", typed, m, err, row.typed, row.delivered, row.attempts, row.reason)
+			}
+		})
+	}
+}
+
+// sharerEngine is a fakeEngine whose host is a server its chats share.
+type sharerEngine struct{ fakeEngine }
+
+func (sharerEngine) SharedServer(proc.Process) bool { return true }
+
+// screen is a live process of a chat, one per call.
+func screen(t *testing.T) proc.Process {
+	t.Helper()
+	cmd := exec.Command("sleep", "600")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	start, err := proc.Start(cmd.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return proc.Process{PID: cmd.Process.Pid, Start: start}
+}
+
+// A server chats share holds one adapter for all of them, so it takes the
+// mail of every chat of its home that no other adapter serves.
+func TestPassServesEveryChatOfASharedServersHome(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+	other := screen(t)
+	rows := []struct {
+		name    string
+		edit    func(*registry.Event)
+		adapter proc.Process
+		served  bool
+	}{
+		{"on its own screen", func(*registry.Event) {}, proc.Process{}, true},
+		{"screen not found yet", func(e *registry.Event) { e.HostPID, e.HostStart = 0, "" }, proc.Process{}, true},
+		{"its adapter died", func(*registry.Event) {}, proc.Process{PID: other.PID, Start: "0"}, true},
+		{"served already", func(*registry.Event) {}, other, false},
+		{"another home", func(e *registry.Event) { e.Home = "/invented/home" }, proc.Process{}, false},
+		{"another engine", func(e *registry.Event) { e.Engine = "opencode" }, proc.Process{}, false},
+	}
+	chats := map[string]registry.Chat{}
+	for i, row := range rows {
+		p := screen(t)
+		e := registry.Event{Kind: registry.Start, Engine: "codex", SessionID: fmt.Sprintf("s%d", i), Home: home, HostPID: p.PID, HostStart: p.Start}
+		row.edit(&e)
+		c, err := reg.Record(ctx, e)
+		if err == nil && row.adapter.PID != 0 {
+			err = reg.Load(ctx, e.Engine, p, row.adapter)
+		}
+		if err == nil {
+			_, err = reg.Send(ctx, c, nil, "tester", "hello", false)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		chats[row.name] = c
+	}
+	took := map[string]int{}
+	for range 2 { // the second pass serves the chats the first took over
+		if err := Pass(ctx, reg, sharerEngine{fakeEngine{name: "codex"}}, self(t), func(_ context.Context, c registry.Chat, _ string) error {
+			took[c.ChatID]++
+			_, err := reg.Send(ctx, c, nil, "tester", "again", false)
+			return err
+		}, noPerform, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range rows {
+		c, want := chats[row.name], 0
+		if row.served {
+			want = 2
+		}
+		if took[c.ChatID] != want {
+			t.Errorf("%s: %d messages taken; want %d", row.name, took[c.ChatID], want)
+		}
+		if unjoined, err := reg.Unjoined(ctx, c); err != nil || unjoined != (row.adapter.Start != other.Start && !row.served) {
+			t.Errorf("%s: unjoined = %v, %v", row.name, unjoined, err)
+		}
 	}
 }

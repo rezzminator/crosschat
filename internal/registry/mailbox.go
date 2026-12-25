@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -55,21 +57,35 @@ const (
 
 const messageColumns = "message_id, to_chat, from_chat, from_label, body, awaits_answer, created_at, claimed_at, claimed_by, attempts, delivered_at, failed_reason, after_id, interrupt, schedule_id"
 
-// queryClaim claims every pending message of one chat in one statement, so two
-// claimers racing for a message never both get it. A row with an after_id
-// waits until that message was delivered and its chat finished a turn after
-// the delivery, with an answer or an error, and is idle again.
-var queryClaim = `UPDATE message SET claimed_at = ?, claimed_by = ?, attempts = attempts + 1
-WHERE to_chat = ? AND delivered_at = 0 AND claimed_at = 0 AND attempts < ? AND ` + afterSettled("message") + `
-RETURNING ` + messageColumns
+// queryWaiting is every pending message of one chat that may go now, oldest
+// first, with the head of its body. A row with an after_id waits until that
+// message was delivered and its chat finished a turn after the delivery, with
+// an answer or an error, and is idle again.
+var queryWaiting = `SELECT message_id, substr(body, 1, 200), attempts, interrupt FROM message
+WHERE to_chat = ? AND delivered_at = 0 AND claimed_at = 0 AND ` + afterSettled("message") + ` ORDER BY message_id`
+
+// command is how a body starts that is typed as the engine's own command
+// instead of read as a message: "/compact", "/review main", never "/a/path".
+var command = regexp.MustCompile(`^/[A-Za-z][\w:-]*(\s|$)`)
+
+// IsCommand reports whether body is a command of the receiver's engine.
+func IsCommand(body string) bool { return command.MatchString(body) }
 
 // afterSettled is the SQL condition that the message row m may go: it has no
 // after_id, or that message was delivered and its chat is idle again after a
-// turn that ended past the delivery.
+// turn that ended past the delivery. A command may start no turn: it has
+// settled once its chat was idle commandSettle after the delivery.
+// shortcut: SQL reads any body starting "/{letter}" as a command; a path as
+// a first word lets the next message go early when its turn starts late.
 func afterSettled(m string) string {
 	return `(` + m + `.after_id = 0 OR EXISTS (SELECT 1 FROM message p JOIN chat c ON c.chat_id = p.to_chat
-  WHERE p.message_id = ` + m + `.after_id AND p.delivered_at > 0 AND max(c.last_answer_at, c.last_error_at) > p.delivered_at AND c.state = 'idle'))`
+  WHERE p.message_id = ` + m + `.after_id AND p.delivered_at > 0 AND c.state = 'idle' AND (max(c.last_answer_at, c.last_error_at) > p.delivered_at
+    OR (p.body GLOB '/[A-Za-z]*' AND p.delivered_at < CAST(unixepoch('subsec') * 1000 AS INTEGER) - ` + strconv.Itoa(commandSettle) + `))))`
 }
+
+// commandSettle is how long after its delivery, in ms, a command with an idle
+// chat counts as done.
+const commandSettle = 5000
 
 // Send stores a message to a chat; from is nil when the sender is not a chat.
 func (r *Registry) Send(ctx context.Context, to Chat, from *Chat, fromLabel, body string, awaitsAnswer bool) (int64, error) {
@@ -108,18 +124,25 @@ func post(ctx context.Context, db execer, m Mail, ms int64) (int64, error) {
 	return id, nil
 }
 
-// Claim marks every unclaimed, undelivered message of chatID as claimed by
-// by and returns them oldest first. The wake path skips a message already
-// released WakeAttempts times.
+// Claim marks what one delivery by by takes of chatID's pending mail and
+// returns it oldest first: every message up to the first command. A command
+// goes alone, by the wake path only, into an idle chat (a headless one starts
+// a turn with it) or, asking to interrupt, a busy one. The wake path skips a
+// message already released WakeAttempts times; such a command holds nothing back.
 func (r *Registry) Claim(ctx context.Context, chatID, by string) ([]Message, error) {
 	if by != ByWake && by != ByHook {
 		return nil, fmt.Errorf("claim: unknown claimer %q", by)
 	}
-	limit := WakeAttempts
-	if by == ByHook {
-		limit = 1 << 30
+	ids, err := r.claimable(ctx, chatID, by)
+	if err != nil {
+		return nil, fmt.Errorf("claim the mail of chat %s: %w", chatID, err)
 	}
-	rows, err := r.db.QueryContext(ctx, queryClaim, clock().UnixMilli(), by, chatID, limit)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	args := append([]any{clock().UnixMilli(), by}, ids...)
+	// One statement: two claimers racing for a message never both get it.
+	rows, err := r.db.QueryContext(ctx, "UPDATE message SET claimed_at = ?, claimed_by = ?, attempts = attempts + 1 WHERE delivered_at = 0 AND claimed_at = 0 AND message_id IN (?"+strings.Repeat(", ?", len(ids)-1)+") RETURNING "+messageColumns, args...)
 	if err != nil {
 		return nil, fmt.Errorf("claim the mail of chat %s: %w", chatID, err)
 	}
@@ -129,6 +152,44 @@ func (r *Registry) Claim(ctx context.Context, chatID, by string) ([]Message, err
 	}
 	slices.SortFunc(out, func(a, b Message) int { return int(a.ID - b.ID) })
 	return out, nil
+}
+
+func (r *Registry) claimable(ctx context.Context, chatID, by string) ([]any, error) {
+	rows, err := r.db.QueryContext(ctx, queryWaiting, chatID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []any
+	for rows.Next() {
+		var m Message
+		if err := rows.Scan(&m.ID, &m.Body, &m.Attempts, &m.Interrupt); err != nil {
+			return nil, err
+		}
+		tired := m.Attempts >= WakeAttempts
+		if tired && (by == ByWake || IsCommand(m.Body)) {
+			continue
+		}
+		if !IsCommand(m.Body) {
+			ids = append(ids, m.ID)
+			continue
+		}
+		if by == ByHook || len(ids) > 0 {
+			return ids, nil
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		c, err := r.Get(ctx, chatID)
+		if err != nil {
+			return nil, err
+		}
+		if m.Interrupt || c.State == StateIdle || c.Hosting == HostingHeadless {
+			return []any{m.ID}, nil
+		}
+		return nil, nil
+	}
+	return ids, rows.Err()
 }
 
 // Delivered marks claimed messages delivered, all of them or none: one
@@ -152,6 +213,23 @@ func (r *Registry) Delivered(ctx context.Context, ids ...int64) error {
 func (r *Registry) Release(ctx context.Context, id int64, reason string) error {
 	if _, err := r.db.ExecContext(ctx, "UPDATE message SET claimed_at = 0, claimed_by = '', failed_reason = ? WHERE message_id = ? AND delivered_at = 0", reason, id); err != nil {
 		return fmt.Errorf("release message %d: %w", id, err)
+	}
+	return nil
+}
+
+// Defer clears a message's claim without counting the attempt: its receiver
+// cannot take it yet, reason says why.
+func (r *Registry) Defer(ctx context.Context, id int64, reason string) error {
+	if _, err := r.db.ExecContext(ctx, "UPDATE message SET claimed_at = 0, claimed_by = '', attempts = max(attempts - 1, 0), failed_reason = ? WHERE message_id = ? AND delivered_at = 0", reason, id); err != nil {
+		return fmt.Errorf("put message %d back: %w", id, err)
+	}
+	return nil
+}
+
+// NotePending stores on every undelivered message of chatID why it waits.
+func (r *Registry) NotePending(ctx context.Context, chatID, reason string) error {
+	if _, err := r.db.ExecContext(ctx, "UPDATE message SET failed_reason = ? WHERE to_chat = ? AND delivered_at = 0", reason, chatID); err != nil {
+		return fmt.Errorf("note on the mail of chat %s: %w", chatID, err)
 	}
 	return nil
 }

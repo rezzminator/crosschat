@@ -1,16 +1,20 @@
 // Package address turns the text a person or model types into exactly one
 // chat, and a chat into the shortest text that names it.
 //
-//   - Resolve: name#hex, then an engine session id, then a chat id prefix, then a name.
+//   - Resolve: self, a terminal, name#hex, then an engine session id, then a chat id prefix, then a name.
+//   - WithSelf: who "self" and "me" are.
 //   - Of: the shortest unique address of a chat.
 //   - ErrNotFound, ErrAmbiguous: the two failures that are not registry errors.
 package address
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/rezzminator/crosschat/internal/adopt"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/registry"
 )
 
@@ -48,9 +52,12 @@ func (e *ErrAmbiguous) Error() string {
 }
 
 // Resolve finds the one chat text names, after reaping chats whose host is
-// gone. The first rule that matches anything wins: name#hex; an exact engine
-// session id anywhere in a chat's chain; a chat id prefix of 8 or more
-// characters; a name, among running chats first, else among ended ones.
+// gone and bringing in those no hook reported. "self" and "me" are the calling
+// chat. Else the first rule that matches anything wins: the exact terminal a
+// running chat shows in; name#hex; an exact engine session id anywhere in a
+// chat's chain; a chat id prefix of 8 or more characters; a name, among
+// running chats first, else among ended ones; the whole id of a session an
+// engine's store holds and no chat has.
 func Resolve(ctx context.Context, reg *registry.Registry, text string) (registry.Chat, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
@@ -59,7 +66,11 @@ func Resolve(ctx context.Context, reg *registry.Registry, text string) (registry
 	if err := reg.Reap(ctx); err != nil {
 		return registry.Chat{}, err
 	}
-	for _, rule := range []func(context.Context, *registry.Registry, string) ([]registry.Chat, error){byNameHash, bySession, byIDPrefix, byName} {
+	if IsSelf(text) {
+		return self(ctx, reg, text)
+	}
+	unnamed, scanErr := adopt.Scan(ctx, reg)
+	for _, rule := range []func(context.Context, *registry.Registry, string) ([]registry.Chat, error){byTerminal, byNameHash, bySession, byIDPrefix, byName} {
 		matched, err := rule(ctx, reg, text)
 		if err != nil {
 			return registry.Chat{}, err
@@ -73,7 +84,67 @@ func Resolve(ctx context.Context, reg *registry.Registry, text string) (registry
 			return registry.Chat{}, ambiguous(ctx, reg, text, matched)
 		}
 	}
-	return registry.Chat{}, &ErrNotFound{Address: text}
+	if scanErr != nil { // the chat may be one that could not be read
+		return registry.Chat{}, fmt.Errorf("no recorded chat matches %q, and the running ones could not all be read: %w", text, scanErr)
+	}
+	c, found, err := adopt.Stored(ctx, reg, text)
+	if err != nil {
+		return registry.Chat{}, err
+	}
+	if !found {
+		return registry.Chat{}, &ErrNotFound{Address: text}
+	}
+	if len(unnamed) > 0 {
+		// Recorded as ended; one of these processes may still run it, and a
+		// second one resuming it would write into the same session.
+		jsonlog.Error("address", "a stored session may be running", "session", text, "unnamed", errors.Join(unnamed...).Error())
+	}
+	return c, nil
+}
+
+type selfKey struct{}
+
+// WithSelf makes "self" and "me" name the chat who finds, asked only when an
+// address says so.
+func WithSelf(ctx context.Context, who func(context.Context, *registry.Registry) (*registry.Chat, error)) context.Context {
+	return context.WithValue(ctx, selfKey{}, who)
+}
+
+// IsSelf reports whether text names the calling chat.
+func IsSelf(text string) bool {
+	return strings.EqualFold(text, "self") || strings.EqualFold(text, "me")
+}
+
+func self(ctx context.Context, reg *registry.Registry, text string) (registry.Chat, error) {
+	who, ok := ctx.Value(selfKey{}).(func(context.Context, *registry.Registry) (*registry.Chat, error))
+	if !ok {
+		return registry.Chat{}, &ErrNotFound{Address: text}
+	}
+	c, err := who(ctx, reg)
+	if err != nil {
+		return registry.Chat{}, fmt.Errorf("%q is the calling chat: %w", text, err)
+	}
+	if c == nil {
+		return registry.Chat{}, &ErrNotFound{Address: text}
+	}
+	return *c, nil
+}
+
+func byTerminal(ctx context.Context, reg *registry.Registry, text string) ([]registry.Chat, error) {
+	if !strings.Contains(text, ":/") { // "{terminal}:{socket path}:{pane}"
+		return nil, nil
+	}
+	running, err := reg.Running(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []registry.Chat
+	for _, c := range running {
+		if c.Terminal == text {
+			out = append(out, c)
+		}
+	}
+	return out, nil
 }
 
 func ambiguous(ctx context.Context, reg *registry.Registry, text string, chats []registry.Chat) error {
@@ -190,6 +261,9 @@ func Of(ctx context.Context, reg *registry.Registry, c registry.Chat) (string, e
 // name rule (name#hex, an engine session id, a chat id prefix) and reach
 // anything other than c alone.
 func shadowed(ctx context.Context, reg *registry.Registry, c registry.Chat) (bool, error) {
+	if IsSelf(c.Name) {
+		return true, nil
+	}
 	for _, rule := range []func(context.Context, *registry.Registry, string) ([]registry.Chat, error){byNameHash, bySession, byIDPrefix} {
 		matched, err := rule(ctx, reg, c.Name)
 		if err != nil {

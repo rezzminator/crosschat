@@ -43,7 +43,8 @@ type Chat struct {
 	WaitingFor  string `json:"waiting_for"`
 	LastError   string `json:"last_error"`
 	LastErrorAt int64  `json:"last_error_at"`
-	KillAt      int64  `json:"kill_at"` // a pending kill, 0 none
+	KillAt      int64  `json:"kill_at"`   // a pending kill, 0 none
+	KilledAt    int64  `json:"killed_at"` // hidden from ls by a kill, 0 not
 	RunnerPID   int    `json:"runner_pid"`
 	RunnerStart string `json:"runner_start"`
 }
@@ -96,13 +97,13 @@ func (c Chat) LastActivity() int64 {
 	return max(c.BornAt, c.LastPromptAt, c.LastAnswerAt, c.EndedAt)
 }
 
-const chatColumns = `chat_id, engine, session_id, home, name, name_source, directory, transcript_path, model, effort, origin, host_pid, host_start, wake, state, prompt_count, last_prompt, last_prompt_at, last_answer, last_answer_at, born_at, updated_at, ended_at, end_reason, hosting, terminal, launch, parent_chat, space, waiting_for, last_error, last_error_at, kill_at, runner_pid, runner_start`
+const chatColumns = `chat_id, engine, session_id, home, name, name_source, directory, transcript_path, model, effort, origin, host_pid, host_start, wake, state, prompt_count, last_prompt, last_prompt_at, last_answer, last_answer_at, born_at, updated_at, ended_at, end_reason, hosting, terminal, launch, parent_chat, space, waiting_for, last_error, last_error_at, kill_at, killed_at, runner_pid, runner_start`
 
 type scanner interface{ Scan(...any) error }
 
 func scanChat(row scanner) (Chat, error) {
 	var c Chat
-	err := row.Scan(&c.ChatID, &c.Engine, &c.SessionID, &c.Home, &c.Name, &c.NameSource, &c.Directory, &c.TranscriptPath, &c.Model, &c.Effort, &c.Origin, &c.HostPID, &c.HostStart, &c.Wake, &c.State, &c.PromptCount, &c.LastPrompt, &c.LastPromptAt, &c.LastAnswer, &c.LastAnswerAt, &c.BornAt, &c.UpdatedAt, &c.EndedAt, &c.EndReason, &c.Hosting, &c.Terminal, &c.Launch, &c.ParentChat, &c.Space, &c.WaitingFor, &c.LastError, &c.LastErrorAt, &c.KillAt, &c.RunnerPID, &c.RunnerStart)
+	err := row.Scan(&c.ChatID, &c.Engine, &c.SessionID, &c.Home, &c.Name, &c.NameSource, &c.Directory, &c.TranscriptPath, &c.Model, &c.Effort, &c.Origin, &c.HostPID, &c.HostStart, &c.Wake, &c.State, &c.PromptCount, &c.LastPrompt, &c.LastPromptAt, &c.LastAnswer, &c.LastAnswerAt, &c.BornAt, &c.UpdatedAt, &c.EndedAt, &c.EndReason, &c.Hosting, &c.Terminal, &c.Launch, &c.ParentChat, &c.Space, &c.WaitingFor, &c.LastError, &c.LastErrorAt, &c.KillAt, &c.KilledAt, &c.RunnerPID, &c.RunnerStart)
 	return c, err
 }
 

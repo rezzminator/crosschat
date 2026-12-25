@@ -20,6 +20,9 @@ type scheduleRow struct {
 	Next  string `json:"next"`
 	Every string `json:"every,omitempty"`
 	Body  string `json:"body"`
+	// The last time it fired, and why that message is not delivered.
+	LastAt    string `json:"last_at,omitempty"`
+	LastError string `json:"last_error,omitempty"`
 }
 
 // scheduleTool arms, lists or removes a message a chat gets later: the rows
@@ -147,8 +150,22 @@ func scheduleList(ctx context.Context, reg *registry.Registry) (Result, error) {
 		if s.EveryMS > 0 {
 			row.Every = schedule.Format(time.Duration(s.EveryMS) * time.Millisecond)
 		}
+		m, fired, err := reg.LastFired(ctx, s.ID)
+		if err != nil {
+			return Result{}, err
+		}
+		if fired {
+			row.LastAt = when(m.CreatedAt)
+			if m.DeliveredAt == 0 {
+				row.LastError = m.FailedReason
+			}
+		}
 		rows = append(rows, row)
-		lines = append(lines, fmt.Sprintf("%d\t%s\t%s\t%s\t%s", row.ID, row.To, row.Next, dash(row.Every), strings.Join(strings.Fields(row.Body), " ")))
+		line := fmt.Sprintf("%d\t%s\t%s\t%s\t%s", row.ID, row.To, row.Next, dash(row.Every), strings.Join(strings.Fields(row.Body), " "))
+		if row.LastError != "" {
+			line += "\tlast fired " + row.LastAt + ", not delivered: " + row.LastError
+		}
+		lines = append(lines, line)
 	}
 	if len(rows) == 0 {
 		return Result{Text: "no schedules", Data: rows}, nil

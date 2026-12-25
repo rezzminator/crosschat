@@ -105,6 +105,12 @@ func (r *Registry) OnHost(ctx context.Context, engine string, pid int, start str
 	return r.query(ctx, fmt.Sprintf("list the chats of %s host %d", engine, pid), queryOnHost, pid, engine, start)
 }
 
+// Hidden lists up to limit ended chats a kill hid (hidden) or those none did,
+// the latest ended first.
+func (r *Registry) Hidden(ctx context.Context, hidden bool, limit int) ([]Chat, error) {
+	return r.query(ctx, "list ended chats", "SELECT "+chatColumns+" FROM chat WHERE state = 'ended' AND (killed_at > 0) = ? ORDER BY ended_at DESC, born_at DESC LIMIT ?", hidden, limit)
+}
+
 // Ended lists up to limit ended chats, the latest ended first.
 func (r *Registry) Ended(ctx context.Context, limit int) ([]Chat, error) {
 	return r.query(ctx, "list ended chats", "SELECT "+chatColumns+" FROM chat WHERE state = 'ended' ORDER BY ended_at DESC, born_at DESC LIMIT ?", limit)

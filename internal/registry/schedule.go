@@ -54,6 +54,22 @@ func (r *Registry) Schedules(ctx context.Context) ([]Schedule, error) {
 	return out, nil
 }
 
+// LastFired is the newest message schedule id fired; false when it never did.
+func (r *Registry) LastFired(ctx context.Context, id int64) (Message, bool, error) {
+	rows, err := r.db.QueryContext(ctx, "SELECT "+messageColumns+" FROM message WHERE schedule_id = ? ORDER BY message_id DESC LIMIT 1", id)
+	if err != nil {
+		return Message{}, false, fmt.Errorf("read the last fire of schedule %d: %w", id, err)
+	}
+	out, err := scanMessages(rows)
+	if err != nil {
+		return Message{}, false, fmt.Errorf("read the last fire of schedule %d: %w", id, err)
+	}
+	if len(out) == 0 {
+		return Message{}, false, nil
+	}
+	return out[0], true, nil
+}
+
 // RemoveSchedule deletes one schedule.
 func (r *Registry) RemoveSchedule(ctx context.Context, id int64) error {
 	res, err := r.db.ExecContext(ctx, "DELETE FROM schedule WHERE schedule_id = ?", id)

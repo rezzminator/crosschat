@@ -54,8 +54,8 @@ func TestOpenCreatesAPrivateDatabaseAndRefusesANewerSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := r.Schema(ctx); err != nil || n != 2 {
-		t.Fatalf("Schema() = %d, %v; want 2", n, err)
+	if n, err := r.Schema(ctx); err != nil || n != 3 {
+		t.Fatalf("Schema() = %d, %v; want 3", n, err)
 	}
 	for p, want := range map[string]os.FileMode{dir: 0o700, path: 0o600} {
 		info, err := os.Stat(p)
@@ -63,12 +63,12 @@ func TestOpenCreatesAPrivateDatabaseAndRefusesANewerSchema(t *testing.T) {
 			t.Fatalf("mode of %s = %v, %v; want %v", p, info.Mode().Perm(), err, want)
 		}
 	}
-	if _, err := r.db.Exec("UPDATE meta SET value = '3' WHERE key = 'schema'"); err != nil {
+	if _, err := r.db.Exec("UPDATE meta SET value = '4' WHERE key = 'schema'"); err != nil {
 		t.Fatal(err)
 	}
 	r.Close()
 	_, err = Open(ctx, path)
-	want := "open database " + path + ": database schema 3 is newer than this binary's schema 2; update crosschat"
+	want := "open database " + path + ": database schema 4 is newer than this binary's schema 3; update crosschat"
 	if err == nil || err.Error() != want {
 		t.Fatalf("Open(newer) error = %v; want %q", err, want)
 	}
@@ -460,7 +460,7 @@ func TestLookupsUseTheirIndexAt10000Chats(t *testing.T) {
 		{"chat id prefix", queryIDPrefix, []any{"0190004d", "0190004d~"}, "SEARCH chat USING INDEX sqlite_autoindex_chat_1 (chat_id>? AND chat_id<?)"},
 		{"running", queryRunning, nil, "SEARCH chat USING INDEX chat_running (host_pid>?)"},
 		{"host", queryOnHost, []any{1077, "claude", ""}, "SEARCH chat USING INDEX chat_running (host_pid=?)"},
-		{"pending mail", queryClaim, []any{1, "wake", "x", 5}, "SEARCH message USING INDEX message_pending (to_chat=?)"},
+		{"pending mail", queryWaiting, []any{"x"}, "SEARCH message USING INDEX message_pending (to_chat=?)"},
 	} {
 		plan := explain(t, r.db, row.query, row.args...)
 		if plan[0] != row.want {
@@ -560,6 +560,105 @@ func TestClaimHoldsAnAfterRowUntilItsTurnSettled(t *testing.T) {
 		}
 		if got := claim(); got != step.want {
 			t.Fatalf("%s: claimed %q; want %q", step.name, got, step.want)
+		}
+	}
+}
+
+func TestClaimTakesACommandAloneIntoAnIdleChat(t *testing.T) {
+	ctx := context.Background()
+	for _, row := range []struct {
+		name    string
+		mail    []string // a leading "!" asks to interrupt
+		state   string
+		hosting string
+		by      string
+		tired   bool // the first message has no wake attempt left
+		want    string
+	}{
+		{"messages up to the command", []string{"a", "b", "/compact", "c"}, StateIdle, HostingPane, ByWake, false, "a,b"},
+		{"the command alone", []string{"/compact", "/clear", "c"}, StateIdle, HostingPane, ByWake, false, "/compact"},
+		{"with arguments", []string{"/review:deep main now"}, StateIdle, HostingPane, ByWake, false, "/review:deep main now"},
+		{"a busy chat keeps it waiting", []string{"/compact", "c"}, StateBusy, HostingPane, ByWake, false, ""},
+		{"a busy chat it interrupts", []string{"!/compact", "c"}, StateBusy, HostingPane, ByWake, false, "/compact"},
+		{"a waiting chat keeps it waiting", []string{"/compact"}, StateWaiting, HostingPane, ByWake, false, ""},
+		{"a headless chat starts a turn with it", []string{"/compact", "c"}, StateBusy, HostingHeadless, ByWake, false, "/compact"},
+		{"a hook leaves it", []string{"/compact", "c"}, StateIdle, HostingPane, ByHook, false, ""},
+		{"a hook stops at it", []string{"a", "/compact", "c"}, StateIdle, HostingPane, ByHook, false, "a"},
+		{"one given up holds nothing back", []string{"/compact", "c"}, StateIdle, HostingPane, ByWake, true, "c"},
+		{"nor for the hook", []string{"/compact", "c"}, StateIdle, HostingPane, ByHook, true, "c"},
+		{"paths and slashes are messages", []string{"/etc/hosts is wrong", "/ alone", "//x", "/9", "say /compact"}, StateBusy, HostingPane, ByWake, false, "/etc/hosts is wrong,/ alone,//x,/9,say /compact"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r := openTemp(t)
+			c, err := r.Mint(ctx, Chat{Engine: "claude", Hosting: row.hosting})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "s", ChatID: c.ChatID}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := r.Record(ctx, Event{Kind: Refresh, Engine: "claude", SessionID: "s", State: row.state}); err != nil {
+				t.Fatal(err)
+			}
+			for i, body := range row.mail {
+				id, err := r.Post(ctx, Mail{To: c, Body: strings.TrimPrefix(body, "!"), Interrupt: strings.HasPrefix(body, "!")})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for n := 0; i == 0 && row.tired && n < WakeAttempts; n++ {
+					if got, err := r.Claim(ctx, c.ChatID, ByWake); err != nil || len(got) != 1 {
+						t.Fatalf("claim %d = %+v, %v", n+1, got, err)
+					}
+					// a claim put back does not count
+					if err := r.Defer(ctx, id, "not yet"); err != nil {
+						t.Fatal(err)
+					}
+					if got, err := r.Claim(ctx, c.ChatID, ByWake); err != nil || len(got) != 1 || got[0].Attempts != n+1 || got[0].FailedReason != "not yet" {
+						t.Fatalf("claim after Defer = %+v, %v; want attempt %d", got, err, n+1)
+					}
+					if err := r.Release(ctx, id, "no"); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			got, err := r.Claim(ctx, c.ChatID, row.by)
+			var bodies []string
+			for _, m := range got {
+				bodies = append(bodies, m.Body)
+			}
+			if err != nil || strings.Join(bodies, ",") != row.want {
+				t.Fatalf("Claim = %q, %v; want %q", bodies, err, row.want)
+			}
+		})
+	}
+}
+
+// A command need not start a turn: what follows it goes once the chat stayed
+// idle for commandSettle after its delivery.
+func TestClaimFollowsACommandThatStartsNoTurn(t *testing.T) {
+	ctx := context.Background()
+	for _, row := range []struct {
+		body string
+		ago  int64
+		want int
+	}{{"/compact", commandSettle + 1000, 1}, {"/compact", commandSettle - 2000, 0}, {"compact", commandSettle + 1000, 0}} {
+		r := openTemp(t)
+		c, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "s"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		first, err := r.Post(ctx, Mail{To: c, Body: row.body})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.Post(ctx, Mail{To: c, Body: "then", AfterID: first}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.db.ExecContext(ctx, "UPDATE message SET delivered_at = ? WHERE message_id = ?", time.Now().UnixMilli()-row.ago, first); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := r.Claim(ctx, c.ChatID, ByWake); err != nil || len(got) != row.want {
+			t.Errorf("%q delivered %d ms ago: claimed %+v, %v; want %d message(s)", row.body, row.ago, got, err, row.want)
 		}
 	}
 }

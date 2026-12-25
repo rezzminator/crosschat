@@ -2,13 +2,14 @@
 // the chain of engine sessions each chat has had, and the mailbox.
 //
 //   - Open, Registry, Close: this file; the database at its path, migrated.
-//   - schema.go: the schema (version 2) and its migrations.
+//   - schema.go: the schema (version 3) and its migrations.
 //   - chat.go: Chat, its columns and DisplayName.
 //   - record.go: Event, Kind and Record, the one door every chat write goes through.
 //   - reap.go: Reap, closing chats whose host process is gone, freeing dead headless runners, releasing expired claims.
 //   - lookup.go: reads by chat id, session id, name, host and state.
 //   - mailbox.go: Message, Mail, Post, Send, Claim, Delivered, Release, Unclaimed and the Message reader.
 //   - control.go: Mint, Set, ClaimKill, ClaimRunner, ReleaseRunner, Runnable: crosschat's own columns.
+//   - adapter.go: Load, Adapter, Unjoined: which engine processes have crosschat loaded.
 //   - schedule.go: Schedule, AddSchedule, Schedules, RemoveSchedule, FireDue.
 //   - op.go: Op, Ask, ClaimOps, FinishOp: work run inside a chat's own process.
 //   - unclaimedops.go: UnclaimedOps, the ops no waker took, for the doctor.

@@ -238,8 +238,9 @@ func WorkFinish(ctx context.Context, reg *registry.Registry, chatID string, now 
 // WorkReload is `work reload`: waits for the pane chat's turn to end (not
 // with force), then restarts its pane under the chat's stored launch
 // resuming its session, or, with newID, as that freshly minted chat (the
-// old one ends replaced); the then text is the restarted process's first prompt.
-func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, force bool, newID, then string) error {
+// old one ends replaced, hidden with hide); the first then text is the
+// restarted process's first prompt, the others follow it turn by turn.
+func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, force bool, newID string, hide bool, then []string) error {
 	c, err := waitIdle(ctx, reg, chatID, workerPoll, reloadLimit, func(c registry.Chat) bool {
 		return force || !c.Running() || c.State == registry.StateIdle
 	})
@@ -270,11 +271,14 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 	// The then text is the restarted process's first prompt: mail waiting at
 	// session start reaches it as context only, never as a turn. An engine
 	// that cannot resume with a prompt gets it as mail.
-	queued := ""
-	tc, err := launcher.Interactive(target, spec, then)
+	prompt := ""
+	if len(then) > 0 {
+		prompt = then[0]
+	}
+	tc, err := launcher.Interactive(target, spec, prompt)
 	var noRoute *engine.ErrNoRoute
-	if errors.As(err, &noRoute) && then != "" {
-		queued = then
+	if errors.As(err, &noRoute) && prompt != "" {
+		prompt = ""
 		tc, err = launcher.Interactive(target, spec, "")
 	}
 	if err != nil {
@@ -282,16 +286,29 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 	}
 	// Respawn replaces the running process in place: stopping it first
 	// would close the pane.
-	if err := b.Respawn(ctx, ref, prepare(tc, target, spec)); err != nil {
+	if ref, err = b.Respawn(ctx, ref, prepare(tc, target, spec)); err != nil {
+		return err
+	}
+	t := string(ref)
+	if _, err := reg.Set(ctx, target.ChatID, registry.Patch{Terminal: &t, HostGone: c.HostPID}); err != nil {
 		return err
 	}
 	if newID != "" {
-		if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "replaced"}); err != nil {
+		if err := replaced(ctx, reg, c, hide); err != nil {
 			return err
 		}
 	}
-	if queued != "" {
-		_, err = postTo(ctx, reg, target, nil, registry.Mail{Body: queued, FromLabel: "reload"})
+	var after int64
+	if prompt != "" && len(then) > 1 { // the next one follows the turn of a prompt already given
+		if after, err = reg.Post(ctx, registry.Mail{To: target, Body: prompt, FromLabel: "reload"}); err != nil {
+			return err
+		}
+		if err := reg.Delivered(ctx, after); err != nil {
+			return err
+		}
 	}
-	return err
+	if prompt != "" {
+		then = then[1:]
+	}
+	return postChain(ctx, reg, target, nil, "reload", after, then)
 }

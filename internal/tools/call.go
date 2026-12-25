@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -198,7 +199,13 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	}
 	if m.DeliveredAt == 0 {
 		d.Reason = "the receiver is running and has not picked it up yet"
-		if m.FailedReason != "" {
+		why, _, err := unreached(ctx, reg, to)
+		if err != nil {
+			return d, err
+		}
+		if why != "" {
+			d.Reason = "not delivered, the message waits: " + cmp.Or(m.FailedReason, why) // the joiner knows more
+		} else if m.FailedReason != "" {
 			d.Reason += " (last attempt: " + m.FailedReason + ")"
 		}
 		d.TimedOut = a.Wait > 0

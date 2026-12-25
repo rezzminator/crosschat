@@ -24,10 +24,15 @@ import (
 // fakeTerminal is a terminal backend that records every call; its panes
 // are refs "fake:{n}".
 type fakeTerminal struct {
-	mu    sync.Mutex
-	calls []string
-	panes int
-	dead  bool // Alive answers false
+	mu      sync.Mutex
+	calls   []string
+	panes   int
+	dead    bool                // Alive answers false
+	owner   proc.Process        // the owner the last act was asked to prove
+	unsure  error               // Alive cannot tell
+	screen  string              // what Capture shows, "" a line naming the pane
+	typed   func()              // runs when a prompt is typed
+	spawned func(chatID string) // runs in the new pane's stead
 }
 
 func (f *fakeTerminal) log(format string, a ...any) {
@@ -60,18 +65,31 @@ func (f *fakeTerminal) Spawn(_ context.Context, cmd terminal.Command, title, spa
 	ref := terminal.Ref(fmt.Sprintf("fake:%d", f.panes))
 	f.mu.Unlock()
 	f.log("spawn %s title=%s space=%s dir=%s env=[%s] %s", ref, title, space, cmd.Dir, envLine(cmd.Env), strings.Join(cmd.Argv, " "))
+	if f.spawned != nil {
+		go f.spawned(cmd.Env["CROSSCHAT_CHAT"])
+	}
 	return ref, nil
 }
-func (f *fakeTerminal) Respawn(_ context.Context, ref terminal.Ref, cmd terminal.Command) error {
+func (f *fakeTerminal) Respawn(_ context.Context, ref terminal.Ref, cmd terminal.Command) (terminal.Ref, error) {
 	f.log("respawn %s env=[%s] %s", ref, envLine(cmd.Env), strings.Join(cmd.Argv, " "))
-	return nil
+	return ref + "r", nil
 }
 func (f *fakeTerminal) Capture(_ context.Context, ref terminal.Ref, tail int) (string, error) {
 	f.log("capture %s %d", ref, tail)
+	if f.screen != "" {
+		return f.screen, nil
+	}
 	return "screen of " + string(ref), nil
 }
 func (f *fakeTerminal) Keys(_ context.Context, ref terminal.Ref, keys []string, literal bool, pause time.Duration) error {
 	f.log("keys %s %v literal=%v pause=%s", ref, keys, literal, pause)
+	return nil
+}
+func (f *fakeTerminal) Prompt(_ context.Context, ref terminal.Ref, text string) error {
+	f.log("prompt %s %q", ref, text)
+	if f.typed != nil {
+		f.typed()
+	}
 	return nil
 }
 func (f *fakeTerminal) Show(_ context.Context, ref, caller terminal.Ref) ([]string, error) {
@@ -86,7 +104,7 @@ func (f *fakeTerminal) Close(_ context.Context, ref terminal.Ref) error {
 	f.log("close %s", ref)
 	return nil
 }
-func (f *fakeTerminal) Alive(context.Context, terminal.Ref) bool { return !f.dead }
+func (f *fakeTerminal) Alive(context.Context, terminal.Ref) (bool, error) { return !f.dead, f.unsure }
 
 // withFakes installs f as every terminal (nil f: none) and records each
 // worker start.
@@ -94,10 +112,11 @@ func withFakes(t *testing.T, f *fakeTerminal) *[]string {
 	t.Helper()
 	var workers []string
 	oldFor, oldPick, oldHere, oldStart := terminalFor, terminalPick, terminalHere, startWorker
-	terminalFor = func(ref terminal.Ref) (terminal.Backend, error) {
+	terminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
 		if f == nil || !strings.HasPrefix(string(ref), "fake:") {
 			return nil, fmt.Errorf("%w: %q", terminal.ErrNoTerminal, string(ref))
 		}
+		f.owner = owner
 		return f, nil
 	}
 	terminalPick = func(name string) (terminal.Backend, error) {
@@ -106,7 +125,7 @@ func withFakes(t *testing.T, f *fakeTerminal) *[]string {
 		}
 		return f, nil
 	}
-	terminalHere = func() terminal.Ref { return "fake:caller" }
+	terminalHere = func(context.Context) (terminal.Ref, error) { return "fake:caller", nil }
 	startWorker = func(_ context.Context, kind string, args ...string) error {
 		workers = append(workers, kind+" "+strings.Join(args, " "))
 		return nil
@@ -217,6 +236,17 @@ func TestPaneChatStartsShowsTakesKeysAndStops(t *testing.T) {
 	expect(t, "end row", []string{w2.State, w2.EndReason}, []string{"ended", "ended"})
 	expect(t, "end calls", term.took(), []string{"close fake:2"})
 
+	// A window nobody can tell to be the chat's stays open; the chat still ends.
+	if _, err := run(t, reg, nil, "new", `{"name":"w3","directory":"`+dir+`","bin":"/opt/claude"}`); err != nil {
+		t.Fatal(err)
+	}
+	term.took()
+	term.panes, term.unsure = 2, errors.New("no answer")
+	res, err = run(t, reg, nil, "end", `{"chat":"w3"}`)
+	term.unsure = nil
+	expect(t, "end with a silent terminal", fmt.Sprint(res.Text, err), `ended "w3" (`+byName(t, reg, "w3").ChatID+`)<nil>`)
+	expect(t, "calls with a silent terminal", term.took(), []string(nil))
+
 	// open of the ended chat resumes it in a new window.
 	res, err = run(t, reg, nil, "open", `{"chat":"w2"}`)
 	expect(t, "open ended", fmt.Sprint(res.Text, err), `opened "w2" (`+w2.ChatID+`) in fake:3<nil>`)
@@ -238,7 +268,7 @@ func TestChatsWithoutATerminalAnswerNoTerminal(t *testing.T) {
 		{"space", `{"chat":"h1","name":"x"}`, "chat " + byName(t, reg, "h1").ChatID + " is headless: no terminal"},
 		{"open", `{"chat":"h1"}`, "open: no terminal backend to resume chat " + byName(t, reg, "h1").ChatID + " in: no terminal"},
 		{"keys", `{"chat":"h1","keys":[]}`, "keys: chat and at least one key are required"},
-		{"kill", `{"chat":"gamma"}`, "kill: chat " + byName(t, reg, "gamma").ChatID + ": the chat is not running"},
+		{"end", `{"chat":"gamma"}`, "end: chat " + byName(t, reg, "gamma").ChatID + ": the chat is not running"},
 	} {
 		_, err := run(t, reg, nil, tc.tool, tc.args)
 		if err == nil || err.Error() != tc.err {
@@ -345,18 +375,27 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	r1 := byName(t, reg, "r1")
+	start, err := proc.Start(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := proc.Process{PID: os.Getpid(), Start: start}
 	// The hooks bind the pane's session.
-	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s-r1", ChatID: r1.ChatID}); err != nil {
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s-r1", ChatID: r1.ChatID, HostPID: self.PID, HostStart: self.Start}); err != nil {
 		t.Fatal(err)
 	}
 	term.took()
-	res, err := run(t, reg, nil, "reload", `{"chat":"r1","model":"opus","env":{"A":"1"},"then":"go on"}`)
+	res, err := run(t, reg, nil, "reload", `{"chat":"r1","model":"opus","env":{"A":"1"},"then":["go on"]}`)
 	expect(t, "reload", fmt.Sprint(res.Text, err), `reloading "r1" (`+r1.ChatID+`) in fake:1 once its turn ends<nil>`)
 	expect(t, "reload worker", *workers, []string{"reload --chat " + r1.ChatID + " --then go on"})
-	if err := WorkReload(ctx, reg, r1.ChatID, false, "", "go on"); err != nil {
+	if err := WorkReload(ctx, reg, r1.ChatID, false, "", false, []string{"go on"}); err != nil {
 		t.Fatal(err)
 	}
 	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + r1.ChatID + " CROSSCHAT_SESSION=] /opt/claude --resume s-r1 --model opus -- go on"})
+	expect(t, "owner proven before the respawn", term.owner, self)
+	// The chat follows its pane's new ref, and has no host until its new process reports.
+	after := byName(t, reg, "r1")
+	expect(t, "chat after reload", []any{after.Terminal, after.HostPID, after.HostStart}, []any{"fake:1r", 0, ""})
 	msgs, err := reg.Claim(ctx, r1.ChatID, registry.ByWake)
 	expect(t, "mail after reload", fmt.Sprint(len(msgs), " ", err), "0 <nil>")
 
@@ -368,14 +407,104 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 	}
 	fresh := res.Data.(launchData).ChatID
 	expect(t, "reload --new worker", *workers, []string{"reload --chat " + r1.ChatID + " --force --new " + fresh})
-	if err := WorkReload(ctx, reg, r1.ChatID, true, fresh, ""); err != nil {
+	if err := WorkReload(ctx, reg, r1.ChatID, true, fresh, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "respawn new", term.took(), []string{"respawn fake:1 env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " --model opus"})
+	expect(t, "respawn new", term.took(), []string{"respawn fake:1r env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " --model opus"})
 	old, err := reg.Get(ctx, r1.ChatID)
 	expect(t, "old after --new", fmt.Sprint(old.State, " ", old.EndReason, " ", err), "ended replaced <nil>")
 	n, err := reg.Get(ctx, fresh)
-	expect(t, "new after --new", fmt.Sprint(n.Hosting, " ", n.Terminal, " ", n.State, " ", err), "pane fake:1 idle <nil>")
+	expect(t, "new after --new", fmt.Sprint(n.Hosting, " ", n.Terminal, " ", n.State, " ", err), "pane fake:1rr idle <nil>")
+}
+
+// Every then message runs as a turn of its own, in order, and --hide takes the
+// chat left behind off ls.
+func TestReloadQueuesEveryThenAndHidesTheOldChat(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx := context.Background()
+	term := &fakeTerminal{}
+	workers := withFakes(t, term)
+	mail := func(chatID string) string {
+		t.Helper()
+		var out []string
+		for id := int64(1); ; id++ {
+			m, err := reg.Message(ctx, id)
+			if err != nil {
+				return strings.Join(out, "; ")
+			}
+			if m.ToChat == chatID {
+				out = append(out, fmt.Sprintf("%d %s after %d delivered %v", m.ID, m.Body, m.AfterID, m.DeliveredAt != 0))
+			}
+		}
+	}
+	if _, err := run(t, reg, nil, "new", `{"name":"r2","directory":"/work/r","bin":"/opt/claude"}`); err != nil {
+		t.Fatal(err)
+	}
+	old := byName(t, reg, "r2")
+	res, err := run(t, reg, nil, "reload", `{"chat":"r2","new":true,"hide":true,"then":["one","two","three"]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := res.Data.(launchData).ChatID
+	expect(t, "worker", *workers, []string{"reload --chat " + old.ChatID + " --new " + fresh + " --hide --then one --then two --then three"})
+	term.took()
+	if err := WorkReload(ctx, reg, old.ChatID, false, fresh, true, []string{"one", "two", "three"}); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " -- one"})
+	expect(t, "mail", mail(fresh), "1 one after 0 delivered true; 2 two after 1 delivered false; 3 three after 2 delivered false")
+	old = byName(t, reg, "r2")
+	expect(t, "the old chat", []any{old.State, old.EndReason, old.KilledAt == old.EndedAt && old.EndedAt != 0}, []any{"ended", "replaced", true})
+
+	// a headless chat takes them all as mail, and without hide the old chat stays listed
+	if _, err := run(t, reg, nil, "new", `{"name":"r3","directory":"/work/r","terminal":"none"}`); err != nil {
+		t.Fatal(err)
+	}
+	if res, err = run(t, reg, nil, "reload", `{"chat":"r3","new":true,"then":["four","five"]}`); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "headless mail", mail(res.Data.(launchData).ChatID), "4 four after 0 delivered false; 5 five after 4 delivered false")
+	expect(t, "the old headless chat stays listed", byName(t, reg, "r3").KilledAt, 0)
+}
+
+func TestNewWaitsForTheFirstAnswer(t *testing.T) {
+	ctx := context.Background()
+	for i, row := range []struct {
+		name    string
+		events  []registry.Event // what the new process reports, in order
+		text    string
+		outcome string
+		err     error
+	}{
+		{"answered", []registry.Event{{Kind: registry.Start}, {Kind: registry.Prompt, Prompt: "hi"}, {Kind: registry.Stop, Answer: "hello"}}, "hello", "answered", nil},
+		{"turn error", []registry.Event{{Kind: registry.Start}, {Kind: registry.Refresh, Error: "overloaded"}}, "", "turn_error", ErrAskTurnFailed},
+		{"still working", []registry.Event{{Kind: registry.Start}, {Kind: registry.Prompt, Prompt: "hi"}}, "", "timeout", ErrAskTimeout},
+		{"held before its session begins", nil, "", "undelivered", ErrAskUndelivered},
+		{"ended", []registry.Event{{Kind: registry.Start}, {Kind: registry.End, Source: "exit"}}, "", "timeout", ErrNotRunning},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			reg, _ := fleet(t)
+			withFakes(t, &fakeTerminal{spawned: func(chatID string) {
+				for n, e := range row.events {
+					e.Engine, e.SessionID, e.ChatID = "codex", fmt.Sprintf("s-new-%d", i), chatID
+					e.At = time.Now().Add(time.Duration(n) * time.Millisecond)
+					if _, err := reg.Record(ctx, e); err != nil {
+						t.Error(err)
+					}
+				}
+			}})
+			res, err := run(t, reg, nil, "new", `{"engine":"codex","name":"n1","directory":"/work/n","bin":"/opt/codex","prompt":"hi","wait":1,"settle":0}`)
+			d := res.Data.(launchData)
+			c := byName(t, reg, "n1")
+			if !errors.Is(err, row.err) || d.turnData == nil || d.Outcome != row.outcome || res.Text != row.text || d.Address != "n1" || d.ChatID != c.ChatID {
+				t.Fatalf("new --wait = %q, %+v, %+v, %v; want %q, outcome %s, %v", res.Text, d, d.turnData, err, row.text, row.outcome, row.err)
+			}
+			var partial *PartialError
+			if row.err != nil && (!errors.As(err, &partial) || partial.Text != `started "n1" (`+c.ChatID+`) in fake:1`) {
+				t.Errorf("the failure's text = %v; want the line naming the started chat", partial)
+			}
+		})
+	}
 }
 
 func ptr(s string) *string { return &s }

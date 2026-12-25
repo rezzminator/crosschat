@@ -3,9 +3,10 @@
 // chain of ancestors.
 //
 //   - Alive, Start, Ancestors, Process: this file.
+//   - scan.go: List, every process of this user; Env, the environment one was started with.
 //   - signal.go: Signal, the checked signal door; WaitGone.
-//   - proc_darwin.go: the facts from sysctl (kern.proc.pid, kern.procargs2).
-//   - proc_linux.go: the facts from /proc.
+//   - proc_darwin.go: the facts from sysctl (kern.proc.*, kern.procargs2); Dir, OpenFiles, StartedAt.
+//   - proc_linux.go: the facts from /proc; Dir, OpenFiles, StartedAt.
 //   - proc_exe_darwin.go, proc_exe_linux.go: Executable, the path of the program a pid runs.
 package proc
 

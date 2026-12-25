@@ -9,7 +9,7 @@ import (
 )
 
 // SchemaVersion is the schema this binary writes.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 const schemaV1 = `
 CREATE TABLE chat (
@@ -115,8 +115,23 @@ CREATE TABLE op (
 CREATE INDEX op_pending ON op(chat_id) WHERE done_at = 0;
 `
 
+// schemaV3 adds a hidden chat's kill time and the adapter process each engine
+// process has loaded: without one, nothing delivers its chats' mail.
+const schemaV3 = `
+ALTER TABLE chat ADD COLUMN killed_at INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE adapter (
+  engine     TEXT NOT NULL,
+  host_pid   INTEGER NOT NULL,
+  host_start TEXT NOT NULL,
+  pid        INTEGER NOT NULL,
+  start      TEXT NOT NULL,
+  PRIMARY KEY (engine, host_pid, host_start)
+);
+`
+
 // migrations[n] takes a database at schema n to n+1; schema 0 is an empty file.
-var migrations = []string{schemaV1, schemaV2}
+var migrations = []string{schemaV1, schemaV2, schemaV3}
 
 // Schema is the schema number the database holds (0 when empty).
 func (r *Registry) Schema(ctx context.Context) (int, error) {

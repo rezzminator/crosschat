@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/adopt"
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -96,6 +97,7 @@ func checks(ctx context.Context, version, dbPath string) ([]Row, bool) {
 	if err := reg.Reap(ctx); err != nil {
 		return append(rows, Row{"FAIL", "reap", err.Error(), ""}), false
 	}
+	_, scanErr := adopt.Scan(ctx, reg)
 	running, err := reg.Running(ctx)
 	if err != nil {
 		return append(rows, Row{"FAIL", "running chats", err.Error(), ""}), false
@@ -103,7 +105,7 @@ func checks(ctx context.Context, version, dbPath string) ([]Row, bool) {
 	for _, name := range registry.Engines {
 		rows = append(rows, lastEvent(ctx, reg, name, running))
 	}
-	rows = append(rows, deadHosts(running))
+	rows = append(rows, deadHosts(running), unjoined(ctx, reg, running, scanErr))
 	for _, name := range registry.Engines {
 		rows = append(rows, missing(ctx, reg, name))
 	}
@@ -147,6 +149,29 @@ func deadHosts(running []registry.Chat) Row {
 		return Row{"FAIL", "dead hosts", fmt.Sprintf("%d running chats have no live host after reaping: %s", len(dead), strings.Join(dead, ", ")), "report this: reaping should have ended them"}
 	}
 	return Row{"ok", "dead hosts", fmt.Sprintf("none among %d running chats", len(running)), ""}
+}
+
+// unjoined names the running chats no crosschat process serves. scanErr is
+// what kept some engine processes from being read.
+func unjoined(ctx context.Context, reg *registry.Registry, running []registry.Chat, scanErr error) Row {
+	const check = "unjoined chats"
+	if scanErr != nil {
+		return Row{"WARN", check, "not every running engine process could be read: " + scanErr.Error(), ""}
+	}
+	var out []string
+	for _, c := range running {
+		is, err := reg.Unjoined(ctx, c)
+		if err != nil {
+			return Row{"FAIL", check, err.Error(), ""}
+		}
+		if is {
+			out = append(out, c.ChatID)
+		}
+	}
+	if len(out) > 0 {
+		return Row{"WARN", check, fmt.Sprintf("%d running chats have not loaded crosschat and take no messages yet: %s", len(out), strings.Join(out, ", ")), "run crosschat join --all"}
+	}
+	return Row{"ok", check, fmt.Sprintf("none among %d running chats", len(running)), ""}
 }
 
 // missing lists the engine's own running sessions the registry lacks.
@@ -270,7 +295,7 @@ func terminalBackend() Row {
 	case err != nil:
 		return Row{"FAIL", "terminal", err.Error(), ""}
 	case b == nil:
-		return Row{"WARN", "terminal", "tmux is not on PATH: new chats start headless and capture, keys and space fail", "install tmux"}
+		return Row{"WARN", "terminal", "no Herdr server runs and tmux is not on PATH: new chats start headless and capture, keys and space fail", "start Herdr or install tmux"}
 	}
-	return Row{"ok", "terminal", "tmux is available", ""}
+	return Row{"ok", "terminal", b.Name() + " is available", ""}
 }

@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 )
 
 // read takes ppid (field 4) and starttime (field 22) from /proc/{pid}/stat;
@@ -45,4 +47,89 @@ func args(pid int) []string {
 		return nil
 	}
 	return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
+}
+
+// own is the pids of this user's processes.
+func own() ([]int, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	var pids []int
+	for _, entry := range entries {
+		pid, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue // it ended
+		}
+		if st, ok := info.Sys().(*syscall.Stat_t); ok && int(st.Uid) == os.Getuid() {
+			pids = append(pids, pid)
+		}
+	}
+	return pids, nil
+}
+
+func environ(pid int) ([]string, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		return nil, ErrNoProcess
+	}
+	if err != nil {
+		return nil, err
+	}
+	return strings.Split(string(raw), "\x00"), nil
+}
+
+// Dir is the folder pid works in now.
+func Dir(pid int) (string, error) {
+	dir, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+	if err != nil {
+		return "", fmt.Errorf("read the folder of process %d: %w", pid, err)
+	}
+	return dir, nil
+}
+
+// OpenFiles is the paths of the files pid holds open.
+func OpenFiles(pid int) ([]string, error) {
+	dir := fmt.Sprintf("/proc/%d/fd", pid)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("list the open files of process %d: %w", pid, err)
+	}
+	var out []string
+	for _, entry := range entries {
+		if path, err := os.Readlink(dir + "/" + entry.Name()); err == nil && strings.HasPrefix(path, "/") {
+			out = append(out, path)
+		}
+	}
+	return out, nil
+}
+
+// clockTicks is USER_HZ, the unit of a start time in /proc/{pid}/stat: 100 on
+// every architecture Go runs on.
+const clockTicks = 100
+
+// StartedAt is the wall time of a recorded start time, to about a second.
+func StartedAt(start string) (time.Time, error) {
+	ticks, err := strconv.ParseInt(start, 10, 64)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("start time %q: %w", start, err)
+	}
+	raw, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read the boot time: %w", err)
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "btime "); ok {
+			boot, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil {
+				return time.Time{}, fmt.Errorf("read the boot time: %w", err)
+			}
+			return time.Unix(boot, 0).Add(time.Duration(ticks) * time.Second / clockTicks), nil
+		}
+	}
+	return time.Time{}, errors.New("read the boot time: /proc/stat has no btime")
 }

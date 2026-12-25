@@ -18,6 +18,7 @@ import (
 
 func TestMain(m *testing.M) {
 	deliveryWait, deliveryPoll, answerPoll = 300*time.Millisecond, 5*time.Millisecond, 5*time.Millisecond
+	joinAfter = 24 * time.Hour // a test process outlives the real limit on a slow machine
 	os.Exit(testjail.Run(m))
 }
 
@@ -67,7 +68,7 @@ func TestLsListsRunningChatsAndFilters(t *testing.T) {
 	reg, chats := fleet(t)
 	row := func(n string) lsRow {
 		c := chats[n]
-		return lsRow{n, c.ChatID, c.SessionID, c.Engine, n, c.State, c.Directory, c.LastActivity()}
+		return lsRow{n, c.ChatID, c.SessionID, c.Engine, n, c.State, c.Directory, c.LastActivity(), c.Model, "", "pane", "", "", c.LastPrompt, 0}
 	}
 	for _, tc := range []struct {
 		args string
@@ -80,6 +81,7 @@ func TestLsListsRunningChatsAndFilters(t *testing.T) {
 		{`{"all":true,"engine":"opencode"}`, []lsRow{row("gamma")}, ""},
 		{`{"all":true,"directory":"/work/one/"}`, []lsRow{row("alpha"), row("gamma")}, ""},
 		{`{"engine":"opencode"}`, []lsRow{}, ""},
+		{`{"killed":true}`, []lsRow{}, ""},
 		{`{"engine":"vim"}`, nil, `ls: unknown engine "vim" (want claude, codex or opencode)`},
 		{`{"every":true}`, nil, `ls: arguments: json: unknown field "every"`},
 	} {
@@ -109,6 +111,101 @@ func TestLsListsRunningChatsAndFilters(t *testing.T) {
 	}
 	if got, err := run(t, reg, nil, "ls", `{"engine":"opencode"}`); err != nil || got.Text != "no chats" {
 		t.Fatalf("empty ls text = %q, %v; want \"no chats\"", got.Text, err)
+	}
+}
+
+// A chat killed, or ended and then killed, leaves ls and stays reachable;
+// unkill lists it again, and so does the chat itself once it runs.
+func TestKillHidesTheChatFromLs(t *testing.T) {
+	ctx := context.Background()
+	reg, chats := fleet(t)
+	withFakes(t, nil)
+	listed := func(args string) string {
+		t.Helper()
+		res, err := run(t, reg, nil, "ls", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var names []string
+		for _, r := range res.Data.(map[string]any)["chats"].([]lsRow) {
+			names = append(names, r.Name)
+		}
+		return strings.Join(names, " ")
+	}
+	id := chats["gamma"].ChatID
+	for _, step := range []struct{ tool, args, text, all, killed, both string }{
+		{"kill", `{"chat":"gamma"}`, `"gamma" (` + id + `) had ended; ls lists it no more, unkill brings it back`, "alpha beta", "gamma", "alpha beta gamma"},
+		{"last", `{"chat":"gamma"}`, `"gamma" has no answer recorded yet`, "alpha beta", "gamma", "alpha beta gamma"},
+		{"unkill", `{"chat":"gamma"}`, `"gamma" (` + id + `) is listed again; open resumes it`, "alpha beta gamma", "", "alpha beta gamma"},
+		{"unkill", `{"chat":"gamma"}`, `"gamma" (` + id + `) had no pending kill`, "alpha beta gamma", "", "alpha beta gamma"},
+		{"kill", `{"chat":"` + id + `","now":true}`, `"gamma" (` + id + `) had ended; ls lists it no more, unkill brings it back`, "alpha beta", "gamma", "alpha beta gamma"},
+	} {
+		res, err := run(t, reg, nil, step.tool, step.args)
+		if err != nil || res.Text != step.text {
+			t.Errorf("%s %s = %q, %v; want %q", step.tool, step.args, res.Text, err, step.text)
+		}
+		if all, killed, both := listed(`{"all":true}`), listed(`{"killed":true}`), listed(`{"all":true,"killed":true}`); all != step.all || killed != step.killed || both != step.both {
+			t.Errorf("after %s %s: ls --all %q, --killed %q, both %q; want %q, %q, %q", step.tool, step.args, all, killed, both, step.all, step.killed, step.both)
+		}
+	}
+	for _, e := range []struct {
+		kind                         registry.Kind
+		engine, session, source, all string
+	}{
+		{registry.Start, "opencode", "s-gamma", "resume", "alpha beta gamma"},
+		{registry.End, "opencode", "s-gamma", "exit", "alpha beta gamma"},
+		{registry.End, "codex", "s-beta", "killed", "alpha gamma"},
+	} {
+		if _, err := reg.Record(ctx, registry.Event{Kind: e.kind, Engine: e.engine, SessionID: e.session, Source: e.source}); err != nil {
+			t.Fatal(err)
+		}
+		if all := listed(`{"all":true}`); all != e.all {
+			t.Errorf("after %s of %s: ls --all %q; want %q", e.kind, e.session, all, e.all)
+		}
+	}
+}
+
+func TestStatusFacts(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := fleet(t)
+	path := filepath.Join(t.TempDir(), "rollout-2026-01-02T03-04-05-bbbbbbbb-1111-2222-3333-444444444444.jsonl")
+	if err := os.WriteFile(path, []byte(`{"type":"session_meta","payload":{"id":"s-beta","cwd":"/work/two","source":"cli"}}`+"\n"+`{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":500},"model_context_window":2000}}}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ago := func(s int) time.Time { return time.Now().Add(-time.Duration(s) * time.Second) }
+	record := func(e registry.Event) {
+		t.Helper()
+		e.Engine, e.SessionID = "codex", "s-beta"
+		if _, err := reg.Record(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func() statusData {
+		t.Helper()
+		res, err := run(t, reg, nil, "status", `{"chat":"beta"}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Data.(statusData)
+	}
+	record(registry.Event{Kind: registry.Prompt, Prompt: "go", TranscriptPath: path, At: ago(90)})
+	if d := read(); d.IdleSeconds != 0 || time.Since(time.UnixMilli(d.TurnStartedAt)).Round(10*time.Second) != 90*time.Second || d.ContextTokens != 500 || d.ContextWindow != 2000 || d.ContextPct != 25 {
+		t.Errorf("a busy chat = %+v; want no idle time, its turn begun 90 s ago, 500 of 2000 tokens (25%%)", d)
+	}
+	record(registry.Event{Kind: registry.Stop, Answer: "done " + strings.Repeat("x", 600), At: ago(30)})
+	if d := read(); d.IdleSeconds < 30 || d.IdleSeconds > 60 || d.TurnStartedAt != 0 || len(d.LastAnswer) != 500 {
+		t.Errorf("an idle chat = %+v; want 30 to 60 s idle, no turn, 500 bytes of its answer", d)
+	}
+	res, err := run(t, reg, nil, "status", `{"chat":"beta"}`)
+	if err != nil || !strings.HasSuffix(res.Text, "\nterminal: -\ncontext: 500 of 2000 tokens (25%)") {
+		t.Errorf("status text = %q, %v; want the context line last", res.Text, err)
+	}
+	// a transcript that cannot be read is said, never shown as an empty context
+	if err := os.WriteFile(path, []byte(`{"type":"other"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if d := read(); d.ContextTokens != 0 || d.ContextError != "read rollout "+path+`: its first line is "other", not session_meta` {
+		t.Errorf("an unreadable transcript = %+v; want context_error to say why", d)
 	}
 }
 
@@ -149,8 +246,8 @@ func TestStatusLastWhoamiAndName(t *testing.T) {
 		{"last", `{"chat":"beta"}`, nil, `"beta" has no answer recorded yet`, ""},
 		{"name", `{"name":"delta"}`, &alpha, `named "delta"; address "delta"; the engine's own title is unchanged (only the running process can, and it has no outside route)`, ""},
 		{"name", `{"name":"beta","chat":"gamma"}`, nil, `named "beta"; address "beta#` + gammaHex + `"; the engine's own title is unchanged (only a running session on a screen has a route)`, ""},
-		{"name", `{"name":"a#b"}`, &alpha, "", `name: "a#b" is not a name (no '#', ':' or line breaks, not empty)`},
-		{"name", `{"name":" "}`, &alpha, "", `name: " " is not a name (no '#', ':' or line breaks, not empty)`},
+		{"name", `{"name":"a#b"}`, &alpha, "", `name: "a#b" is not a name (no '#', ':' or line breaks, not empty, not self or me)`},
+		{"name", `{"name":" "}`, &alpha, "", `name: " " is not a name (no '#', ':' or line breaks, not empty, not self or me)`},
 		{"name", `{"name":"x"}`, nil, "", "name: the caller is not a chat; name one with chat"},
 		{"nap", `{}`, nil, "", `unknown tool "nap"`},
 	} {
@@ -291,7 +388,7 @@ func TestNeedsCaller(t *testing.T) {
 		}
 	}
 	slices.Sort(cliOnly)
-	if got, want := strings.Join(cliOnly, " "), "ask branch end reload schedule space switch"; got != want {
+	if got, want := strings.Join(cliOnly, " "), "ask branch end join reload schedule space switch"; got != want {
 		t.Errorf("command-line-only tools = %s; want %s", got, want)
 	}
 }

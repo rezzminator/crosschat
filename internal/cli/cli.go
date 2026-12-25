@@ -17,6 +17,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/doctor"
 	"github.com/rezzminator/crosschat/internal/paths"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -45,11 +46,11 @@ var errUsage = errors.New("usage")
 
 func verbs() []verb {
 	return append([]verb{
-		{"ls", "[--all] [--engine E] [--directory D] [--json]", map[string]bool{"all": false, "engine": true, "directory": true, "json": false}, 0, runLs},
+		{"ls", "[--all] [--killed] [--engine E] [--directory D] [--json]", map[string]bool{"all": false, "killed": false, "engine": true, "directory": true, "json": false}, 0, runLs},
 		{"status", "CHAT [--json] [--summary] [--ask] [--engine claude|codex] [--model M]", map[string]bool{"json": false, "summary": false, "ask": false, "engine": true, "model": true}, 1, runStatus},
 		{"last", "CHAT [--json]", map[string]bool{"json": false}, 1, chatTool("last")},
 		{"call", "[--force-now] [--then MSG]... [--file PATH] [--wait S] [--from CHAT] [--json] TO MESSAGE | --to TO[,TO...] MESSAGE", map[string]bool{"force-now": false, "then": true, "file": true, "to": true, "wait": true, "from": true, "json": false}, -1, runCall},
-		{"ask", "[--timeout S] [--settle S] [--now] [--json] TO MESSAGE", map[string]bool{"timeout": true, "settle": true, "now": false, "json": false}, 2, runAsk},
+		{"ask", "[--timeout S] [--settle S] [--now] [--progress] [--json] TO MESSAGE", map[string]bool{"progress": false, "timeout": true, "settle": true, "now": false, "json": false}, 2, runAsk},
 		{"watch", "TARGET|GLOB... [--transitions [--no-working] [--quiet-after S]] [--idle-after S] [--on-idle CMD] [--on-exit CMD] [--once] [--poll S]", watchFlags, -1, runWatchVerb},
 		{"schedule", "set {--every INTERVAL | --in DELAY | --at TIME} --prompt TEXT [--chat CHAT] [CHAT] | ls [--json] | rm ID", map[string]bool{"every": true, "in": true, "at": true, "prompt": true, "chat": true, "json": false}, -1, runSchedule},
 		{"whoami", "[--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, 0, runWhoami},
@@ -97,6 +98,7 @@ func run(ctx context.Context, e env, args []string) int {
 		}
 		return 0
 	}
+	ctx = address.WithSelf(ctx, detectCaller)
 	ctx, args, code, done := routeLinks(ctx, e, args)
 	if done {
 		return code
@@ -201,7 +203,7 @@ func withRegistry(ctx context.Context, e env, run func(*registry.Registry) int) 
 }
 
 func runLs(ctx context.Context, e env, c command) int {
-	args := map[string]any{"all": c.has("all")}
+	args := map[string]any{"all": c.has("all"), "killed": c.has("killed")}
 	if v, ok := c.flags["engine"]; ok {
 		args["engine"] = v
 	}

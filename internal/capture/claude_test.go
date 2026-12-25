@@ -167,14 +167,19 @@ func TestHookEventsCarryTheProcessChatAndTerminal(t *testing.T) {
 		{registry.Stop, "", "tmux:/tmp/tmux-1/default:%3"},
 		{registry.End, "", "tmux:/tmp/tmux-1/default:%3"},
 	} {
-		e := registry.Event{Kind: row.kind}
-		fromProcess(&e, func(k string) string { return env[k] })
+		e := registry.Event{Kind: row.kind, HostPID: 7}
+		fromProcess(context.Background(), &e, func(k string) string { return env[k] })
 		if e.ChatID != row.wantChat || e.Terminal != row.wantTerm {
 			t.Errorf("%s: chat %q terminal %q; want %q %q", row.kind, e.ChatID, e.Terminal, row.wantChat, row.wantTerm)
 		}
 	}
-	e := registry.Event{Kind: registry.Start}
-	fromProcess(&e, func(string) string { return "" })
+	shared := registry.Event{Kind: registry.Start}
+	fromProcess(context.Background(), &shared, func(k string) string { return env[k] })
+	if shared.ChatID != "" || shared.Terminal != "" {
+		t.Errorf("under a shared server: chat %q terminal %q; want none", shared.ChatID, shared.Terminal)
+	}
+	e := registry.Event{Kind: registry.Start, HostPID: 7}
+	fromProcess(context.Background(), &e, func(string) string { return "" })
 	if e.ChatID != "" || e.Terminal != "" {
 		t.Errorf("no environment: chat %q terminal %q; want none", e.ChatID, e.Terminal)
 	}
