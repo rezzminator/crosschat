@@ -221,5 +221,13 @@ func closePane(ctx context.Context, ref terminal.Ref) error {
 	if err != nil || !alive {
 		return err
 	}
-	return b.Close(ctx, ref)
+	closeErr := b.Close(ctx, ref)
+	if closeErr == nil {
+		return nil
+	}
+	// its process just exited: the pane can go by itself between the look and the close
+	if alive, err = b.Alive(ctx, ref); alive || err != nil {
+		return errors.Join(closeErr, err)
+	}
+	return nil
 }

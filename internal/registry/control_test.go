@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -354,6 +355,82 @@ func TestOpsRoundTrip(t *testing.T) {
 	}
 	if err := r.Ask(ctx, c.ChatID, "dance", ""); errText(err) != `op: unknown kind "dance"` {
 		t.Fatalf("Ask(dance) = %v", err)
+	}
+}
+
+// A stop ends the process that hosts its waker, so a claimed stop is done once
+// that process is gone; every other op, and every other state, is as before.
+func TestAskStopOfAnEndedProcess(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	defer func(d time.Duration) { askTimeout = d }(askTimeout)
+	askTimeout = 2 * time.Second
+	for _, row := range []struct {
+		name, kind   string
+		claim, end   bool
+		refuse       error
+		want, stored string // "{id}" in want is the chat's id
+	}{
+		{"claimed, process ended", "stop", true, true, nil, "", ""},
+		{"claimed, process alive", "stop", true, false, nil, "op stop: the waker of chat {id} took it but did not finish in 2s", ""},
+		{"unclaimed, process ended", "stop", false, true, nil, "op stop: the waker of chat {id} did not answer in 2s", "withdrawn: no waker answered"},
+		{"refused", "stop", true, false, &opError{"/exit: refused"}, "/exit: refused", "/exit: refused"},
+		{"another kind, process ended", "rename", true, true, nil, "op rename: the waker of chat {id} took it but did not finish in 2s", ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			child := exec.Command("sleep", "30")
+			if err := child.Start(); err != nil {
+				t.Fatal(err)
+			}
+			end := sync.OnceFunc(func() { _ = child.Process.Kill(); _ = child.Wait() })
+			defer end()
+			start, err := proc.Start(child.Process.Pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: row.name, HostPID: child.Process.Pid, HostStart: start})
+			if err != nil {
+				t.Fatal(err)
+			}
+			began := time.Now()
+			asked := make(chan error, 1)
+			go func() { asked <- r.Ask(ctx, c.ChatID, row.kind, "") }()
+			var ops []Op
+			for row.claim && len(ops) == 0 && time.Since(began) < time.Second {
+				if ops, err = r.ClaimOps(ctx, []string{c.ChatID}); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if row.claim && len(ops) != 1 {
+				t.Fatalf("claimed %v; want the one op", ops)
+			}
+			if row.end {
+				end()
+			}
+			if row.refuse != nil {
+				if err := r.FinishOp(ctx, ops[0].ID, row.refuse); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := strings.ReplaceAll(row.want, "{id}", c.ChatID)
+			if got := errText(<-asked); got != want {
+				t.Fatalf("Ask = %q; want %q", got, want)
+			}
+			if took := time.Since(began); want == "" && took >= time.Second {
+				t.Fatalf("Ask took %s; want well under %s", took, askTimeout)
+			}
+			var done int64
+			var stored string
+			if err := r.db.QueryRowContext(ctx, "SELECT done_at, error FROM op WHERE chat_id = ?", c.ChatID).Scan(&done, &stored); err != nil {
+				t.Fatal(err)
+			}
+			// only a claimed op nobody finished stays open
+			open := row.claim && row.want != "" && row.refuse == nil
+			if stored != row.stored || (done == 0) != open {
+				t.Fatalf("op row done_at %d, error %q; want open %v, error %q", done, stored, open, row.stored)
+			}
+		})
 	}
 }
 

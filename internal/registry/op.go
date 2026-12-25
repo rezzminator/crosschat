@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/rezzminator/crosschat/internal/proc"
 )
 
 // Op is one row of the op table: work that must run inside the chat's own
@@ -33,7 +35,8 @@ const opColumns = "op_id, chat_id, kind, arg, created_at, claimed_at, done_at, e
 
 // Ask stores an op for chatID and waits until its waker finished it; the
 // op's own error is returned as the error. An op no waker claimed within
-// askTimeout is withdrawn and named as not answered.
+// askTimeout is withdrawn and named as not answered. A claimed stop is done
+// once the chat's process is gone: it took its waker with it.
 func (r *Registry) Ask(ctx context.Context, chatID, kind, arg string) error {
 	known := false
 	for _, k := range OpKinds {
@@ -41,6 +44,14 @@ func (r *Registry) Ask(ctx context.Context, chatID, kind, arg string) error {
 	}
 	if !known {
 		return fmt.Errorf("op: unknown kind %q", kind)
+	}
+	// read before the op exists: the ending chat's hooks may clear it
+	var pid int
+	var start string
+	if kind == "stop" {
+		if err := r.db.QueryRowContext(ctx, "SELECT host_pid, host_start FROM chat WHERE chat_id = ?", chatID).Scan(&pid, &start); err != nil {
+			return fmt.Errorf("op %s for chat %s: %w", kind, chatID, err)
+		}
 	}
 	res, err := r.db.ExecContext(ctx, "INSERT INTO op(chat_id, kind, arg, created_at) VALUES (?, ?, ?, ?)", chatID, kind, arg, clock().UnixMilli())
 	if err != nil {
@@ -63,6 +74,13 @@ func (r *Registry) Ask(ctx context.Context, chatID, kind, arg string) error {
 				return errors.New(opErr)
 			}
 			return nil
+		}
+		if claimed > 0 && pid > 0 && !proc.Alive(pid, start) {
+			// done_at = 0: an answer the waker stored meanwhile stands
+			if _, err := r.db.ExecContext(ctx, "UPDATE op SET done_at = ? WHERE op_id = ? AND done_at = 0", clock().UnixMilli(), id); err != nil {
+				return fmt.Errorf("op %s for chat %s: %w", kind, chatID, err)
+			}
+			continue
 		}
 		if !time.Now().Before(deadline) {
 			if claimed == 0 {

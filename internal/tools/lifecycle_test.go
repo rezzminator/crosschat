@@ -24,6 +24,7 @@ import (
 // fakeTerminal is a terminal backend that records every call; its panes
 // are refs "fake:{n}".
 type fakeTerminal struct {
+	closes  func(*fakeTerminal) error // what Close does; nil: it works
 	mu      sync.Mutex
 	calls   []string
 	panes   int
@@ -111,6 +112,9 @@ func (f *fakeTerminal) Rename(_ context.Context, ref terminal.Ref, title string)
 }
 func (f *fakeTerminal) Close(_ context.Context, ref terminal.Ref) error {
 	f.log("close %s", ref)
+	if f.closes != nil {
+		return f.closes(f)
+	}
 	return nil
 }
 func (f *fakeTerminal) Alive(context.Context, terminal.Ref) (bool, error) { return !f.dead, f.unsure }
@@ -601,6 +605,36 @@ func TestFinisherYieldsToUnkill(t *testing.T) {
 	expect(t, "unkilled", []any{c.State, c.KillAt}, []any{"idle", 0})
 	if calls := term.took(); slices.Contains(calls, "close fake:1") {
 		t.Errorf("unkilled chat's window closed: %v", calls)
+	}
+}
+
+// A pane goes by itself once its process exited, also between the look and the close.
+func TestStopOfAPaneThatGoesBeforeItsClose(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx := context.Background()
+	gone := errors.New("no server running")
+	for _, row := range []struct {
+		name   string
+		closes func(*fakeTerminal) error
+		want   string // "{id}" is the chat's id
+	}{
+		{"the pane went", func(f *fakeTerminal) error { f.dead = true; return gone }, ""},
+		{"the pane stayed", func(*fakeTerminal) error { return gone }, "stop chat {id}: close its terminal: no server running"},
+		{"the terminal cannot be asked", func(f *fakeTerminal) error { f.dead, f.unsure = true, errors.New("no answer"); return gone }, "stop chat {id}: close its terminal: no server running\nno answer"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			withFakes(t, &fakeTerminal{closes: row.closes})
+			c, err := reg.Mint(ctx, registry.Chat{Engine: "claude", Terminal: "fake:1"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = stopChat(ctx, reg, c, "ended", 100*time.Millisecond)
+			got := ""
+			if err != nil {
+				got = err.Error()
+			}
+			expect(t, "stopChat", got, strings.ReplaceAll(row.want, "{id}", c.ChatID))
+		})
 	}
 }
 

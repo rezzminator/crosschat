@@ -160,7 +160,7 @@ func (o OpenCode) Stop(ctx context.Context, c registry.Chat) error {
 		return err
 	}
 	if !proc.Alive(c.HostPID, c.HostStart) {
-		return nil // the exit took the waker with it before it could finish the op
+		return nil // no process left to signal
 	}
 	jsonlog.Error("opencode", "stop op unanswered: SIGTERM", "chat", c.ChatID, "host_pid", c.HostPID, "error", err.Error())
 	return proc.Signal(c.HostPID, c.HostStart, syscall.SIGTERM)
