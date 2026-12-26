@@ -52,7 +52,7 @@ func verbs() []verb {
 		{"call", "[--force-now] [--then MSG]... [--file PATH] [--wait S] [--wake] [--from CHAT] [--json] TO MESSAGE | --to TO[,TO...] MESSAGE", map[string]bool{"force-now": false, "then": true, "file": true, "to": true, "wait": true, "wake": false, "from": true, "json": false}, -1, runCall},
 		{"ask", "[--timeout S] [--settle S] [--now] [--progress] [--json] TO MESSAGE", map[string]bool{"progress": false, "timeout": true, "settle": true, "now": false, "json": false}, 2, runAsk},
 		{"watch", "TARGET|GLOB... [--transitions [--no-working] [--quiet-after S]] [--idle-after S] [--on-idle CMD] [--on-exit CMD] [--once] [--poll S]", watchFlags, -1, runWatchVerb},
-		{"schedule", "set {--every INTERVAL [--in DELAY | --at TIME] | --in DELAY | --at TIME} --prompt TEXT [--chat CHAT] [--wake] [CHAT] | ls [--json] | rm ID", map[string]bool{"every": true, "in": true, "at": true, "prompt": true, "chat": true, "wake": false, "json": false}, -1, runSchedule},
+		{"schedule", "set {--every INTERVAL [--in DELAY | --at TIME] | --in DELAY | --at TIME} --prompt TEXT [--chat CHAT] [--wake] [CHAT] | ls [--fired] [--json] | rm ID", map[string]bool{"fired": false, "every": true, "in": true, "at": true, "prompt": true, "chat": true, "wake": false, "json": false}, -1, runSchedule},
 		{"whoami", "[--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, 0, runWhoami},
 		{"name", "NAME [--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, 1, runName},
 		{"link", "add NAME --host HOST [--bin PATH] | ls | test [NAME] | rename OLD NEW | rm NAME | self [NAME]", linkVerbFlags, -1, runLink},

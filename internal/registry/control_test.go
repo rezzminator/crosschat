@@ -256,7 +256,7 @@ func TestFireDueAtTheBoundary(t *testing.T) {
 		if err != nil || len(got) != step.wantChats {
 			t.Fatalf("FireDue(%d) = %v, %v; want %d chats", step.now, got, err, step.wantChats)
 		}
-		left, err := r.Schedules(ctx)
+		left, err := r.Schedules(ctx, false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -266,6 +266,22 @@ func TestFireDueAtTheBoundary(t *testing.T) {
 		}
 		if len(next) != len(step.wantNext) || next[0] != step.wantNext[0] {
 			t.Fatalf("after FireDue(%d) schedules next at %v; want %v", step.now, next, step.wantNext)
+		}
+	}
+	// The once schedule stays, its fire time negated, for 30 days.
+	for _, step := range []struct {
+		now  int64
+		want int
+	}{{1000 + firedKeptMS - 1, 2}, {1000 + firedKeptMS, 1}} {
+		if _, err := r.db.ExecContext(ctx, "UPDATE schedule SET next_at = ? WHERE schedule_id = ?", step.now+1, every); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.FireDue(ctx, time.UnixMilli(step.now)); err != nil {
+			t.Fatal(err)
+		}
+		all, err := r.Schedules(ctx, true)
+		if err != nil || len(all) != step.want || len(all) == 2 && (all[0].ID != once || all[0].NextAt != -1000) {
+			t.Fatalf("at %d all schedules = %+v, %v; want %d", step.now, all, err, step.want)
 		}
 	}
 	mail, err := r.Claim(ctx, c.ChatID, ByHook)

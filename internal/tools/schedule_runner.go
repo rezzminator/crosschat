@@ -45,7 +45,7 @@ func tryLock(f *os.File) (bool, error) {
 // runner holds the lock: a chat with no waker (headless, ended) gets its
 // schedule on time only through the runner.
 func ensureScheduleRunner(ctx context.Context, reg *registry.Registry) error {
-	all, err := reg.Schedules(ctx)
+	all, err := reg.Schedules(ctx, false)
 	if err != nil || len(all) == 0 {
 		return err
 	}
@@ -80,7 +80,7 @@ func WorkSchedule(ctx context.Context, reg *registry.Registry) error {
 		if err := FireDue(ctx, reg); err != nil {
 			return fmt.Errorf("work schedule: %w", err)
 		}
-		all, err := reg.Schedules(ctx)
+		all, err := reg.Schedules(ctx, false)
 		if err != nil {
 			return fmt.Errorf("work schedule: %w", err)
 		}
@@ -90,7 +90,7 @@ func WorkSchedule(ctx context.Context, reg *registry.Registry) error {
 			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
 				return fmt.Errorf("work schedule: unlock: %w", err)
 			}
-			if all, err = reg.Schedules(ctx); err != nil || len(all) == 0 {
+			if all, err = reg.Schedules(ctx, false); err != nil || len(all) == 0 {
 				return err
 			}
 			if held, err := tryLock(f); err != nil || !held {

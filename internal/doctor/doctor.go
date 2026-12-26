@@ -290,7 +290,7 @@ func busyHeadless(running []registry.Chat) Row {
 }
 
 func overdueSchedules(ctx context.Context, reg *registry.Registry) Row {
-	all, err := reg.Schedules(ctx)
+	all, err := reg.Schedules(ctx, false)
 	if err != nil {
 		return Row{"FAIL", "overdue schedules", err.Error(), ""}
 	}

@@ -50,7 +50,7 @@ func TestScheduleRunnerFiresOnTimeAndLeavesWhenNoneIsLeft(t *testing.T) {
 	if err := WorkSchedule(ctx, reg); err != nil {
 		t.Fatal(err)
 	}
-	all, err := reg.Schedules(ctx)
+	all, err := reg.Schedules(ctx, false)
 	expect(t, "schedules left by a runner that found the lock held", []any{len(all), err}, []any{1, error(nil)})
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
 		t.Fatal(err)
@@ -69,6 +69,6 @@ func TestScheduleRunnerFiresOnTimeAndLeavesWhenNoneIsLeft(t *testing.T) {
 	if err != nil || len(msgs) != 1 || msgs[0].Body != "wake up" {
 		t.Fatalf("beta's mail = %+v, %v; want one \"wake up\"", msgs, err)
 	}
-	all, err = reg.Schedules(ctx)
+	all, err = reg.Schedules(ctx, false)
 	expect(t, "schedules left after the runner", []any{len(all), err}, []any{0, error(nil)})
 }

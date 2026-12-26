@@ -16,7 +16,7 @@ type Schedule struct {
 	ToChat    string `json:"to_chat"`
 	FromChat  string `json:"from_chat"`
 	Body      string `json:"body"`
-	NextAt    int64  `json:"next_at"`
+	NextAt    int64  `json:"next_at"` // a once schedule that fired holds its fire time, negated
 	EveryMS   int64  `json:"every_ms"`
 	CreatedAt int64  `json:"created_at"`
 	Wake      bool   `json:"wake"` // its messages wake a closed chat
@@ -42,9 +42,13 @@ func (r *Registry) AddSchedule(ctx context.Context, s Schedule) (int64, error) {
 	return res.LastInsertId()
 }
 
-// Schedules lists every schedule, soonest first.
-func (r *Registry) Schedules(ctx context.Context) ([]Schedule, error) {
-	rows, err := r.db.QueryContext(ctx, "SELECT "+scheduleColumns+" FROM schedule ORDER BY next_at, schedule_id")
+// firedKeptMS is how long a once schedule that fired stays listed.
+const firedKeptMS = 30 * 24 * 3600 * 1000
+
+// Schedules lists every schedule still to fire, soonest first; with fired also
+// each once schedule that fired in the last 30 days, before those.
+func (r *Registry) Schedules(ctx context.Context, fired bool) ([]Schedule, error) {
+	rows, err := r.db.QueryContext(ctx, "SELECT "+scheduleColumns+" FROM schedule WHERE next_at > 0 OR ? ORDER BY next_at, schedule_id", fired)
 	if err != nil {
 		return nil, fmt.Errorf("list schedules: %w", err)
 	}
@@ -84,13 +88,16 @@ func (r *Registry) RemoveSchedule(ctx context.Context, id int64) error {
 }
 
 // FireDue turns every schedule due at now into a message, in one transaction:
-// a once schedule is deleted, a repeating one moves to its first time after
-// now. It returns the chats that got mail, once each.
+// a once schedule is marked fired and dropped 30 days later, a repeating one
+// moves to its first time after now. It returns the chats that got mail, once each.
 func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error) {
 	ms := now.UnixMilli()
 	var chats []string
 	err := r.write(ctx, func(tx *sql.Tx) error {
-		rows, err := tx.QueryContext(ctx, "SELECT "+scheduleColumns+" FROM schedule WHERE next_at <= ? ORDER BY next_at, schedule_id", ms)
+		if _, err := tx.ExecContext(ctx, "DELETE FROM schedule WHERE next_at BETWEEN ? AND -1", firedKeptMS-ms); err != nil {
+			return fmt.Errorf("drop old fired schedules: %w", err)
+		}
+		rows, err := tx.QueryContext(ctx, "SELECT "+scheduleColumns+" FROM schedule WHERE next_at BETWEEN 1 AND ? ORDER BY next_at, schedule_id", ms)
 		if err != nil {
 			return err
 		}
@@ -107,13 +114,11 @@ func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error)
 			if _, err := post(ctx, tx, Mail{To: Chat{ChatID: s.ToChat}, From: from, FromLabel: "schedule #" + strconv.FormatInt(s.ID, 10), Body: s.Body, ScheduleID: s.ID, Wake: s.Wake}, ms); err != nil {
 				return fmt.Errorf("fire schedule %d: %w", s.ID, err)
 			}
-			if s.EveryMS == 0 {
-				_, err = tx.ExecContext(ctx, "DELETE FROM schedule WHERE schedule_id = ?", s.ID)
-			} else {
-				next := s.NextAt + ((ms-s.NextAt)/s.EveryMS+1)*s.EveryMS
-				_, err = tx.ExecContext(ctx, "UPDATE schedule SET next_at = ? WHERE schedule_id = ?", next, s.ID)
+			next := -ms
+			if s.EveryMS > 0 {
+				next = s.NextAt + ((ms-s.NextAt)/s.EveryMS+1)*s.EveryMS
 			}
-			if err != nil {
+			if _, err := tx.ExecContext(ctx, "UPDATE schedule SET next_at = ? WHERE schedule_id = ?", next, s.ID); err != nil {
 				return fmt.Errorf("move schedule %d on: %w", s.ID, err)
 			}
 			if !seen[s.ToChat] {

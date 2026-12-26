@@ -338,7 +338,7 @@ func TestScheduleSetListRemove(t *testing.T) {
 	if _, err := run(t, reg, nil, "schedule", `{"action":"set","in":"1h","prompt":"later","chat":"beta"}`); err != nil {
 		t.Fatal(err)
 	}
-	all, err := reg.Schedules(ctx)
+	all, err := reg.Schedules(ctx, false)
 	if err != nil || len(all) != 2 || all[1].EveryMS != 7200000 || all[1].ToChat != alpha.ChatID || all[1].FromChat != alpha.ChatID || all[0].EveryMS != 0 || all[0].ToChat != chats["beta"].ChatID {
 		t.Fatalf("schedules = %+v, %v; want beta once, then alpha every 7200000 ms", all, err)
 	}
@@ -351,8 +351,12 @@ func TestScheduleSetListRemove(t *testing.T) {
 	if _, err := reg.AddSchedule(ctx, registry.Schedule{ToChat: chats["beta"].ChatID, Body: "overdue", NextAt: time.Now().Add(-time.Minute).UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := run(t, reg, nil, "schedule", `{"action":"ls"}`); err != nil {
-		t.Fatal(err)
+	// Fired, it is listed only where ls is asked for the fired ones.
+	for args, want := range map[string]int{`{"action":"ls"}`: 2, `{"action":"ls","fired":true}`: 3} {
+		listed, err := run(t, reg, nil, "schedule", args)
+		if rows := listed.Data.([]scheduleRow); err != nil || len(rows) != want || want == 3 && (rows[0].Next != "-" || rows[0].LastAt == "") {
+			t.Fatalf("schedule %s = %+v, %v; want %d rows", args, listed.Data, err, want)
+		}
 	}
 	// ls tells when a schedule last fired and why that message still waits.
 	if _, err := reg.AddSchedule(ctx, registry.Schedule{ToChat: chats["gamma"].ChatID, Body: "often", NextAt: time.Now().Add(-time.Minute).UnixMilli(), EveryMS: 3_600_000}); err != nil {
@@ -415,7 +419,7 @@ func TestARepeatingScheduleTakesItsFirstFire(t *testing.T) {
 			t.Fatalf("schedule %s: %v", args, err)
 		}
 	}
-	all, err := reg.Schedules(ctx)
+	all, err := reg.Schedules(ctx, false)
 	if err != nil || len(all) != 3 {
 		t.Fatalf("schedules = %+v, %v; want three", all, err)
 	}

@@ -187,6 +187,9 @@ func runSchedule(ctx context.Context, e env, c command) int {
 		if len(rest) != 0 {
 			return usageError(e, "schedule", "ls takes no arguments")
 		}
+		if c.has("fired") {
+			args["fired"] = true
+		}
 	case "rm":
 		id, err := strconv.ParseInt(strings.Join(rest, ""), 10, 64)
 		if len(rest) != 1 || err != nil {

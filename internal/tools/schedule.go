@@ -38,6 +38,7 @@ func scheduleTool(ctx context.Context, reg *registry.Registry, caller *registry.
 		Prompt string `json:"prompt"`
 		ID     int64  `json:"id"`
 		Wake   bool   `json:"wake"`
+		Fired  bool   `json:"fired"` // ls also shows the once schedules that fired
 	}
 	if err := decode("schedule", args, &a); err != nil {
 		return Result{}, err
@@ -49,7 +50,7 @@ func scheduleTool(ctx context.Context, reg *registry.Registry, caller *registry.
 	case "set":
 		return scheduleSet(ctx, reg, caller, a.Chat, a.Every, a.In, a.At, a.Prompt, a.Wake)
 	case "ls":
-		return scheduleList(ctx, reg)
+		return scheduleList(ctx, reg, a.Fired)
 	case "rm":
 		if a.ID <= 0 {
 			return Result{}, errors.New("schedule: rm needs the schedule's id")
@@ -128,8 +129,8 @@ func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.C
 	return Result{Text: text, Data: row}, nil
 }
 
-func scheduleList(ctx context.Context, reg *registry.Registry) (Result, error) {
-	all, err := reg.Schedules(ctx)
+func scheduleList(ctx context.Context, reg *registry.Registry, fired bool) (Result, error) {
+	all, err := reg.Schedules(ctx, fired)
 	if err != nil {
 		return Result{}, err
 	}
@@ -144,7 +145,10 @@ func scheduleList(ctx context.Context, reg *registry.Registry) (Result, error) {
 		if err != nil {
 			return Result{}, err
 		}
-		row := scheduleRow{ID: s.ID, To: addr, Next: when(s.NextAt), Body: s.Body, Wake: s.Wake}
+		row := scheduleRow{ID: s.ID, To: addr, Next: "-", Body: s.Body, Wake: s.Wake}
+		if s.NextAt > 0 {
+			row.Next = when(s.NextAt)
+		}
 		if s.EveryMS > 0 {
 			row.Every = schedule.Format(time.Duration(s.EveryMS) * time.Millisecond)
 		}
