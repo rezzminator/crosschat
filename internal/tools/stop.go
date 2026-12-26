@@ -235,7 +235,7 @@ func stopChat(ctx context.Context, reg *registry.Registry, c registry.Chat, reas
 
 // closePane closes the pane a stopped chat ran in, when it outlived the process.
 func closePane(ctx context.Context, ref terminal.Ref) error {
-	b, err := terminalFor(ref, proc.Process{})
+	b, err := engine.TerminalFor(ref, proc.Process{})
 	if err != nil {
 		return err
 	}

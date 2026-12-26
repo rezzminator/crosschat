@@ -110,22 +110,44 @@ func TestClaudeAdoptReadsTheSessionsFile(t *testing.T) {
 
 func TestCodexAdoptNamesTheThread(t *testing.T) {
 	const thread = "01a29999-e416-70e2-ac69-01475838b635"
+	const foreign = "01a10000-0000-7000-8000-000000000001"
 	for _, row := range []struct {
 		name string
 		args []string
-		held string // the first line of a rollout this process holds open
+		held string // the first line of a rollout this process holds open to write
+		read string // the first line of a newer one it holds open to read only
 		want string
 		err  error
 	}{
-		{"resumed", []string{"codex", "-m", "g-1", "-c", `model_reasoning_effort="low"`, "-c", "k=v", "resume", thread, "go"}, "", thread, nil},
-		{"a rollout it holds wins over the command line", []string{"codex", "-m", "g-1", "-c", "model_reasoning_effort=low", "-c", "k=v", "resume", "00000000-0000-0000-0000-000000000000"}, `{"type":"session_meta","payload":{"id":"` + thread + `","source":"cli"}}`, thread, nil},
-		{"a sub-agent's rollout names nothing", []string{"codex"}, `{"type":"session_meta","payload":{"id":"x","source":{"subagent":{}}}}`, "", ErrNoSession},
-		{"no thread yet", []string{"codex", "draw a pier"}, "", "", ErrNoSession},
-		{"resume of the last one", []string{"codex", "resume", "--last"}, "", "", ErrNoSession},
-		{"exec", []string{"codex", "-c", "k=v", "exec", "resume", thread}, "", "", ErrNotAChat},
-		{"the app server", []string{"codex", "-c", "k=v", "app-server", "--listen", "unix://"}, "", "", ErrNotAChat},
+		{"resumed", []string{"codex", "-m", "g-1", "-c", `model_reasoning_effort="low"`, "-c", "k=v", "resume", thread, "go"}, "", "", thread, nil},
+		{"a rollout it holds wins over the command line", []string{"codex", "-m", "g-1", "-c", "model_reasoning_effort=low", "-c", "k=v", "resume", "00000000-0000-0000-0000-000000000000"}, `{"type":"session_meta","payload":{"id":"` + thread + `","source":"cli"}}`, "", thread, nil},
+		{"a sub-agent's rollout names nothing", []string{"codex"}, `{"type":"session_meta","payload":{"id":"x","source":{"subagent":{}}}}`, "", "", ErrNoSession},
+		{"no thread yet", []string{"codex", "draw a pier"}, "", "", "", ErrNoSession},
+		{"resume of the last one", []string{"codex", "resume", "--last"}, "", "", "", ErrNoSession},
+		{"exec", []string{"codex", "-c", "k=v", "exec", "resume", thread}, "", "", "", ErrNotAChat},
+		{"the app server", []string{"codex", "-c", "k=v", "app-server", "--listen", "unix://"}, "", "", "", ErrNotAChat},
+		{"a rollout it only reads names nothing", []string{"codex"}, "", `{"type":"session_meta","payload":{"id":"` + foreign + `","source":"cli"}}`, "", ErrNoSession},
+		{"its own beside a newer one it only reads", []string{"codex", "-m", "g-1", "-c", "model_reasoning_effort=low", "-c", "k=v"}, `{"type":"session_meta","payload":{"id":"` + thread + `","source":"cli"}}`, `{"type":"session_meta","payload":{"id":"` + foreign + `","source":"cli"}}`, thread, nil},
 	} {
 		home := t.TempDir()
+		if row.read != "" {
+			if runtime.GOOS != "linux" {
+				continue
+			}
+			path := filepath.Join(home, "rollout-2026-01-02T03-04-05-"+foreign+".jsonl")
+			if err := os.WriteFile(path, []byte(row.read+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			later := time.Now().Add(time.Hour)
+			if err := os.Chtimes(path, later, later); err != nil {
+				t.Fatal(err)
+			}
+			old, err := os.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer old.Close() // the rows that open one come last
+		}
 		var f *os.File
 		if row.held != "" {
 			if runtime.GOOS != "linux" {
@@ -191,13 +213,22 @@ func TestOpenCodeAdoptNamesTheSessionOfItsFolder(t *testing.T) {
 // idleScreen is a live process of this user that shows name as its program.
 func idleScreen(t *testing.T, name, dir string, env ...string) {
 	t.Helper()
-	cmd := &exec.Cmd{Path: "/bin/cat", Args: []string{name}, Dir: dir, Env: env}
+	screenHolding(t, name, dir, nil, env...)
+}
+
+// screenHolding is idleScreen with files open in it.
+func screenHolding(t *testing.T, name, dir string, files []*os.File, env ...string) {
+	t.Helper()
+	cmd := &exec.Cmd{Path: "/bin/cat", Args: []string{name}, Dir: dir, Env: env, ExtraFiles: files}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
+	}
+	for _, f := range files { // the screen alone holds them
+		f.Close()
 	}
 	t.Cleanup(func() { in.Close(); _ = cmd.Wait() })
 	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
@@ -243,19 +274,41 @@ func TestAdoptGuessesNoSessionBesideAnotherScreenOfTheFolder(t *testing.T) {
 		}
 		db.Close()
 	}
+	// rollout is an open rollout of another thread.
+	rollout := func(flag int) []*os.File {
+		path := filepath.Join(t.TempDir(), "rollout-2026-01-02T03-04-05-01a10000-0000-7000-8000-000000000001.jsonl")
+		if err := os.WriteFile(path, []byte(`{"type":"session_meta","payload":{"id":"other","source":"cli"}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(path, flag, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return []*os.File{f}
+	}
+	// Under --no-daemon the threads are the process's own, and Linux tells which it writes: none means none.
+	ownDaemon, ownErr := thread, error(nil)
+	if runtime.GOOS == "linux" {
+		ownDaemon, ownErr = "", ErrNoSession
+	}
 	for _, row := range []struct {
 		name  string
 		eng   Adopter
 		other func()
 		want  string
 		err   error
+		args  []string
 	}{
-		{"codex alone", Codex{}, func() {}, thread, nil},
-		{"codex beside one of another folder", Codex{}, func() { idleScreen(t, "codex", t.TempDir(), "HOME="+home) }, thread, nil},
-		{"codex beside one of another home", Codex{}, func() { idleScreen(t, "codex", dir, "HOME="+t.TempDir()) }, thread, nil},
-		{"codex beside another of its folder", Codex{}, func() { idleScreen(t, "codex", dir, "HOME="+home) }, "", ErrNoSession},
-		{"opencode alone", OpenCode{}, func() {}, "ses_pier", nil},
-		{"opencode beside another of its folder", OpenCode{}, func() { idleScreen(t, "opencode", dir, "HOME="+home) }, "", ErrNoSession},
+		{"codex alone", Codex{}, func() {}, thread, nil, nil},
+		{"codex alone that told of no thread it writes", Codex{}, func() {}, ownDaemon, ownErr, []string{"--no-daemon"}},
+		{"codex beside one of another folder", Codex{}, func() { idleScreen(t, "codex", t.TempDir(), "HOME="+home) }, thread, nil, nil},
+		{"codex beside one of another home", Codex{}, func() { idleScreen(t, "codex", dir, "HOME="+t.TempDir()) }, thread, nil, nil},
+		{"codex beside one of its folder writing its own rollout", Codex{}, func() { screenHolding(t, "codex", dir, rollout(os.O_RDWR|os.O_APPEND), "HOME="+home) }, thread, nil, nil},
+		{"codex beside one of its folder only reading a rollout", Codex{}, func() { screenHolding(t, "codex", dir, rollout(os.O_RDONLY), "HOME="+home) }, "", ErrNoSession, nil},
+		{"codex beside another of its folder", Codex{}, func() { idleScreen(t, "codex", dir, "HOME="+home) }, "", ErrNoSession, nil},
+		{"opencode alone", OpenCode{}, func() {}, "ses_pier", nil, nil},
+		{"opencode beside another of its folder", OpenCode{}, func() { idleScreen(t, "opencode", dir, "HOME="+home) }, "", ErrNoSession, nil},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			row.other()
@@ -263,7 +316,7 @@ func TestAdoptGuessesNoSessionBesideAnotherScreenOfTheFolder(t *testing.T) {
 			if _, ok := row.eng.(Codex); ok {
 				name = "codex"
 			}
-			got, err := row.eng.Adopt(here(t, home, dir, name))
+			got, err := row.eng.Adopt(here(t, home, dir, append([]string{name}, row.args...)...))
 			if !errors.Is(err, row.err) || (err != nil) != (row.err != nil) || got.Event.SessionID != row.want {
 				t.Fatalf("Adopt = %q, %v; want %q, %v", got.Event.SessionID, err, row.want, row.err)
 			}

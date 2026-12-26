@@ -21,8 +21,17 @@ func TestListNamesAProcessWithItsArgumentsEnvironmentFolderAndFiles(t *testing.T
 		t.Fatal(err)
 	}
 	defer held.Close()
+	also := func(name string, flag int) *os.File {
+		f, err := os.OpenFile(filepath.Join(dir, name), flag|os.O_CREATE, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	appended, read := also("appended.jsonl", os.O_WRONLY|os.O_APPEND), also("read.jsonl", os.O_RDONLY)
 	child := exec.Command("sleep", "30")
-	child.Dir, child.Env, child.ExtraFiles = dir, []string{"MARK=a=b", "EMPTY=", "PWD=" + dir}, []*os.File{held}
+	child.Dir, child.Env, child.ExtraFiles = dir, []string{"MARK=a=b", "EMPTY=", "PWD=" + dir}, []*os.File{held, appended, read}
 	before := time.Now()
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
@@ -49,12 +58,12 @@ func TestListNamesAProcessWithItsArgumentsEnvironmentFolderAndFiles(t *testing.T
 	if got, err := Dir(pid); err != nil || got != dir {
 		t.Errorf("Dir = %q, %v; want %q", got, err, dir)
 	}
-	files, err := OpenFiles(pid)
-	if runtime.GOOS == "linux" && (err != nil || !slices.Contains(files, held.Name())) {
-		t.Errorf("OpenFiles = %q, %v; want %s among them", files, err, held.Name())
+	files, err := WrittenFiles(pid)
+	if runtime.GOOS == "linux" && (err != nil || !slices.Contains(files, held.Name()) || !slices.Contains(files, appended.Name()) || slices.Contains(files, read.Name())) {
+		t.Errorf("WrittenFiles = %q, %v; want %s and %s, not %s", files, err, held.Name(), appended.Name(), read.Name())
 	}
 	if runtime.GOOS == "darwin" && !errors.Is(err, errors.ErrUnsupported) {
-		t.Errorf("OpenFiles error = %v; want ErrUnsupported", err)
+		t.Errorf("WrittenFiles error = %v; want ErrUnsupported", err)
 	}
 	if err := child.Process.Kill(); err != nil {
 		t.Fatal(err)

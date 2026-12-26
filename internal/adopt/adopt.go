@@ -86,6 +86,19 @@ func scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err err
 	return unnamed, errs
 }
 
+// Host records the chat of the one engine process host, as Scan does of all.
+func Host(ctx context.Context, reg *registry.Registry, host proc.Process) error {
+	name, a := adopterOf(host.Args)
+	if a == nil {
+		return nil
+	}
+	state, err := paths.StateDir()
+	if err != nil {
+		return err
+	}
+	return one(ctx, reg, name, a, host, state)
+}
+
 func adopterOf(args []string) (string, engine.Adopter) {
 	for _, name := range registry.Engines {
 		if eng, err := engine.For(name); err == nil {
@@ -130,13 +143,16 @@ func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adop
 			return err
 		}
 		if slices.ContainsFunc(up, func(a proc.Process) bool { return a.PID == p.PID }) {
-			return learnLaunch(ctx, reg, name, a, p, env)
+			return learnLaunch(ctx, reg, name, a, p, env, getenv)
 		}
 	}
 	dir, dirErr := proc.Dir(p.PID)
 	found, err := a.Adopt(engine.Running{Process: p, Env: env, Dir: dir})
 	if errors.Is(err, engine.ErrNotAChat) {
 		return nil
+	}
+	if errors.Is(err, engine.ErrNoSession) && found.Event.Engine != "" {
+		return errors.Join(unstarted(ctx, reg, found, p, getenv), dirErr)
 	}
 	if err != nil {
 		return errors.Join(err, dirErr)
@@ -170,20 +186,99 @@ func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adop
 	return keepLaunch(ctx, reg, c, found.Launch)
 }
 
-// learnLaunch keeps how p was started for the one chat it runs, whose own
-// events tell everything else of it and no hook tells this.
-func learnLaunch(ctx context.Context, reg *registry.Registry, name string, a engine.Adopter, p proc.Process, env map[string]string) error {
-	chats, err := reg.OnHost(ctx, name, p.PID, p.Start)
-	if err != nil || len(chats) != 1 || chats[0].Launch != "" {
+// unstarted records the chat of p, an engine process that names a session only
+// with its first prompt: the chat crosschat started in it, else one of its own
+// under a stand-in session made of p, so that two scans record one chat.
+func unstarted(ctx context.Context, reg *registry.Registry, found engine.Found, p proc.Process, getenv func(string) string) error {
+	e := found.Event
+	chats, err := reg.OnHost(ctx, e.Engine, p.PID, p.Start)
+	if err != nil || len(chats) > 1 {
 		return err
+	}
+	e.Kind, e.SessionID = registry.Refresh, registry.PendingSession(fmt.Sprintf("%d-%s", p.PID, p.Start))
+	e.HostPID, e.HostStart, e.Read, e.Directory = p.PID, p.Start, true, found.Launch.Dir
+	began, err := proc.StartedAt(p.Start)
+	if err != nil {
+		return err
+	}
+	e.BornAt = began.UnixMilli()
+	var c registry.Chat
+	if len(chats) == 1 {
+		c = chats[0]
+		if !c.Pending() || c.Terminal != "" {
+			return keepLaunch(ctx, reg, c, found.Launch)
+		}
+		e.SessionID = c.SessionID
+	} else if c, err = startedIn(ctx, reg, e, getenv("CROSSCHAT_CHAT")); err != nil {
+		return err
+	}
+	if c.ChatID != "" && !c.Running() {
+		if c.HostPID == p.PID && c.HostStart == p.Start || began.UnixMilli() < c.EndedAt-1000 { // a start time is that coarse
+			return nil // the process is on its way out
+		}
+		e.Kind, e.Source = registry.Start, "startup"
+	}
+	if c.ChatID != "" {
+		e.SessionID = c.SessionID
+	}
+	if c.Terminal == "" {
+		ref, err := terminal.Of(ctx, p, getenv)
+		if err != nil {
+			return err
+		}
+		e.Terminal = string(ref)
+	}
+	if c, err = reg.Record(ctx, e); err != nil {
+		return err
+	}
+	return keepLaunch(ctx, reg, c, found.Launch)
+}
+
+// startedIn is the chat the process of e was started for, chatID, while that
+// waits for a process; else the one a scan recorded for this process before;
+// the zero Chat when there is none.
+func startedIn(ctx context.Context, reg *registry.Registry, e registry.Event, chatID string) (registry.Chat, error) {
+	if chatID != "" {
+		c, err := reg.Get(ctx, chatID)
+		if err != nil && !errors.Is(err, registry.ErrNoChat) {
+			return registry.Chat{}, err
+		}
+		here := c.HostPID == e.HostPID && c.HostStart == e.HostStart
+		if err == nil && c.Engine == e.Engine && c.Pending() && c.EndReason != "replaced" && (here || c.HostPID == 0 || !proc.Alive(c.HostPID, c.HostStart)) {
+			return c, nil
+		}
+	}
+	c, _, err := reg.BySession(ctx, e.Engine, e.SessionID)
+	return c, err
+}
+
+// learnLaunch keeps how p was started for the one chat it runs, whose own
+// events tell everything else of it and no hook tells this, nor of a chat
+// that waits for its first prompt.
+func learnLaunch(ctx context.Context, reg *registry.Registry, name string, a engine.Adopter, p proc.Process, env map[string]string, getenv func(string) string) error {
+	chats, err := reg.OnHost(ctx, name, p.PID, p.Start)
+	if err != nil || len(chats) > 1 {
+		return err
+	}
+	if _, starts := a.(engine.Starter); len(chats) == 0 && !starts {
+		return nil
+	}
+	if len(chats) == 1 && chats[0].Launch != "" && !(chats[0].Pending() && chats[0].Terminal == "") {
+		return nil
 	}
 	dir, dirErr := proc.Dir(p.PID)
 	found, err := a.Adopt(engine.Running{Process: p, Env: env, Dir: dir})
 	if errors.Is(err, engine.ErrNotAChat) {
 		return nil
 	}
+	if errors.Is(err, engine.ErrNoSession) && found.Event.Engine != "" {
+		return errors.Join(unstarted(ctx, reg, found, p, getenv), dirErr)
+	}
 	if err != nil {
 		return errors.Join(err, dirErr)
+	}
+	if len(chats) == 0 {
+		return nil // its own hooks report it
 	}
 	return keepLaunch(ctx, reg, chats[0], found.Launch)
 }

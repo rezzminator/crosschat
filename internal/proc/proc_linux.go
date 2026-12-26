@@ -96,8 +96,12 @@ func Dir(pid int) (string, error) {
 	return dir, nil
 }
 
-// OpenFiles is the paths of the files pid holds open.
-func OpenFiles(pid int) ([]string, error) {
+// readLink is how one reads where a descriptor leads: a test reuses the
+// descriptor between the two reads.
+var readLink = os.Readlink
+
+// WrittenFiles is the paths of the files pid holds open for writing.
+func WrittenFiles(pid int) ([]string, error) {
 	dir := fmt.Sprintf("/proc/%d/fd", pid)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -105,11 +109,41 @@ func OpenFiles(pid int) ([]string, error) {
 	}
 	var out []string
 	for _, entry := range entries {
-		if path, err := os.Readlink(dir + "/" + entry.Name()); err == nil && strings.HasPrefix(path, "/") {
+		path, err := readLink(dir + "/" + entry.Name())
+		if err != nil || !strings.HasPrefix(path, "/") {
+			continue
+		}
+		writes, err := opensToWrite(pid, entry.Name())
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) { // closed meanwhile
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list the open files of process %d: %w", pid, err)
+		}
+		// The flags are the named file's only if the descriptor still leads there.
+		if now, err := readLink(dir + "/" + entry.Name()); writes && err == nil && now == path {
 			out = append(out, path)
 		}
 	}
 	return out, nil
+}
+
+// opensToWrite reads off fdinfo's octal flags whether pid's descriptor fd may write.
+func opensToWrite(pid int, fd string) (bool, error) {
+	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/fdinfo/%s", pid, fd))
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if v, ok := strings.CutPrefix(line, "flags:"); ok {
+			flags, err := strconv.ParseUint(strings.TrimSpace(v), 8, 64)
+			if err != nil {
+				return false, fmt.Errorf("descriptor %s: flags %q: %w", fd, v, err)
+			}
+			return flags&syscall.O_ACCMODE != syscall.O_RDONLY, nil
+		}
+	}
+	return false, fmt.Errorf("descriptor %s: fdinfo has no flags", fd)
 }
 
 // clockTicks is USER_HZ, the unit of a start time in /proc/{pid}/stat: 100 on

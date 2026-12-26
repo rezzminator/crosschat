@@ -75,6 +75,12 @@ const (
 // Running reports whether the chat has not ended.
 func (c Chat) Running() bool { return c.State != StateEnded }
 
+// Unfound reports whether c is a Codex chat started in a pane whose process is
+// not known yet: Codex reports nothing before the first prompt.
+func (c Chat) Unfound() bool {
+	return c.Running() && c.Engine == "codex" && c.Hosting == HostingPane && c.Pending() && c.Terminal != "" && c.HostPID == 0
+}
+
 // Unprompted reports whether no prompt of the chat is known, from a hook or its transcript.
 func (c Chat) Unprompted() bool { return c.PromptCount == 0 && c.LastPromptAt == 0 }
 

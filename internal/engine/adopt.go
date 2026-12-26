@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -37,7 +38,8 @@ type Adopter interface {
 	// Adopt the processes that cannot be.
 	Candidate(args []string) bool
 	// Adopt names p's session: ErrNotAChat when p is no interactive chat,
-	// ErrNoSession when it is one whose session cannot be told yet.
+	// ErrNoSession when it is one whose session cannot be told yet: with a
+	// Found that names its engine when it is a new chat before its first prompt.
 	Adopt(p Running) (Found, error)
 }
 
@@ -226,9 +228,10 @@ var codexCommands = []string{"agents", "exec", "e", "review", "login", "logout",
 // Candidate is a process whose program is named codex, as in Host.
 func (Codex) Candidate(args []string) bool { return len(args) > 0 && filepath.Base(args[0]) == "codex" }
 
-// Adopt names the thread of an interactive codex: the rollout it holds open,
+// Adopt names the thread of an interactive codex: the rollout it writes,
 // else the one its command line resumes, else the thread its home says began
-// in its folder since it started, when there is just one.
+// in its folder since it started, when there is just one. Under --no-daemon its
+// threads are its own: one that holds no rollout has had no prompt yet.
 func (c Codex) Adopt(p Running) (Found, error) {
 	line := readArgs(p.Args[1:], codexFlags)
 	verb := ""
@@ -240,14 +243,17 @@ func (c Codex) Adopt(p Running) (Found, error) {
 	}
 	home := homeIn(p.Env, "CODEX_HOME", ".codex")
 	dir := codexFolder(line, p.Dir)
-	thread, path, err := codexHeld(p.PID)
+	thread, path, told, err := codexHeld(p.PID)
 	if err != nil {
 		return Found{}, err
 	}
 	if thread == "" && verb == "resume" {
 		thread = c.Resumed(p.Process)
 	}
-	if thread == "" {
+	ownDaemon, unstarted := slices.Contains(line.own, "--no-daemon"), false
+	if thread == "" && told && ownDaemon {
+		unstarted = true
+	} else if thread == "" {
 		began, err := proc.StartedAt(p.Start)
 		if err != nil {
 			return Found{}, err
@@ -256,21 +262,30 @@ func (c Codex) Adopt(p Running) (Found, error) {
 		if err != nil {
 			return Found{}, err
 		}
-		if len(ids) != 1 {
+		switch {
+		case len(ids) == 0 && ownDaemon:
+			unstarted = true
+		case len(ids) != 1:
 			return Found{}, fmt.Errorf("%w: %d threads began in %s since it started", ErrNoSession, len(ids), dir)
+		default:
+			if err := c.alone(p.PID, dir, home); err != nil {
+				return Found{}, err
+			}
+			thread = ids[0]
 		}
-		if err := c.alone(p.PID, dir, home); err != nil {
-			return Found{}, err
-		}
-		thread = ids[0]
+	}
+	if unstarted && !codexOpensEmpty(line) {
+		return Found{}, fmt.Errorf("%w: it shows no chat of its own yet", ErrNoSession)
 	}
 	e := registry.Event{Engine: "codex", SessionID: thread, Home: home, TranscriptPath: path, Model: firstOf(line.taken["-m"], line.taken["--model"])}
-	name, err := CodexName(home, thread)
-	if err != nil {
-		return Found{}, err
-	}
-	if name != "" {
-		e.Name, e.NameSource = name, "engine"
+	if !unstarted {
+		name, err := CodexName(home, thread)
+		if err != nil {
+			return Found{}, err
+		}
+		if name != "" {
+			e.Name, e.NameSource = name, "engine"
+		}
 	}
 	var own []string
 	for i := 0; i < len(line.own); i++ {
@@ -291,7 +306,26 @@ func (c Codex) Adopt(p Running) (Found, error) {
 		}
 		own = append(own, line.own[i])
 	}
-	return Found{e, launch.Spec{Args: own, Dir: dir, Env: launchEnv(p.Env, []string{"CODEX_", "OPENAI_"}, []string{"CODEX_THREAD_ID"})}}, nil
+	if unstarted {
+		err = fmt.Errorf("%w: it has had no prompt yet", ErrNoSession)
+	}
+	return Found{e, launch.Spec{Args: own, Dir: dir, Env: launchEnv(p.Env, []string{"CODEX_", "OPENAI_"}, []string{"CODEX_THREAD_ID"})}}, err
+}
+
+// codexOpensEmpty reports whether a codex started with line shows a chat that
+// waits for a prompt: neither the picker of a bare resume or fork, nor a chat
+// whose command line brings its prompt.
+func codexOpensEmpty(line commandLine) bool {
+	if len(line.words) == 0 {
+		return true
+	}
+	if verb := line.words[0]; verb != "resume" && verb != "fork" {
+		return false
+	}
+	if _, last := line.taken["--last"]; last {
+		return len(line.words) == 1
+	}
+	return len(line.words) == 2 && uuid.Validate(line.words[1]) == nil
 }
 
 // codexFolder is the folder a codex started in cwd works in: its -C, else cwd.
@@ -311,7 +345,7 @@ func in(cwd, path string) string {
 }
 
 // alone is nil when no other screen of home could hold the thread folder dir
-// shows: one that neither holds a rollout nor resumes a thread by id.
+// shows: one that neither writes a rollout nor resumes a thread by id.
 func (c Codex) alone(self int, dir, home string) error {
 	return alone(self, dir, c.Candidate, func(p Running) (bool, error) {
 		line := readArgs(p.Args[1:], codexFlags)
@@ -322,7 +356,7 @@ func (c Codex) alone(self int, dir, home string) error {
 		if slices.Contains(codexCommands, verb) || homeIn(p.Env, "CODEX_HOME", ".codex") != home || codexFolder(line, p.Dir) != dir {
 			return false, nil
 		}
-		thread, _, err := codexHeld(p.PID)
+		thread, _, _, err := codexHeld(p.PID)
 		return thread == "" && (verb != "resume" || c.Resumed(p.Process) == ""), err
 	})
 }
@@ -356,16 +390,18 @@ func alone(self int, dir string, candidate func([]string) bool, rival func(Runni
 	return nil
 }
 
-// codexHeld is the person's thread whose rollout pid holds open, the one
-// written last, and that rollout; "" when it holds none, as when a shared app
-// server runs its threads, or when this system does not tell.
-func codexHeld(pid int) (thread, path string, err error) {
-	files, err := proc.OpenFiles(pid)
+// codexHeld is the person's thread whose rollout pid holds open for writing,
+// the one written last, and that rollout; "" when it writes none, as before the
+// first prompt or when a shared app server runs its threads; told is false when
+// this system does not tell. A rollout only read is another thread's: a starting
+// Codex reads old ones for its yearly recap.
+func codexHeld(pid int) (thread, path string, told bool, err error) {
+	files, err := proc.WrittenFiles(pid)
 	if errors.Is(err, errors.ErrUnsupported) {
-		return "", "", nil
+		return "", "", false, nil
 	}
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	var newest time.Time
 	for _, f := range files {
@@ -374,17 +410,17 @@ func codexHeld(pid int) (thread, path string, err error) {
 		}
 		meta, err := transcript.ReadCodexMeta(f)
 		if err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 		info, err := os.Stat(f)
 		if err != nil {
-			return "", "", err
+			return "", "", false, err
 		}
 		if !meta.SubAgent && (thread == "" || info.ModTime().After(newest)) {
 			thread, path, newest = meta.Thread, f, info.ModTime()
 		}
 	}
-	return thread, path, nil
+	return thread, path, true, nil
 }
 
 // openCodeFlags are OpenCode's flags on its screen command.

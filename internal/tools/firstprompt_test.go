@@ -15,7 +15,7 @@ import (
 const (
 	codexEmpty  = "• Ready.\n\n› \n\n  model low · /work"
 	codexDraft  = "• Ready.\n\n› half a\n\n  model low · /work"
-	codexRecap  = "  Your 2026 Codex Recap · enter select · esc dismiss · type to continue\n\n› \n\n  model low · /work"
+	codexRecap  = "  Your 2026 Codex Recap\n\n› Watch now\n  Don’t ask again for 2026\n\n  ↑↓ choose · enter select · esc dismiss · type to continue\n\n\n› \n\n  model low · /work"
 	codexTrust  = "Trust this folder?\n\n› 1. Yes\n  2. No"
 	firstPrompt = "this Codex chat has had no prompt yet: it takes messages from its first prompt on"
 )
@@ -113,7 +113,8 @@ func TestWorkJoinNeverTypesWhereTheInputIsNotPlainAndEmpty(t *testing.T) {
 		noPane       bool
 	}{
 		{"a draft", codexDraft, false},
-		{"a promotion that takes Enter", codexRecap, false},
+		{"a promotion over a draft", strings.Replace(codexRecap, "› \n", "› half a\n", 1), false},
+		{"a promotion that offers no typing", strings.Replace(codexRecap, " · type to continue", "", 1), false},
 		{"a trust dialog", codexTrust, false},
 		{"a blank screen", "\n", false},
 		{"no pane", codexEmpty, true},
@@ -141,7 +142,7 @@ func TestWorkJoinNeverTypesWhereTheInputIsNotPlainAndEmpty(t *testing.T) {
 			}
 			calls := term.took()
 			expect(t, "typed", typed(calls), []string{})
-			if row.name != "a draft" { // a draft takes the one probe character, taken back
+			if !strings.HasSuffix(row.name, "draft") { // a draft takes the one probe character, taken back
 				for _, call := range calls {
 					if strings.HasPrefix(call, "keys ") {
 						t.Errorf("terminal call %q; want no key", call)
@@ -156,10 +157,16 @@ func TestWorkJoinNeverTypesWhereTheInputIsNotPlainAndEmpty(t *testing.T) {
 }
 
 func TestAskTypesTheFirstPromptAndReturnsTheAnswer(t *testing.T) {
+	for name, screen := range map[string]string{"an empty input": codexEmpty, "beneath a promotion": codexRecap} {
+		t.Run(name, func(t *testing.T) { askTypesTheFirstPrompt(t, screen) })
+	}
+}
+
+func askTypesTheFirstPrompt(t *testing.T, screen string) {
 	ctx := context.Background()
 	reg, _ := fleet(t)
 	shortWaits(t)
-	term := &fakeTerminal{screen: codexEmpty}
+	term := &fakeTerminal{screen: screen}
 	withFakes(t, term)
 	c := strangers(t, reg)["codex"]
 	term.typed = func() {
@@ -196,33 +203,52 @@ func TestAskTypesTheFirstPromptAndReturnsTheAnswer(t *testing.T) {
 
 // An ask that cannot be typed does not wait out its timeout.
 func TestAskOfAHeldFirstPromptSaysWhy(t *testing.T) {
-	ctx := context.Background()
-	reg, _ := fleet(t)
-	shortWaits(t)
-	grace := heldGrace
-	t.Cleanup(func() { heldGrace = grace })
-	heldGrace = 20 * time.Millisecond
-	withFakes(t, &fakeTerminal{screen: codexRecap})
-	c := strangers(t, reg)["codex"]
-	short, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	work, stop := context.WithCancel(short)
-	joined := make(chan struct{})
-	go func() {
-		defer close(joined)
-		for work.Err() == nil {
-			if m, err := reg.Unclaimed(work, -1000); err == nil && len(m) > 0 {
-				_ = WorkJoin(work, reg, c.ChatID) // ends with the cancel below
-				return
+	for _, row := range []struct {
+		name    string
+		term    *fakeTerminal
+		created bool // its process is not found
+		want    string
+	}{
+		{"a dialog", &fakeTerminal{screen: codexTrust}, false, firstPrompt},
+		{"a terminal that takes no paste", &fakeTerminal{screen: codexEmpty, refused: 99}, false, "codex wake of chat %s: paste refused"},
+		{"a process nobody found", &fakeTerminal{screen: codexEmpty}, true, firstPrompt + " (its process has not been found)"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := context.Background()
+			reg, _ := fleet(t)
+			shortWaits(t)
+			grace := heldGrace
+			t.Cleanup(func() { heldGrace = grace })
+			heldGrace = 20 * time.Millisecond
+			withFakes(t, row.term)
+			c := strangers(t, reg)["codex"]
+			if row.created {
+				var err error
+				if c, err = reg.Mint(ctx, registry.Chat{Engine: "codex", Terminal: "fake:20"}); err != nil {
+					t.Fatal(err)
+				}
 			}
-			time.Sleep(5 * time.Millisecond)
-		}
-	}()
-	res, err := Run(short, reg, nil, "ask", []byte(`{"to":"old-codex","message":"hello","timeout":600}`))
-	stop()
-	<-joined
-	if !errors.Is(err, ErrAskUndelivered) {
-		t.Fatalf("ask = %v; want %v", err, ErrAskUndelivered)
+			short, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			work, stop := context.WithCancel(short)
+			joined := make(chan struct{})
+			go func() {
+				defer close(joined)
+				for work.Err() == nil {
+					if m, err := reg.Unclaimed(work, -1000); err == nil && len(m) > 0 {
+						_ = WorkJoin(work, reg, c.ChatID) // ends with the cancel below
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+			}()
+			res, err := Run(short, reg, nil, "ask", []byte(`{"to":"`+c.ChatID+`","message":"hello","timeout":600}`))
+			stop()
+			<-joined
+			if !errors.Is(err, ErrAskUndelivered) {
+				t.Fatalf("ask = %v; want %v", err, ErrAskUndelivered)
+			}
+			expect(t, "ask", res.Data.(askData).Error, "not delivered, the message waits: "+strings.Replace(row.want, "%s", c.ChatID, 1))
+		})
 	}
-	expect(t, "ask", res.Data.(askData).Error, "not delivered, the message waits: "+firstPrompt)
 }

@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/worker"
@@ -104,7 +106,7 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 		if d.Error == "" && unchecked != nil {
 			d.Error = "whether crosschat reaches the chat could not be checked: " + unchecked.Error()
 		}
-		if why != "" {
+		if why != "" || firstHeld(m) {
 			d.Error = "not delivered, the message waits: " + cmp.Or(m.FailedReason, why)
 		}
 		if to, err = reg.Get(ctx, to.ChatID); err != nil {
@@ -135,13 +137,14 @@ func askEnd(d askData, err error) (Result, error) {
 }
 
 // pollDeliveryUntil reads message id until it is delivered, chat chatID
-// ends (undelivered then), deadline passes (a zero one never does), or it has
-// waited heldGrace on a first prompt that cannot be typed.
+// ends (undelivered then), deadline passes (a zero one never does), it has
+// waited heldGrace on a first prompt that cannot be typed, or every attempt to
+// type that prompt failed.
 func pollDeliveryUntil(ctx context.Context, reg *registry.Registry, chatID string, id int64, deadline time.Time) (registry.Message, error) {
 	var heldSince time.Time
 	for {
 		m, err := reg.Message(ctx, id)
-		if err == nil && m.DeliveredAt == 0 && m.ClaimedAt == 0 && m.FailedReason == firstPromptWaits {
+		if err == nil && firstHeld(m) {
 			if heldSince.IsZero() {
 				heldSince = time.Now()
 			} else if time.Since(heldSince) >= heldGrace {
@@ -158,10 +161,20 @@ func pollDeliveryUntil(ctx context.Context, reg *registry.Registry, chatID strin
 		if !c.Running() {
 			return reg.Message(ctx, id) // it may have been taken just before the chat ended
 		}
+		if m.ClaimedAt == 0 && m.Attempts >= registry.WakeAttempts {
+			if spent, err := engine.Unstarted(c); err != nil || spent {
+				return m, err
+			}
+		}
 		if err := sleep(ctx, deliveryPoll); err != nil {
 			return m, err
 		}
 	}
+}
+
+// firstHeld reports whether m waits because its chat's first prompt cannot be typed.
+func firstHeld(m registry.Message) bool {
+	return m.DeliveredAt == 0 && m.ClaimedAt == 0 && strings.HasPrefix(m.FailedReason, engine.FirstPromptWaits)
 }
 
 // pollSettled reads chat chatID until its turn after deliveredAt ended, with

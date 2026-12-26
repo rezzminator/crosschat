@@ -703,6 +703,76 @@ func TestClaimFollowsACommandThatStartsNoTurn(t *testing.T) {
 	}
 }
 
+// A Codex process is known before its first prompt names a session: the chat waiting on it is that session's,
+// whatever else reports on the process, before or after.
+func TestTheChatWaitingOnAProcessIsTheOneOfItsFirstSession(t *testing.T) {
+	ctx := context.Background()
+	host := proc.Process{PID: 42, Start: "9"}
+	stand := Event{Kind: Refresh, Engine: "codex", SessionID: PendingSession("42-9"), HostPID: 42, HostStart: "9", Terminal: "tmux:/s:%4", Read: true}
+	first := Event{Kind: Start, Engine: "codex", SessionID: "s1", Source: "startup", HostPID: 42, HostStart: "9"}
+	for _, row := range []struct {
+		name   string
+		minted bool
+		events []Event
+		want   string // the session the one running chat ends on
+	}{
+		{"its first session", false, []Event{stand, first}, "s1"},
+		{"a scan that read it before that session", false, []Event{stand, first, stand}, "s1"},
+		{"a scan that comes after a hook", false, []Event{first, stand}, "s1"},
+		{"one crosschat started", true, []Event{first}, "s1"},
+		{"one crosschat started, scanned late", true, []Event{first, stand}, "s1"},
+		{"a session told by a scan", false, []Event{stand, {Kind: Refresh, Engine: "codex", SessionID: "s1", HostPID: 42, HostStart: "9"}}, "s1"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r := openTemp(t)
+			id := ""
+			if row.minted {
+				c, err := r.Mint(ctx, Chat{Engine: "codex", Name: "dock"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := r.Set(ctx, c.ChatID, Patch{Host: &host}); err != nil {
+					t.Fatal(err)
+				}
+				id = c.ChatID
+			}
+			for i, e := range row.events {
+				c, err := r.Record(ctx, e)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if id == "" {
+					id = c.ChatID
+				}
+				if c.ChatID != id {
+					t.Errorf("event %d is of chat %s; want %s", i+1, c.ChatID, id)
+				}
+			}
+			all, err := r.Running(ctx)
+			if err != nil || len(all) != 1 || all[0].ChatID != id || all[0].SessionID != row.want {
+				t.Fatalf("running chats = %+v, %v; want %s alone, on %s", all, err, id, row.want)
+			}
+		})
+	}
+	// A session on record goes on as its own chat, in the waiting one's place.
+	r := openTemp(t)
+	old := first
+	old.HostPID, old.HostStart = 7, "1"
+	known, err := r.Record(ctx, old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Record(ctx, stand); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.Record(ctx, first); err != nil || got.ChatID != known.ChatID || got.HostPID != 42 || got.Terminal != "tmux:/s:%4" {
+		t.Errorf("a resumed session = %+v, %v; want chat %s on process 42 in its pane", got, err, known.ChatID)
+	}
+	if all, err := r.Running(ctx); err != nil || len(all) != 1 {
+		t.Errorf("%d running chats after it, %v; want 1", len(all), err)
+	}
+}
+
 // A process started for a new chat whose engine resumes or continues a session on record is that session's chat, in
 // the new one's place and under its launch; the new one is no second chat, and a later /clear stays with the first.
 func TestAStartThatResumesAKnownSessionLeavesOneChat(t *testing.T) {

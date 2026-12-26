@@ -21,7 +21,7 @@ import (
 // StartTurns is the one step after any message insert (a send, a fired
 // schedule): it starts a turn runner for each of chatIDs that is headless,
 // holds mail and has no live runner, and a joiner for each that runs on a
-// screen without crosschat loaded.
+// screen without crosschat loaded or in a process not known yet.
 func StartTurns(ctx context.Context, reg *registry.Registry, chatIDs ...string) error {
 	chats, err := reg.Runnable(ctx, chatIDs...)
 	if err != nil {
@@ -39,7 +39,7 @@ func StartTurns(ctx context.Context, reg *registry.Registry, chatIDs ...string) 
 		}
 		unjoined, err := reg.Unjoined(ctx, c)
 		errs = errors.Join(errs, err)
-		if unjoined && (c.RunnerPID == 0 || !proc.Alive(c.RunnerPID, c.RunnerStart)) {
+		if (unjoined || c.Unfound()) && (c.RunnerPID == 0 || !proc.Alive(c.RunnerPID, c.RunnerStart)) {
 			errs = errors.Join(errs, Start(ctx, "join", "--chat", id))
 		}
 	}

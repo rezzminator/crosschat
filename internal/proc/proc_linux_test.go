@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"syscall"
 	"testing"
@@ -43,5 +44,29 @@ func TestListLeavesOutAProcessThatEndsBetweenOpenAndRead(t *testing.T) {
 	}
 	if err != nil || slices.ContainsFunc(all, func(p Process) bool { return p.PID == pid }) {
 		t.Fatalf("List() = %d processes, %v; want no error and no process %d", len(all), err, pid)
+	}
+}
+
+func TestWrittenFilesLeavesOutADescriptorReusedWhileItIsRead(t *testing.T) {
+	held, err := os.Create(filepath.Join(t.TempDir(), "held.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	read, looks := readLink, 0
+	t.Cleanup(func() { readLink = read })
+	// The first look at held's descriptor still names the file it held before.
+	readLink = func(link string) (string, error) {
+		path, err := read(link)
+		if path == held.Name() {
+			if looks++; looks == 1 {
+				return "/old/rollout.jsonl", nil
+			}
+		}
+		return path, err
+	}
+	files, err := WrittenFiles(os.Getpid())
+	if err != nil || looks != 2 || slices.Contains(files, "/old/rollout.jsonl") {
+		t.Errorf("WrittenFiles after %d looks = %q, %v; want no /old/rollout.jsonl", looks, files, err)
 	}
 }

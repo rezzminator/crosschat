@@ -25,7 +25,6 @@ import (
 
 // Seams of the terminal and the worker door; tests replace them with fakes.
 var (
-	terminalFor  = terminal.For
 	terminalPick = terminal.Pick
 	terminalHere = func(ctx context.Context) (terminal.Ref, error) { return terminal.Here(ctx, os.Getenv) }
 	startWorker  = worker.Start
@@ -226,7 +225,7 @@ func paneOf(c registry.Chat) (terminal.Backend, terminal.Ref, error) {
 	if ref == "" {
 		return nil, "", fmt.Errorf("chat %s runs in a terminal crosschat does not know: %w", c.ChatID, terminal.ErrNoTerminal)
 	}
-	b, err := terminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	b, err := engine.TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
 	if err != nil {
 		return nil, "", fmt.Errorf("chat %s: %w", c.ChatID, err)
 	}

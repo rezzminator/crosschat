@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -209,12 +210,14 @@ func waitForScreen(t *testing.T, b terminal.Backend, ref terminal.Ref, text stri
 }
 
 // fakeCodex writes a `codex` that records its arguments and CODEX_HOME in dir,
+// refuses a thread with no rollout under $CODEX_HOME/sessions, as Codex does,
 // then behaves as dir/mode says: "" delivers, "fail" exits 3 with stderr, "hang" sleeps.
 func fakeCodex(t *testing.T, dir string) string {
 	t.Helper()
 	body := `#!/bin/sh
 printf '%s\n' "$@" > "` + dir + `/args"
 printf '%s' "$CODEX_HOME" > "` + dir + `/home"
+ls "$CODEX_HOME"/sessions/*/*/*/rollout-*"${2#--thread=}".jsonl >/dev/null 2>&1 || { echo "no rollout found for thread" >&2; exit 1; }
 mode=$(cat "` + dir + `/mode" 2>/dev/null)
 case "$mode" in
 fail) echo "queue is down" >&2; exit 3;;
@@ -229,8 +232,99 @@ echo "Queued message m1 for thread ${2#--thread=}."
 	return path
 }
 
+// rolloutIn writes the rollout of thread in home.
+func rolloutIn(t *testing.T, home, thread string) {
+	t.Helper()
+	day := filepath.Join(home, "sessions", "2026", "01", "02")
+	if err := os.MkdirAll(day, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(day, "rollout-2026-01-02T03-04-05-"+thread+".jsonl"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Codex queues no message for a thread that has no rollout yet: the first prompt is typed.
+func TestCodexWakeTypesTheFirstPrompt(t *testing.T) {
+	const thread = "01a29999-e416-70e2-ac69-01475838b635"
+	const waits = "this Codex chat has had no prompt yet: it takes messages from its first prompt on"
+	dir := t.TempDir()
+	fake := fakeCodex(t, dir)
+	executableOf = func(int) (string, error) { return fake, nil }
+	door := TerminalFor
+	t.Cleanup(func() { executableOf, TerminalFor = proc.Executable, door })
+	chat := registry.Chat{ChatID: "c1", SessionID: registry.PendingSession("c1"), Home: filepath.Join(dir, "home"), HostPID: 500, Terminal: "fake:1", State: registry.StateIdle}
+	for _, row := range []struct {
+		name   string
+		change func(*registry.Chat)
+		screen func(string) string
+		draft  string
+		typed  []string
+		queued bool
+		err    string
+	}{
+		{"no thread named yet", func(*registry.Chat) {}, codexInputScreen, "", []string{"hello"}, false, ""},
+		{"beneath a promotion", func(*registry.Chat) {}, codexPromoScreen, "", []string{"hello"}, false, ""},
+		{"a thread with no rollout", func(c *registry.Chat) { c.SessionID = thread }, codexInputScreen, "", []string{"hello"}, false, ""},
+		{"a draft", func(*registry.Chat) {}, codexInputScreen, "half a", nil, false, waits},
+		{"a trust dialog", func(*registry.Chat) {}, func(string) string { return "Trust this folder?\n\n› 1. Yes\n  2. No" }, "", nil, false, waits},
+		{"a turn under way", func(c *registry.Chat) { c.State = registry.StateBusy }, codexInputScreen, "", nil, false, waits},
+		{"no pane", func(c *registry.Chat) { c.Terminal = "" }, codexInputScreen, "", nil, false, waits},
+		{"a pane nothing drives", func(c *registry.Chat) { c.Terminal = "none:1" }, codexInputScreen, "", nil, false, waits + ` (no terminal: "none:1")`},
+		{"a prompt had", func(c *registry.Chat) { c.SessionID, c.PromptCount = thread, 1; rolloutIn(t, c.Home, thread) }, codexInputScreen, "", nil, true, ""},
+		{"a rollout and no prompt known", func(c *registry.Chat) { c.SessionID = thread; rolloutIn(t, c.Home, thread) }, codexInputScreen, "", nil, true, ""},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			c := chat
+			c.Home = t.TempDir()
+			row.change(&c)
+			args := filepath.Join(dir, "args")
+			if err := os.WriteFile(args, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pane := &promptScreen{inputScreen: inputScreen{screen: row.screen, draft: row.draft}}
+			TerminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
+				if ref != "fake:1" {
+					return terminal.For(ref, owner)
+				}
+				return pane, nil
+			}
+			err := Codex{}.Wake(context.Background(), c, "hello")
+			if got := fmt.Sprint(err); got != row.err && (row.err != "" || err != nil) {
+				t.Errorf("Wake = %v; want %q", err, row.err)
+			}
+			if errors.Is(err, ErrInputHeld) != (row.err != "") {
+				t.Errorf("Wake = %v; held %v", err, row.err != "")
+			}
+			if !slices.Equal(pane.typed, row.typed) {
+				t.Errorf("typed %q; want %q", pane.typed, row.typed)
+			}
+			want := ""
+			if row.queued {
+				want = "queue\n--thread=" + thread + "\n--message=hello\n"
+			}
+			if raw, err := os.ReadFile(args); err != nil || string(raw) != want {
+				t.Errorf("codex ran with %q, %v; want %q", raw, err, want)
+			}
+		})
+	}
+}
+
+// promptScreen is an inputScreen that takes prompts.
+type promptScreen struct {
+	inputScreen
+	typed []string
+}
+
+func (s *promptScreen) Prompt(_ context.Context, _ terminal.Ref, text string) error {
+	s.typed = append(s.typed, text)
+	return nil
+}
+
 func TestCodexWakeRunsTheHostsQueueCommandInTheChatsHome(t *testing.T) {
 	dir := t.TempDir()
+	codexHome := t.TempDir()
+	rolloutIn(t, codexHome, "01a29999-e416-70e2-ac69-01475838b635")
 	fake := fakeCodex(t, dir)
 	executableOf = func(pid int) (string, error) {
 		if pid != 500 {
@@ -239,7 +333,7 @@ func TestCodexWakeRunsTheHostsQueueCommandInTheChatsHome(t *testing.T) {
 		return fake, nil
 	}
 	t.Cleanup(func() { executableOf = proc.Executable })
-	chat := registry.Chat{ChatID: "c1", SessionID: "t1", Home: "/scratch/codex-home", HostPID: 500}
+	chat := registry.Chat{ChatID: "c1", SessionID: "01a29999-e416-70e2-ac69-01475838b635", Home: codexHome, HostPID: 500, PromptCount: 1}
 	mode := func(m string) {
 		if err := os.WriteFile(filepath.Join(dir, "mode"), []byte(m), 0o600); err != nil {
 			t.Fatal(err)
@@ -257,10 +351,10 @@ func TestCodexWakeRunsTheHostsQueueCommandInTheChatsHome(t *testing.T) {
 	if err := (Codex{}).Wake(context.Background(), chat, "--help me"); err != nil {
 		t.Fatalf("Wake = %v; want delivered", err)
 	}
-	if got, want := read("args"), "queue\n--thread=t1\n--message=--help me\n"; got != want {
+	if got, want := read("args"), "queue\n--thread=01a29999-e416-70e2-ac69-01475838b635\n--message=--help me\n"; got != want {
 		t.Errorf("fake codex arguments = %q; want %q", got, want)
 	}
-	if got := read("home"); got != "/scratch/codex-home" {
+	if got := read("home"); got != codexHome {
 		t.Errorf("fake codex CODEX_HOME = %q; want the chat's home", got)
 	}
 
@@ -285,7 +379,7 @@ func TestCodexWakeRunsTheHostsQueueCommandInTheChatsHome(t *testing.T) {
 	if err := (Codex{}).Wake(context.Background(), chat, "shared"); err != nil {
 		t.Fatalf("Wake(no host) = %v; want delivered through the codex on PATH", err)
 	}
-	if got, want := read("args"), "queue\n--thread=t1\n--message=shared\n"; got != want {
+	if got, want := read("args"), "queue\n--thread=01a29999-e416-70e2-ac69-01475838b635\n--message=shared\n"; got != want {
 		t.Errorf("fake codex arguments = %q; want %q", got, want)
 	}
 

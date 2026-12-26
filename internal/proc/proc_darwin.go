@@ -109,8 +109,8 @@ func Dir(pid int) (string, error) {
 	return env["PWD"], nil
 }
 
-// OpenFiles has no source in sysctl: always errors.ErrUnsupported.
-func OpenFiles(pid int) ([]string, error) {
+// WrittenFiles has no source in sysctl: always errors.ErrUnsupported.
+func WrittenFiles(pid int) ([]string, error) {
 	return nil, fmt.Errorf("list the open files of process %d: %w", pid, errors.ErrUnsupported)
 }
 

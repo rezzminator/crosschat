@@ -67,6 +67,7 @@ func TestStartTurnsStartsAJoinerWhereCrosschatWasNeverLoaded(t *testing.T) {
 		t.Fatal(err)
 	}
 	self := proc.Process{PID: os.Getpid(), Start: start}
+	unfound := ""
 	for _, row := range []struct {
 		name  string
 		ready func(*registry.Registry, registry.Chat) error
@@ -78,6 +79,11 @@ func TestStartTurnsStartsAJoinerWhereCrosschatWasNeverLoaded(t *testing.T) {
 			_, err := r.ClaimRunner(ctx, c.ChatID, self.PID, self.Start)
 			return err
 		}, false},
+		{"started, its process not found yet", func(r *registry.Registry, c registry.Chat) error {
+			m, err := r.Mint(ctx, registry.Chat{Engine: "codex", Terminal: "tmux:/s:%1"})
+			unfound = m.ChatID
+			return err
+		}, true},
 		{"ended", func(r *registry.Registry, c registry.Chat) error {
 			_, err := r.Record(ctx, registry.Event{Kind: registry.End, Engine: "claude", SessionID: "s", Source: "exit"})
 			return err
@@ -97,6 +103,9 @@ func TestStartTurnsStartsAJoinerWhereCrosschatWasNeverLoaded(t *testing.T) {
 				if err := row.ready(reg, c); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if unfound != "" {
+				c.ChatID, unfound = unfound, ""
 			}
 			// the sentinel shows every start asked for before it was made
 			if err := errors.Join(StartTurns(ctx, reg, c.ChatID), Start(ctx, "sentinel", c.ChatID)); err != nil {

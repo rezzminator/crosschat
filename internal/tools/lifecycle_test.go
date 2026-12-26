@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -151,8 +152,8 @@ func (f *fakeTerminal) Alive(context.Context, terminal.Ref) (bool, error) {
 func withFakes(t *testing.T, f *fakeTerminal) *[]string {
 	t.Helper()
 	var workers []string
-	oldFor, oldPick, oldHere, oldStart := terminalFor, terminalPick, terminalHere, startWorker
-	terminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
+	oldFor, oldPick, oldHere, oldStart := engine.TerminalFor, terminalPick, terminalHere, startWorker
+	engine.TerminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
 		if f == nil || !strings.HasPrefix(string(ref), "fake:") {
 			return nil, fmt.Errorf("%w: %q", terminal.ErrNoTerminal, string(ref))
 		}
@@ -172,7 +173,9 @@ func withFakes(t *testing.T, f *fakeTerminal) *[]string {
 		workers = append(workers, kind+" "+strings.Join(args, " "))
 		return nil
 	}
-	t.Cleanup(func() { terminalFor, terminalPick, terminalHere, startWorker = oldFor, oldPick, oldHere, oldStart })
+	t.Cleanup(func() {
+		engine.TerminalFor, terminalPick, terminalHere, startWorker = oldFor, oldPick, oldHere, oldStart
+	})
 	return &workers
 }
 

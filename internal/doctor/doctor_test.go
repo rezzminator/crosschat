@@ -65,13 +65,13 @@ const newRows = "ok unclaimed-ops: none older than 10 s\n" +
 	"ok terminal: tmux is available\n"
 
 func TestRunReportsEachCheck(t *testing.T) {
+	testjail.HostTable(t)
 	ctx := context.Background()
 	binary, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Run("healthy and empty", func(t *testing.T) {
-		testjail.HostTable(t)
 		fakeTmux(t)
 		db := filepath.Join(t.TempDir(), "crosschat.db")
 		var out bytes.Buffer

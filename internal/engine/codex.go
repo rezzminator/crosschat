@@ -195,10 +195,18 @@ func codexTurnAborted(path string) (bool, int64, error) {
 	return false, 0, nil
 }
 
-// Wake queues text onto the thread: the host's own `codex queue`, run with
+// Wake types text as the first prompt of a chat that had none, else queues it
+// onto the thread: the host's own `codex queue`, run with
 // the chat's home. Exit 0 is the delivery; Codex starts the turn itself 5 to
 // 10 s later. It must run in the receiver's MCP child, outside the session's sandbox.
 func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
+	unstarted, err := Codex{}.Unstarted(c)
+	if err != nil {
+		return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
+	}
+	if unstarted {
+		return Codex{}.FirstPrompt(ctx, c, text)
+	}
 	// An interrupted turn leaves every queued message waiting for a turn that
 	// ends normally (run live), so the text is typed into the pane instead.
 	if c.Terminal != "" {
@@ -209,7 +217,6 @@ func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
 	// A chat of the shared app server names no host: the `codex` on PATH queues for it.
 	exe := "codex"
 	if c.HostPID != 0 {
-		var err error
 		if exe, err = executableOf(c.HostPID); err != nil {
 			return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
 		}
@@ -235,7 +242,7 @@ func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
 // codexType types text into the chat's pane as one prompt, once its input is free: ErrInputHeld until then.
 func codexType(ctx context.Context, c registry.Chat, text string) error {
 	ref := terminal.Ref(c.Terminal)
-	backend, err := terminal.For(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	backend, err := TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
 	if err == nil {
 		err = TypeInput(ctx, Codex{}, backend, ref, text)
 	}
@@ -515,21 +522,32 @@ func (Codex) Dialog(screen string) (string, bool) {
 // codexHeldWords are a question's own words and the key hints under a question
 // or a promotion that takes Enter.
 var codexHeldWords = []string{"Trust this folder?", "Do you trust the contents of this directory?", "Hooks need review", "Update now",
-	"esc dismiss", "type to continue", "enter select", "enter to select", "enter to confirm", "Press enter to continue"}
+	"esc dismiss", codexPromo, "enter select", "enter to select", "enter to confirm", "Press enter to continue"}
+
+// codexPromo is the hint of a promotion that stays over a live input: typed
+// text goes into the input below, and Enter sends that text.
+const codexPromo = "type to continue"
 
 // Input is Codex's composer, from its "›": between two rules, or in an older
 // Codex between two blank lines. A screen whose last lines hold a dialog shows
 // none, whatever it draws where the composer goes; the words in a paragraph of
-// Codex's own answer are no dialog.
+// Codex's own answer are no dialog. Under a promotion that offers typing, only
+// what is drawn below its hint is read: its chosen option wears the composer's
+// mark too.
 func (Codex) Input(screen string) (string, bool) {
 	lines := strings.Split(strings.TrimRight(screen, "\n "), "\n")
-	answer := false
+	answer, below := false, 0
 	for i, line := range lines {
 		answer = strings.HasPrefix(line, "• ") || answer && strings.HasPrefix(line, " ") && strings.TrimSpace(line) != ""
-		if i >= len(lines)-dialogLines && !answer && saysAny(line, codexHeldWords...) {
+		if i < len(lines)-dialogLines || answer || !saysAny(line, codexHeldWords...) {
+			continue
+		}
+		if !strings.Contains(line, codexPromo) {
 			return "", false
 		}
+		below = i + 1
 	}
+	screen = strings.Join(lines[below:], "\n")
 	edge := func(line string) bool { return strings.TrimSpace(line) == "" || strings.HasPrefix(line, "───") }
 	text, shown := boxed(screen, "›", edge, edge)
 	// A dialog's chosen option wears the composer's mark and blank lines.

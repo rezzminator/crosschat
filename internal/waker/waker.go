@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/adopt"
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/envelope"
 	"github.com/rezzminator/crosschat/internal/jsonlog"
@@ -49,11 +50,8 @@ var (
 	interruptPoll = 500 * time.Millisecond
 )
 
-// terminalFor is the terminal door; tests replace it.
-var terminalFor = terminal.For
-
-// Run first records the session a Resumer's host was started on, then
-// delivers the mail and performs the ops of every running chat of eng on
+// Run first records the session a Resumer's host was started on, or the chat
+// of a Starter's host that waits for its first prompt, then delivers the mail and performs the ops of every running chat of eng on
 // host through inject and perform, once a tick, and refreshes those chats
 // through eng every refreshEvery, first at once. It returns nil when the
 // host is gone, ctx's error when ctx ends.
@@ -72,6 +70,12 @@ func Run(ctx context.Context, reg *registry.Registry, eng engine.Engine, host pr
 	}
 	if err != nil {
 		jsonlog.Error("waker", "adapter not recorded: the chat reads as not joined", "engine", eng.Name(), "host_pid", host.PID, "error", err.Error())
+	}
+	// A process whose engine names no session yet is tied to its chat here: no hook does it before the first prompt.
+	if _, ok := eng.(engine.Starter); ok {
+		if err := adopt.Host(ctx, reg, host); err != nil && !errors.Is(err, engine.ErrNoSession) {
+			jsonlog.Error("waker", "chat of the process not read", "engine", eng.Name(), "host_pid", host.PID, "error", err.Error())
+		}
 	}
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
@@ -149,8 +153,7 @@ func Pass(ctx context.Context, reg *registry.Registry, eng engine.Engine, host p
 				continue
 			}
 		}
-		command := func(ctx context.Context, c registry.Chat, text string) error { return typeCommand(ctx, eng, c, text) }
-		errs = errors.Join(errs, Deliver(ctx, reg, eng, c, inject, command, perform))
+		errs = errors.Join(errs, Deliver(ctx, reg, eng, c, inject, Command(eng), perform))
 	}
 	return errs
 }
@@ -236,7 +239,7 @@ func interrupt(ctx context.Context, reg *registry.Registry, eng engine.Engine, c
 	if err != nil {
 		// The in-process route's failure is kept even when Escape then works.
 		jsonlog.Info("waker", "interrupt falls back to Escape", "engine", c.Engine, "chat", c.ChatID, "error", err.Error())
-		backend, terr := terminalFor(terminal.Ref(c.Terminal), proc.Process{PID: c.HostPID, Start: c.HostStart})
+		backend, terr := engine.TerminalFor(terminal.Ref(c.Terminal), proc.Process{PID: c.HostPID, Start: c.HostStart})
 		if terr == nil {
 			terr = backend.Keys(ctx, terminal.Ref(c.Terminal), []string{"Escape"}, false, 0)
 		}
@@ -268,11 +271,24 @@ func interrupt(ctx context.Context, reg *registry.Registry, eng engine.Engine, c
 	return "still busy " + interruptWait.String() + " after the interrupt"
 }
 
-// typeCommand types an engine's own command into c's input, as a person
+// Command types an engine's own command into a chat's input, as a person
 // would: no engine takes one through its message route.
+func Command(eng engine.Engine) Inject {
+	return func(ctx context.Context, c registry.Chat, command string) error {
+		return typeCommand(ctx, eng, c, command)
+	}
+}
+
 func typeCommand(ctx context.Context, eng engine.Engine, c registry.Chat, command string) error {
+	if s, ok := eng.(engine.Starter); ok {
+		if unstarted, err := s.Unstarted(c); err != nil {
+			return err
+		} else if unstarted {
+			return s.FirstPrompt(ctx, c, command)
+		}
+	}
 	ref := terminal.Ref(c.Terminal)
-	backend, err := terminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	backend, err := engine.TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
 	if err != nil {
 		return fmt.Errorf("a command is typed into the chat's own terminal: %w", err)
 	}
@@ -298,9 +314,9 @@ func Deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 			break
 		}
 	}
-	// c was read before the claim, and an interrupt changes it.
+	// c was read before the claim: an interrupt, or a first prompt, changes it.
 	if got, gerr := reg.Get(ctx, c.ChatID); gerr == nil {
-		c.State = got.State
+		c = got
 	}
 	text, err := envelope.Messages(ctx, reg, msgs)
 	sent := time.Now()
@@ -312,10 +328,13 @@ func Deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 		err = inject(ctx, c, text)
 	}
 	if errors.Is(err, engine.ErrInputHeld) {
-		reason := err.Error()
+		held, reason := err, err.Error()
 		err = nil
 		for _, m := range msgs {
 			err = errors.Join(err, reg.Defer(ctx, m.ID, m.ClaimedAt, reason))
+		}
+		if first := new(engine.FirstPromptHeld); errors.As(held, &first) { // the mail behind these waits for the same
+			err = errors.Join(err, reg.NotePending(ctx, c.ChatID, reason))
 		}
 		return err
 	}

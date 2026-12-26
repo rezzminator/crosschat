@@ -59,6 +59,35 @@ func codexRuledScreen(input string) string {
 	return "› an earlier prompt\n\n• Done.\n\n  Local  ^x b cycle\n" + rule + "\n› " + input + "\n" + rule + "\n  model low · /work\n  ? for shortcuts"
 }
 
+// codexPromoScreen is Codex 0.180's promotion, its own chosen option, over the input.
+func codexPromoScreen(input string) string {
+	return "  Your 2026 Codex Recap\n\n› Watch now\n  Don’t ask again for 2026\n\n  ↑↓ choose · enter select · esc dismiss · type to continue\n\n\n› " + input +
+		"\n\n  01a2b2d5 · /tmp/x · Full Access\n  ← for agents · ? for shortcuts"
+}
+
+func TestCodexInputIsTheOneBeneathAPromotion(t *testing.T) {
+	promo := codexPromoScreen("")
+	above := promo[:strings.Index(promo, "\n\n\n› ")]
+	for _, row := range []struct {
+		name, screen, text string
+		shown              bool
+	}{
+		{"a suggestion", codexPromoScreen("Ask Codex to do anything"), "Ask Codex to do anything", true},
+		{"a draft", codexPromoScreen("half a"), "half a", true},
+		{"no input beneath", above, "", false},
+		{"no offer to type", strings.Replace(promo, " · type to continue", "", 1), "", false},
+		{"a trust question beneath", above + "\n\nTrust this folder?\n\n› 1. Yes\n  2. No", "", false},
+		{"a trust question above", "Trust this folder?\n" + promo, "", false},
+		{"a numbered question beneath", above + "\n\n› 1. Yes\n  2. No", "", false},
+		{"a hooks review", "Hooks need review\n\n› \n\n  model low", "", false},
+		{"an update", "Update now\n\n› \n\n  model low", "", false},
+	} {
+		if text, shown := (Codex{}).Input(row.screen); text != row.text || shown != row.shown {
+			t.Errorf("%s: Input = %q, %v; want %q, %v", row.name, text, shown, row.text, row.shown)
+		}
+	}
+}
+
 func TestInputFreeTellsADraftFromASuggestion(t *testing.T) {
 	for i, row := range []struct {
 		name         string
@@ -76,9 +105,9 @@ func TestInputFreeTellsADraftFromASuggestion(t *testing.T) {
 		{"codex, a trust dialog", Codex{}, func(string) string { return "Trust this folder?\n\n› 1. Yes\n  2. No" }, "", "", "[false false false]", ""},
 		{"claude, a blank screen", Claude{}, func(string) string { return "" }, "", "", "[false false false]", ""},
 		{"codex, empty", Codex{}, codexInputScreen, "", "", "[true true true]", ""},
-		{"codex, a promotion that takes Enter", Codex{}, func(string) string {
-			return "  Your 2026 Codex Recap · enter select · esc dismiss · type to continue\n\n› \n\n  model low · /work"
-		}, "", "", "[false false false]", ""},
+		{"codex, a promotion that offers typing", Codex{}, codexPromoScreen, "", "", "[true true true]", ""},
+		{"codex, a suggestion beneath a promotion", Codex{}, codexPromoScreen, "", "Ask Codex to do anything", "[false true false]", "/ BSpace"},
+		{"codex, a draft beneath a promotion", Codex{}, codexPromoScreen, "half a", "", "[false false false]", "/ BSpace"},
 		{"codex, a promotion's words far above the input", Codex{}, func(string) string {
 			return "• esc dismiss" + strings.Repeat("\n", 25) + "› \n\n  model low · /work"
 		}, "", "", "[true true true]", ""},

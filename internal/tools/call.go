@@ -236,7 +236,7 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 		}
 		d.Reason = "the receiver is running and has not picked it up yet"
 		why, _, err := unreached(ctx, reg, to)
-		if why != "" {
+		if why != "" || firstHeld(m) {
 			d.Reason = "not delivered, the message waits: " + cmp.Or(m.FailedReason, why) // the joiner knows more
 		} else if m.FailedReason != "" {
 			d.Reason += " (last attempt: " + m.FailedReason + ")"

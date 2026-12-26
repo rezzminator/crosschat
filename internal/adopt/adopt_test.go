@@ -261,6 +261,83 @@ func TestScanLearnsHowAChatItsHooksReportedWasStarted(t *testing.T) {
 	}
 }
 
+// Codex names a thread only with the first prompt; its process and pane are known before.
+func TestScanTiesACodexWithNoPromptYetToItsProcess(t *testing.T) {
+	ctx := context.Background()
+	for _, row := range []struct {
+		name    string
+		args    []string
+		created bool   // crosschat started it
+		hosted  bool   // and knows its process, not its pane, as new --here leaves it
+		loaded  bool   // its adapter runs
+		doubt   string // why no chat is told, "" for one
+	}{
+		{name: "created", created: true},
+		{name: "created, adapter loaded", created: true, loaded: true},
+		{name: "created in this terminal", created: true, hosted: true},
+		{name: "created in this terminal, adapter loaded", created: true, hosted: true, loaded: true},
+		{name: "typed by hand"},
+		{name: "typed by hand, adapter loaded", loaded: true},
+		{name: "a picker", args: []string{"resume"}, doubt: "it shows no chat of its own yet"},
+		{name: "started with a prompt", args: []string{"draw a pier"}, doubt: "it shows no chat of its own yet"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			reg, home := openTemp(t), t.TempDir()
+			env := []string{"CODEX_HOME=" + home, "TMUX=/tmp/invented/default,1,0", "TMUX_PANE=%7"}
+			var minted registry.Chat
+			if row.created {
+				var err error
+				if minted, err = reg.Mint(ctx, registry.Chat{Engine: "codex", Name: "dock"}); err != nil {
+					t.Fatal(err)
+				}
+				env = append(env, "CROSSCHAT_CHAT="+minted.ChatID)
+			}
+			p := engineProcess(t, env, append([]string{"codex", "--no-daemon"}, row.args...)...)
+			if row.hosted {
+				if _, err := reg.Set(ctx, minted.ChatID, registry.Patch{Host: &p}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if row.loaded {
+				if err := reg.Load(ctx, "codex", p, childOf(t, p)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			first := scanned(t, reg)
+			if row.doubt != "" {
+				unnamed, err := Scan(ctx, reg)
+				want := fmt.Sprintf("codex process %d: its session cannot be told yet: %s", p.PID, row.doubt)
+				if own := about(unnamed, "codex", p); err != nil || len(own) != 1 || own[0] != want || len(first) != 0 {
+					t.Fatalf("unnamed %q, %v, chats %+v; want %q and no chat", own, err, first, want)
+				}
+				return
+			}
+			if len(first) != 1 {
+				t.Fatalf("running chats = %+v; want one", first)
+			}
+			c := first[0]
+			if row.created && c.ChatID != minted.ChatID {
+				t.Errorf("chat %s; want the one crosschat started, %s", c.ChatID, minted.ChatID)
+			}
+			got := []any{c.HostPID, c.HostStart, c.Terminal, c.Home, c.Pending(), c.Unprompted(), c.State}
+			want := []any{p.PID, p.Start, "tmux:/tmp/invented/default:%7", home, true, true, "idle"}
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Errorf("chat =\n %v\nwant\n %v", got, want)
+			}
+			if again := scanned(t, reg); len(again) != 1 || again[0] != c {
+				t.Errorf("a second scan = %+v; want the row untouched %+v", again, c)
+			}
+			// Closed by the person, its process still on its way out.
+			if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: "codex", SessionID: c.SessionID, Source: "killed"}); err != nil {
+				t.Fatal(err)
+			}
+			if after := scanned(t, reg); len(after) != 0 {
+				t.Errorf("running after its end = %+v; want none", after)
+			}
+		})
+	}
+}
+
 func TestScanLeavesOtherProcessesAlone(t *testing.T) {
 	for _, row := range []struct {
 		name string

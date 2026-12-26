@@ -16,7 +16,7 @@
 //   - save.go: save, a chat's transcript appended to a file.
 //   - lifecycle.go: new, open, switch, branch, reload and their shared steps
 //     (launch, spawn, post, wait).
-//   - join.go: join and WorkJoin, crosschat loaded into a chat open before it was installed, or a Codex chat's first prompt typed.
+//   - join.go: join and WorkJoin, crosschat loaded into a chat open before it was installed, and the first prompt typed for a Codex chat with no adapter.
 //   - stop.go: kill, exit, unkill, end and stopChat, the one stop door.
 //   - screen.go: capture, keys, space, resolve.
 //   - work.go: WorkTurn, WorkFinish, WorkReload, the detached workers' bodies.

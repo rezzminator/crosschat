@@ -139,6 +139,14 @@ func (r *Registry) Record(ctx context.Context, e Event) (Chat, error) {
 	ms := at.UnixMilli()
 	var out Chat
 	err := r.write(ctx, func(tx *sql.Tx) error {
+		waiting, stands, err := onHost(ctx, tx, &e)
+		if err != nil {
+			return err
+		}
+		if stands {
+			out = waiting
+			return nil
+		}
 		c, minted, err := findOrMint(ctx, tx, e, ms)
 		if err != nil {
 			return err
@@ -146,6 +154,11 @@ func (r *Registry) Record(ctx context.Context, e Event) (Chat, error) {
 		// An end read off a closed session's transcript is for a session nobody
 		// holds: one recorded meanwhile has its own word.
 		if e.Kind == End && e.Source == "stored" && !minted {
+			out = c
+			return nil
+		}
+		// A process's stand-in session never takes a chat back from the real one.
+		if c.SessionID != e.SessionID && strings.HasPrefix(e.SessionID, pendingPrefix) {
 			out = c
 			return nil
 		}
@@ -196,10 +209,41 @@ func sessionSource(e Event) string {
 	return "adopted"
 }
 
+// onHost settles e against the running chat its process has. A chat still
+// waiting there for its first session becomes e.ChatID, before what the
+// process's environment says; stands is true, with that chat, when e knows no
+// session itself and the process has a chat already.
+func onHost(ctx context.Context, tx *sql.Tx, e *Event) (c Chat, stands bool, err error) {
+	if e.Kind != Start && e.Kind != Prompt {
+		e.ChatID = "" // the environment names a chat for the first session alone (rule 8)
+	}
+	if e.HostPID <= 0 || e.Kind == End || !oneSessionPerProcess[e.Engine] {
+		return Chat{}, false, nil
+	}
+	rows, err := tx.QueryContext(ctx, queryOnHost, e.HostPID, e.Engine, e.HostStart)
+	if err != nil {
+		return Chat{}, false, fmt.Errorf("find the chat of host %d: %w", e.HostPID, err)
+	}
+	chats, err := scanChats(rows)
+	if err != nil {
+		return Chat{}, false, fmt.Errorf("find the chat of host %d: %w", e.HostPID, err)
+	}
+	nameless := strings.HasPrefix(e.SessionID, pendingPrefix)
+	for _, c := range chats {
+		switch {
+		case nameless && c.SessionID != e.SessionID:
+			return c, true, nil
+		case !nameless && c.Pending():
+			e.ChatID = c.ChatID
+		}
+	}
+	return Chat{}, false, nil
+}
+
 // findOrMint is rules 1 and 8: the chat holding the session; else, for a
 // Start after /clear or compaction, the one running chat of the same host
-// process; else, for the first Start or Prompt of a process crosschat started,
-// the pending chat it minted (Event.ChatID); else a new chat.
+// process; else, for the first event of a process crosschat started or found
+// waiting, the pending chat of that process (Event.ChatID); else a new chat.
 func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool, error) {
 	var chatID string
 	err := tx.QueryRowContext(ctx, querySessionChat, e.Engine, e.SessionID).Scan(&chatID)
@@ -207,7 +251,7 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 		return Chat{}, false, fmt.Errorf("find session: %w", err)
 	}
 	if chatID == "" && e.Kind == Start && (e.Source == "clear" || e.Source == "compact") && e.HostPID > 0 {
-		rows, err := tx.QueryContext(ctx, "SELECT "+chatColumns+" FROM chat WHERE host_pid = ? AND state != 'ended' AND engine = ? AND host_start = ?", e.HostPID, e.Engine, e.HostStart)
+		rows, err := tx.QueryContext(ctx, queryOnHost, e.HostPID, e.Engine, e.HostStart)
 		if err != nil {
 			return Chat{}, false, fmt.Errorf("find the chat of host %d: %w", e.HostPID, err)
 		}
@@ -219,7 +263,7 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 			return same[0], false, nil
 		}
 	}
-	if chatID == "" && e.ChatID != "" && (e.Kind == Start || e.Kind == Prompt) {
+	if chatID == "" && e.ChatID != "" && e.Kind != End {
 		c, err := scanChat(tx.QueryRowContext(ctx, "SELECT "+chatColumns+" FROM chat WHERE chat_id = ? AND engine = ?", e.ChatID, e.Engine))
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return Chat{}, false, fmt.Errorf("read chat %s: %w", e.ChatID, err)
@@ -261,7 +305,7 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 // engine was told to resume or continue it). c runs on in that place, under that launch; the pending chat, which
 // never had a session, ends hidden and its waiting mail and schedules go to c.
 func takeOver(ctx context.Context, tx *sql.Tx, c *Chat, e Event, ms int64) error {
-	if e.ChatID == "" || e.ChatID == c.ChatID || e.Kind != Start && e.Kind != Prompt {
+	if e.ChatID == "" || e.ChatID == c.ChatID || e.Kind == End {
 		return nil
 	}
 	p, err := scanChat(tx.QueryRowContext(ctx, "SELECT "+chatColumns+" FROM chat WHERE chat_id = ? AND engine = ?", e.ChatID, e.Engine))
