@@ -179,7 +179,7 @@ func TestRunPassesTheRemoteExitAndNamesAnUnreachableLink(t *testing.T) {
 
 func TestGatherListsEveryLinkWithoutFanOutAndNamesTheFailed(t *testing.T) {
 	dir := fakeSSH(t)
-	listTimeout = 300 * time.Millisecond
+	listTimeout = 10 * time.Second // the answering links must make it on a loaded host; only the slow one (30s) may miss
 	t.Cleanup(func() { listTimeout = ListTimeout })
 	if ListTimeout != 5*time.Second {
 		t.Fatalf("ListTimeout = %v; want 5s", ListTimeout)
@@ -204,8 +204,8 @@ func TestGatherListsEveryLinkWithoutFanOutAndNamesTheFailed(t *testing.T) {
 	if strings.Join(rows, "\n") != strings.Join(want, "\n") {
 		t.Errorf("gathered:\n%s\nwant:\n%s", strings.Join(rows, "\n"), strings.Join(want, "\n"))
 	}
-	if got[1].Chats[0]["address"] != "builder" {
-		t.Errorf("devbox row = %v", got[1].Chats[0])
+	if len(got) != 4 || len(got[1].Chats) != 1 || got[1].Chats[0]["address"] != "builder" {
+		t.Fatalf("gathered = %+v; want devbox's one chat second", got)
 	}
 	for _, line := range readLog(t, dir) {
 		if !strings.Contains(line, `'ls' '--json' '--no-links' '--all'|`) {
