@@ -646,7 +646,11 @@ func TestClaimTakesACommandAloneIntoAnIdleChat(t *testing.T) {
 						t.Fatalf("claim %d = %+v, %v", n+1, got, err)
 					}
 					// a claim put back does not count
-					if err := r.Defer(ctx, id, "not yet"); err != nil {
+					m, err := r.Message(ctx, id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := r.Defer(ctx, id, m.ClaimedAt, "not yet"); err != nil {
 						t.Fatal(err)
 					}
 					if got, err := r.Claim(ctx, c.ChatID, ByWake); err != nil || len(got) != 1 || got[0].Attempts != n+1 || got[0].FailedReason != "not yet" {
@@ -745,5 +749,60 @@ func TestAStartThatResumesAKnownSessionLeavesOneChat(t *testing.T) {
 	}
 	if left, err := r.Get(ctx, minted.ChatID); err != nil || left.State != StateEnded || left.EndReason != "replaced" || left.KilledAt == 0 {
 		t.Errorf("the minted chat = %+v, %v; want it ended as replaced and hidden", left, err)
+	}
+}
+
+// A session read off its transcript as closed may have been resumed meanwhile.
+func TestAStoredEndLeavesAHeldSessionRunning(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	live, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Record(ctx, Event{Kind: End, Engine: "claude", SessionID: "s", Source: "stored", Read: true})
+	if err != nil || got.ChatID != live.ChatID || !got.Running() {
+		t.Fatalf("Record = %+v, %v; want chat %s still running", got, err, live.ChatID)
+	}
+	if got, err = r.Record(ctx, Event{Kind: End, Engine: "claude", SessionID: "unseen", Source: "stored", Read: true}); err != nil || got.Running() {
+		t.Fatalf("Record of an unseen session = %+v, %v; want it ended", got, err)
+	}
+}
+
+// What was read as free to go may not be when it is taken, and a claim put
+// back is the one its claimer took.
+func TestAClaimAndItsReturnCheckTheRowAsItIsNow(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	c, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := r.Post(ctx, Mail{To: c, Body: "/compact"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids, guard, err := r.claimable(ctx, c.ChatID, ByWake)
+	if err != nil || len(ids) != 1 {
+		t.Fatalf("claimable = %v, %v; want the command", ids, err)
+	}
+	if _, err := r.Record(ctx, Event{Kind: Prompt, Engine: "claude", SessionID: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.take(ctx, c.ChatID, ByWake, ids, guard); err != nil || len(got) != 0 {
+		t.Fatalf("take after a turn began = %+v, %v; want nothing", got, err)
+	}
+	if _, err := r.Record(ctx, Event{Kind: Stop, Engine: "claude", SessionID: "s"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.Claim(ctx, c.ChatID, ByWake)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("Claim = %+v, %v", got, err)
+	}
+	if err := r.Defer(ctx, id, got[0].ClaimedAt-1, "late"); err != nil {
+		t.Fatal(err)
+	}
+	if m, err := r.Message(ctx, id); err != nil || m.ClaimedAt != got[0].ClaimedAt {
+		t.Fatalf("message after an expired claimer's Defer = %+v, %v; want the claim kept", m, err)
 	}
 }

@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -171,6 +172,13 @@ func TestFindJSONListsHitsAndUnreadStores(t *testing.T) {
 	if want := `{"hits":[` + hit + `,` + other + `],"unread":[]}`; code != 0 || compact(out) != want || errOut != "" {
 		t.Errorf("find --also-home = %d, %q\n got %s\nwant %s", code, errOut, out, want)
 	}
+	// a default home written uncleanly is still searched once
+	t.Setenv("CLAUDE_CONFIG_DIR", w.claudeHome+"/")
+	code, out, errOut = runCLI(t, "", "find", excerpt, "--json", "--also-home", w.claudeHome)
+	if want := `{"hits":[` + hit + `],"unread":[]}`; code != 0 || compact(out) != want {
+		t.Errorf("find --also-home of the default home = %d, %q\n got %s\nwant %s", code, errOut, out, want)
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", w.claudeHome)
 	// an excerpt over the message limit is still searched
 	big := filepath.Join(t.TempDir(), "big.txt")
 	os.WriteFile(big, []byte("a sentence no transcript ever held\n"+strings.Repeat("filler line of the pasted excerpt\n", 9000)), 0o644)
@@ -278,6 +286,28 @@ func TestFindSaysWhenAStoreCannotBeRead(t *testing.T) {
 	code, out, errOut = runCLI(t, "", "find", excerpt)
 	if code != 0 || out != "claude\t"+sessionID+"\treader\t"+w.claudeFile+"\n" || !strings.Contains(errOut, "opencode store in") {
 		t.Errorf("find with a hit and a corrupt store = %d\nstdout %q\nstderr %q\nwant 0, the hit, and the store error", code, out, errOut)
+	}
+}
+
+// A registry that cannot be read leaves its homes unsearched, and the JSON says so.
+func TestFindJSONNamesAnUnreadableRegistry(t *testing.T) {
+	newReadingWorld(t)
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(os.Getenv("CROSSCHAT_STATE"), "crosschat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("UPDATE chat SET born_at = 'never'"); err != nil {
+		t.Fatal(err)
+	}
+	excerpt := filepath.Join(t.TempDir(), "excerpt.txt")
+	os.WriteFile(excerpt, []byte("Drafting the lighthouse plan now\n"), 0o644)
+	code, out, _ := runCLI(t, "", "find", excerpt, "--json")
+	var d struct {
+		Unread []struct{ Engine, Path, Error string } `json:"unread"`
+	}
+	if err := json.Unmarshal([]byte(out), &d); code != 0 || err != nil || len(d.Unread) != 1 || d.Unread[0].Path != "registry" || d.Unread[0].Engine != "" || d.Unread[0].Error == "" {
+		t.Errorf("find --json with an unreadable registry = %d, %q; want one unread named registry", code, out)
 	}
 }
 

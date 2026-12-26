@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -12,7 +13,7 @@ import (
 
 // turnData is how a turn waited for ended: ask's result, and new's with wait.
 type turnData struct {
-	Outcome     string  `json:"outcome"` // answered | superseded | timeout | undelivered | turn_error
+	Outcome     string  `json:"outcome"` // answered | superseded | timeout | ended | undelivered | turn_error
 	Answer      string  `json:"answer,omitempty"`
 	Error       string  `json:"error,omitempty"`
 	Interleaved []int64 `json:"interleaved,omitempty"` // other messages delivered to the chat during the wait
@@ -43,21 +44,29 @@ type turnLog struct {
 	err   error
 	line  func(string)
 	began time.Time
+	// session is the one src was opened for; unplaced: its present end is not known yet.
+	session  string
+	unplaced bool
 }
 
 // startLog begins at the present end of c's transcript.
 func startLog(ctx context.Context, c registry.Chat) *turnLog {
-	l := &turnLog{began: time.Now()}
+	l := &turnLog{began: time.Now(), session: c.SessionID}
 	l.line, _ = ctx.Value(progressKey{}).(func(string))
 	if l.open(c) {
 		_, l.next, l.err = l.src.Entries(0)
 	}
+	// A transcript that could not be read now holds older entries the wait must not count.
+	l.unplaced = l.err != nil && !errors.Is(l.err, transcript.ErrNotFound)
 	return l
 }
 
 // open opens the transcript once there is one: a new chat's comes with its
 // first turn.
 func (l *turnLog) open(c registry.Chat) bool {
+	if c.SessionID != l.session { // a successor's transcript is new: all of it counts
+		l.src, l.next, l.unplaced, l.session = nil, 0, false, c.SessionID
+	}
 	if l.src != nil || c.Pending() {
 		return l.src != nil
 	}
@@ -84,6 +93,10 @@ func (l *turnLog) read(c registry.Chat) {
 		return
 	}
 	l.next = next
+	if l.unplaced { // what it held at the first look is older than the wait
+		l.unplaced = false
+		return
+	}
 	for _, e := range entries {
 		text := transcript.Condensed(e)
 		if e.Role == transcript.RoleTool {
@@ -117,10 +130,11 @@ func awaitTurn(ctx context.Context, reg *registry.Registry, chatID string, deliv
 	}
 	log.into(d, c)
 	if !finished {
-		d.Outcome = "timeout"
 		if !c.Running() {
+			d.Outcome = "ended"
 			return ErrNotRunning
 		}
+		d.Outcome = "timeout"
 		return ErrAskTimeout
 	}
 	between, err := reg.DeliveredBetween(ctx, chatID, deliveredAt, max(c.LastAnswerAt, c.LastErrorAt), own)
@@ -154,6 +168,9 @@ func waitFlags(tool string, timeout, settle *int, limit int) (deadline time.Time
 	}
 	if limit < 0 || s < 0 {
 		return deadline, 0, fmt.Errorf("%s: timeout and settle are seconds, not negative", tool)
+	}
+	if most := int(math.MaxInt64 / int64(time.Second)); limit > most || s > most {
+		return deadline, 0, fmt.Errorf("%s: timeout and settle are seconds, at most %d", tool, most)
 	}
 	if limit > 0 {
 		deadline = time.Now().Add(time.Duration(limit) * time.Second)

@@ -35,6 +35,7 @@ func TestOpencodeLineMapsEachPluginLine(t *testing.T) {
 			e.Kind, e.Name, e.NameSource = registry.Refresh, "New session - 2026-12-21T12:43:07.365Z", "auto"
 		}), true},
 		{"title renamed", `{"op":"title","session":"` + sid + `","title":"Mine","renamed":true}`, with(func(e *registry.Event) { e.Kind, e.Name, e.NameSource = registry.Refresh, "Mine", "user" }), true},
+		{"title placeholder over a person's", `{"op":"title","session":"` + sid + `","title":"New session - x","renamed":true}`, with(func(e *registry.Event) { e.Kind, e.Name, e.NameSource = registry.Refresh, "New session - x", "auto" }), true},
 		{"title named", `{"op":"title","session":"` + sid + `","title":"Greeting"}`, with(func(e *registry.Event) { e.Kind, e.Name, e.NameSource = registry.Refresh, "Greeting", "engine" }), true},
 		{"end", `{"op":"end","session":"` + sid + `","reason":"deleted"}`, with(func(e *registry.Event) { e.Kind, e.Source = registry.End, "deleted" }), true},
 		{"start bound", `{"op":"start","session":"` + sid + `","directory":"/work/demo","chat":"c-1"}`, with(func(e *registry.Event) {

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -182,6 +184,109 @@ func TestOpenCodeAdoptNamesTheSessionOfItsFolder(t *testing.T) {
 		got, err := OpenCode{}.Adopt(here(t, home, "/work/pier", row.args...))
 		if !errors.Is(err, row.err) || (err != nil) != (row.err != nil) || got.Event.SessionID != row.want || got.Event.Name != row.title || got.Event.NameSource != row.nameOrder {
 			t.Errorf("%s: %+v, %v; want session %q named %q (%s), %v", row.name, got.Event, err, row.want, row.title, row.nameOrder, row.err)
+		}
+	}
+}
+
+// idleScreen is a live process of this user that shows name as its program.
+func idleScreen(t *testing.T, name, dir string, env ...string) {
+	t.Helper()
+	cmd := &exec.Cmd{Path: "/bin/cat", Args: []string{name}, Dir: dir, Env: env}
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { in.Close(); _ = cmd.Wait() })
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		all, err := proc.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.ContainsFunc(all, func(o proc.Process) bool { return o.PID == cmd.Process.Pid && slices.Equal(o.Args, []string{name}) }) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d never showed its arguments", cmd.Process.Pid)
+		}
+	}
+}
+
+// A store names no process: a second screen of the folder makes its newest session anyone's.
+func TestAdoptGuessesNoSessionBesideAnotherScreenOfTheFolder(t *testing.T) {
+	const thread = "01a29999-e416-70e2-ac69-01475838b635"
+	home, dir := t.TempDir(), t.TempDir()
+	data := filepath.Join(home, ".config", "opencode")
+	if err := os.MkdirAll(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	for file, stmts := range map[string][]string{
+		filepath.Join(home, ".codex", "state_5.sqlite"): {`CREATE TABLE threads (id TEXT, rollout_path TEXT, created_at INTEGER, updated_at INTEGER, source TEXT, cwd TEXT)`,
+			fmt.Sprintf(`INSERT INTO threads VALUES ('%s','',%d,%d,'cli','%s')`, thread, now, now, dir)},
+		filepath.Join(data, "opencode.db"): {`CREATE TABLE session (id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_updated INTEGER)`, `CREATE TABLE message (id TEXT)`, `CREATE TABLE part (id TEXT)`,
+			fmt.Sprintf(`INSERT INTO session VALUES ('ses_pier',NULL,'%s','Paint',%d)`, dir, now*1000)},
+	} {
+		db, err := sql.Open("sqlite", file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range stmts {
+			if _, err := db.Exec(s); err != nil {
+				t.Fatal(err)
+			}
+		}
+		db.Close()
+	}
+	for _, row := range []struct {
+		name  string
+		eng   Adopter
+		other func()
+		want  string
+		err   error
+	}{
+		{"codex alone", Codex{}, func() {}, thread, nil},
+		{"codex beside one of another folder", Codex{}, func() { idleScreen(t, "codex", t.TempDir(), "HOME="+home) }, thread, nil},
+		{"codex beside one of another home", Codex{}, func() { idleScreen(t, "codex", dir, "HOME="+t.TempDir()) }, thread, nil},
+		{"codex beside another of its folder", Codex{}, func() { idleScreen(t, "codex", dir, "HOME="+home) }, "", ErrNoSession},
+		{"opencode alone", OpenCode{}, func() {}, "ses_pier", nil},
+		{"opencode beside another of its folder", OpenCode{}, func() { idleScreen(t, "opencode", dir, "HOME="+home) }, "", ErrNoSession},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			row.other()
+			name := "opencode"
+			if _, ok := row.eng.(Codex); ok {
+				name = "codex"
+			}
+			got, err := row.eng.Adopt(here(t, home, dir, name))
+			if !errors.Is(err, row.err) || (err != nil) != (row.err != nil) || got.Event.SessionID != row.want {
+				t.Fatalf("Adopt = %q, %v; want %q, %v", got.Event.SessionID, err, row.want, row.err)
+			}
+		})
+	}
+}
+
+// -C names the folder a restart starts in, and an inline config flag counts.
+func TestCodexAdoptKeepsTheFolderAndEffortOfItsFlags(t *testing.T) {
+	const thread = "01a29999-e416-70e2-ac69-01475838b635"
+	for _, row := range []struct {
+		args        []string
+		dir, effort string
+		own         []string
+	}{
+		{[]string{"codex", "-C", "/work/dock", "resume", thread}, "/work/dock", "", nil},
+		{[]string{"codex", "--cd=../dock", "resume", thread}, "/work/dock", "", nil},
+		{[]string{"codex", "--config=model_reasoning_effort=high", "resume", thread}, "/work/pier", "high", nil},
+		{[]string{"codex", `-cmodel_reasoning_effort="low"`, "--config=k=v", "resume", thread}, "/work/pier", "low", []string{"--config=k=v"}},
+	} {
+		got, err := Codex{}.Adopt(here(t, t.TempDir(), "/work/pier", row.args...))
+		if err != nil || got.Launch.Dir != row.dir || got.Event.Effort != row.effort || !slices.Equal(got.Launch.Args, row.own) {
+			t.Errorf("%q: folder %q effort %q args %q, %v; want %q, %q, %q", row.args, got.Launch.Dir, got.Event.Effort, got.Launch.Args, err, row.dir, row.effort, row.own)
 		}
 	}
 }

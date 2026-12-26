@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -16,6 +17,8 @@ type inputScreen struct {
 	screen           func(input string) string
 	draft, ghost     string
 	keys             []string
+	fail             map[string]int // the key whose next send lands and errors, that many times
+	drop             bool           // that send does not land
 }
 
 func (s *inputScreen) Capture(context.Context, terminal.Ref, int) (string, error) {
@@ -27,12 +30,19 @@ func (s *inputScreen) Capture(context.Context, terminal.Ref, int) (string, error
 
 func (s *inputScreen) Keys(_ context.Context, _ terminal.Ref, keys []string, literal bool, _ time.Duration) error {
 	s.keys = append(s.keys, keys...)
+	var err error
+	if s.fail[keys[0]] > 0 {
+		s.fail[keys[0]]--
+		if err = errors.New("no answer"); s.drop {
+			return err
+		}
+	}
 	if literal {
 		s.draft += strings.Join(keys, "")
 	} else {
 		s.draft = s.draft[:len(s.draft)-1]
 	}
-	return nil
+	return err
 }
 
 func claudeScreen(input string) string {
@@ -63,6 +73,7 @@ func TestInputFreeTellsADraftFromASuggestion(t *testing.T) {
 		{"claude, a draft", Claude{}, claudeScreen, "half a", "", "[false false false]", "/ BSpace"},
 		{"claude, a draft whose first line is empty", Claude{}, claudeScreen, "\n  second", "", "[false false false]", "/ BSpace"},
 		{"claude, a dialog", Claude{}, func(string) string { return "Trust this folder?\n\n❯ 1. Yes\n  2. No" }, "", "", "[false false false]", ""},
+		{"codex, a trust dialog", Codex{}, func(string) string { return "Trust this folder?\n\n› 1. Yes\n  2. No" }, "", "", "[false false false]", ""},
 		{"claude, a blank screen", Claude{}, func(string) string { return "" }, "", "", "[false false false]", ""},
 		{"codex, empty", Codex{}, codexInputScreen, "", "", "[true true true]", ""},
 		{"codex, a suggestion", Codex{}, codexInputScreen, "", "Explain this codebase", "[false true false]", "/ BSpace"},
@@ -117,5 +128,32 @@ func TestDialogNamesWhatHoldsANewChat(t *testing.T) {
 		if text, held := h.Dialog(row.screen); text != row.text || held != (row.text != "") {
 			t.Errorf("%s: Dialog = %q, %v; want %q", row.name, text, held, row.text)
 		}
+	}
+}
+
+// A probe whose send fails must not leave its "/" in the input.
+func TestInputFreeTakesBackAProbeWhoseSendFails(t *testing.T) {
+	for i, row := range []struct {
+		name, key string
+		drop      bool
+		keys      string
+	}{
+		{"the slash lands unanswered", "/", false, "/ BSpace"},
+		{"the slash is refused", "/", true, "/"},
+		{"the removal fails once", "BSpace", true, "/ BSpace BSpace"},
+		{"the removal lands unanswered", "BSpace", false, "/ BSpace"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			b := &inputScreen{screen: claudeScreen, draft: "half a", fail: map[string]int{}, drop: row.drop}
+			ref := terminal.Ref(fmt.Sprintf("failing:%d", i))
+			if free, err := InputFree(context.Background(), Claude{}, b, ref); free || err != nil {
+				t.Fatalf("first look = %v, %v", free, err)
+			}
+			b.fail[row.key] = 1
+			free, err := InputFree(context.Background(), Claude{}, b, ref)
+			if free || b.draft != "half a" || strings.Join(b.keys, " ") != row.keys {
+				t.Fatalf("InputFree = %v, %v, keys %q, input %q; want busy, %q, the draft alone", free, err, b.keys, b.draft, row.keys)
+			}
+		})
 	}
 }

@@ -232,10 +232,17 @@ func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
 	return nil
 }
 
-// codexType types text into the chat's pane as one prompt.
+// codexType types text into the chat's pane as one prompt, once its input is free: ErrInputHeld until then.
 func codexType(ctx context.Context, c registry.Chat, text string) error {
 	ref := terminal.Ref(c.Terminal)
 	backend, err := terminal.For(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	free := false
+	if err == nil {
+		free, err = InputFree(ctx, Codex{}, backend, ref)
+	}
+	if err == nil && !free {
+		err = ErrInputHeld
+	}
 	if err == nil {
 		err = backend.Prompt(ctx, ref, text)
 	}
@@ -516,5 +523,10 @@ func (Codex) Dialog(screen string) (string, bool) {
 // Codex between two blank lines.
 func (Codex) Input(screen string) (string, bool) {
 	edge := func(line string) bool { return strings.TrimSpace(line) == "" || strings.HasPrefix(line, "───") }
-	return boxed(screen, "›", edge, edge)
+	text, shown := boxed(screen, "›", edge, edge)
+	// A dialog's chosen option wears the composer's mark and blank lines.
+	if numbered.MatchString(text) && choosing(screen, "›") {
+		return "", false
+	}
+	return text, shown
 }

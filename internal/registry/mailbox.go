@@ -135,16 +135,25 @@ func (r *Registry) Claim(ctx context.Context, chatID, by string) ([]Message, err
 	if by != ByWake && by != ByHook {
 		return nil, fmt.Errorf("claim: unknown claimer %q", by)
 	}
-	ids, err := r.claimable(ctx, chatID, by)
+	ids, guard, err := r.claimable(ctx, chatID, by)
 	if err != nil {
 		return nil, fmt.Errorf("claim the mail of chat %s: %w", chatID, err)
 	}
 	if len(ids) == 0 {
 		return nil, nil
 	}
+	return r.take(ctx, chatID, by, ids, guard)
+}
+
+// commandGuard holds a command's claim to a chat still idle when it is taken.
+const commandGuard = ` AND EXISTS (SELECT 1 FROM chat c WHERE c.chat_id = message.to_chat AND c.state = 'idle')`
+
+// take claims ids, each only if it may still go: a turn may have begun since
+// claimable read the chat.
+func (r *Registry) take(ctx context.Context, chatID, by string, ids []any, guard string) ([]Message, error) {
 	args := append([]any{clock().UnixMilli(), by}, ids...)
 	// One statement: two claimers racing for a message never both get it.
-	rows, err := r.db.QueryContext(ctx, "UPDATE message SET claimed_at = ?, claimed_by = ?, attempts = attempts + 1 WHERE delivered_at = 0 AND claimed_at = 0 AND message_id IN (?"+strings.Repeat(", ?", len(ids)-1)+") RETURNING "+messageColumns, args...)
+	rows, err := r.db.QueryContext(ctx, "UPDATE message SET claimed_at = ?, claimed_by = ?, attempts = attempts + 1 WHERE delivered_at = 0 AND claimed_at = 0 AND "+afterSettled("message")+guard+" AND message_id IN (?"+strings.Repeat(", ?", len(ids)-1)+") RETURNING "+messageColumns, args...)
 	if err != nil {
 		return nil, fmt.Errorf("claim the mail of chat %s: %w", chatID, err)
 	}
@@ -156,17 +165,16 @@ func (r *Registry) Claim(ctx context.Context, chatID, by string) ([]Message, err
 	return out, nil
 }
 
-func (r *Registry) claimable(ctx context.Context, chatID, by string) ([]any, error) {
+func (r *Registry) claimable(ctx context.Context, chatID, by string) (ids []any, guard string, err error) {
 	rows, err := r.db.QueryContext(ctx, queryWaiting, chatID)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer rows.Close()
-	var ids []any
 	for rows.Next() {
 		var m Message
 		if err := rows.Scan(&m.ID, &m.Body, &m.Attempts, &m.Interrupt); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		tired := m.Attempts >= WakeAttempts
 		if tired && (by == ByWake || IsCommand(m.Body)) {
@@ -177,21 +185,24 @@ func (r *Registry) claimable(ctx context.Context, chatID, by string) ([]any, err
 			continue
 		}
 		if by == ByHook || len(ids) > 0 {
-			return ids, nil
+			return ids, "", nil
 		}
 		if err := rows.Close(); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		c, err := r.Get(ctx, chatID)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
-		if m.Interrupt || c.State == StateIdle || c.Hosting == HostingHeadless {
-			return []any{m.ID}, nil
+		switch {
+		case m.Interrupt || c.Hosting == HostingHeadless:
+			return []any{m.ID}, "", nil
+		case c.State == StateIdle:
+			return []any{m.ID}, commandGuard, nil
 		}
-		return nil, nil
+		return nil, "", nil
 	}
-	return ids, rows.Err()
+	return ids, "", rows.Err()
 }
 
 // Delivered marks claimed messages delivered now, all of them or none.
@@ -216,6 +227,17 @@ func (r *Registry) DeliveredAt(ctx context.Context, at time.Time, ids ...int64) 
 	return nil
 }
 
+// Undeliver takes back the delivery marks of ids: what was marked never
+// reached its chat.
+func (r *Registry) Undeliver(ctx context.Context, reason string, ids ...int64) error {
+	for _, id := range ids {
+		if _, err := r.db.ExecContext(ctx, "UPDATE message SET delivered_at = 0, claimed_at = 0, claimed_by = '', failed_reason = ? WHERE message_id = ?", reason, id); err != nil {
+			return fmt.Errorf("take back the delivery of message %d: %w", id, err)
+		}
+	}
+	return nil
+}
+
 // Release clears a message's claim and stores why its delivery failed.
 func (r *Registry) Release(ctx context.Context, id int64, reason string) error {
 	if _, err := r.db.ExecContext(ctx, "UPDATE message SET claimed_at = 0, claimed_by = '', failed_reason = ? WHERE message_id = ? AND delivered_at = 0", reason, id); err != nil {
@@ -225,9 +247,10 @@ func (r *Registry) Release(ctx context.Context, id int64, reason string) error {
 }
 
 // Defer clears a message's claim without counting the attempt: its receiver
-// cannot take it yet, reason says why.
-func (r *Registry) Defer(ctx context.Context, id int64, reason string) error {
-	if _, err := r.db.ExecContext(ctx, "UPDATE message SET claimed_at = 0, claimed_by = '', attempts = max(attempts - 1, 0), failed_reason = ? WHERE message_id = ? AND delivered_at = 0", reason, id); err != nil {
+// cannot take it yet, reason says why. claimedAt is the claim's own time: one
+// that expired and was taken again is left to its new claimer.
+func (r *Registry) Defer(ctx context.Context, id, claimedAt int64, reason string) error {
+	if _, err := r.db.ExecContext(ctx, "UPDATE message SET claimed_at = 0, claimed_by = '', attempts = max(attempts - 1, 0), failed_reason = ? WHERE message_id = ? AND delivered_at = 0 AND claimed_at = ?", reason, id, claimedAt); err != nil {
 		return fmt.Errorf("put message %d back: %w", id, err)
 	}
 	return nil

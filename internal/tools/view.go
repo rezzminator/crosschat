@@ -21,7 +21,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/transcript"
 )
 
-// endedListed is how many ended chats ls with all adds, newest first.
+// endedListed is how many ended, and how many killed, chats ls adds unless uncapped, newest first.
 const endedListed = 100
 
 // lastPromptShown is how much of the last prompt status shows.
@@ -53,6 +53,7 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 	var a struct {
 		All       bool   `json:"all"`
 		Killed    bool   `json:"killed"`
+		Uncapped  bool   `json:"uncapped"`
 		Engine    string `json:"engine"`
 		Directory string `json:"directory"`
 	}
@@ -72,13 +73,14 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		jsonlog.Error("tools", "ls may miss a chat: not every running engine process could be read", "error", err.Error())
 	}
 	var chats []registry.Chat
+	leftOut := 0
 	for _, part := range []struct {
-		asked bool
-		list  func() ([]registry.Chat, error)
+		asked, capped bool
+		list          func() ([]registry.Chat, error)
 	}{
-		{a.All || !a.Killed, func() ([]registry.Chat, error) { return reg.Running(ctx) }},
-		{a.All, func() ([]registry.Chat, error) { return reg.Hidden(ctx, false, endedListed) }},
-		{a.Killed, func() ([]registry.Chat, error) { return reg.Hidden(ctx, true, endedListed) }},
+		{a.All || !a.Killed, false, func() ([]registry.Chat, error) { return reg.Running(ctx) }},
+		{a.All, !a.Uncapped, func() ([]registry.Chat, error) { return reg.Hidden(ctx, false) }},
+		{a.Killed, !a.Uncapped, func() ([]registry.Chat, error) { return reg.Hidden(ctx, true) }},
 	} {
 		if !part.asked {
 			continue
@@ -86,6 +88,14 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		some, err := part.list()
 		if err != nil {
 			return Result{}, err
+		}
+		// Filtered before the cap, so what is left out is of what was asked for.
+		some = slices.DeleteFunc(some, func(c registry.Chat) bool {
+			return (a.Engine != "" && c.Engine != a.Engine) || (a.Directory != "" && filepath.Clean(c.Directory) != filepath.Clean(a.Directory))
+		})
+		if part.capped && len(some) > endedListed {
+			leftOut += len(some) - endedListed
+			some = some[:endedListed]
 		}
 		chats = append(chats, some...)
 	}
@@ -95,9 +105,6 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 	}
 	rows := []lsRow{}
 	for _, c := range chats {
-		if (a.Engine != "" && c.Engine != a.Engine) || (a.Directory != "" && filepath.Clean(c.Directory) != filepath.Clean(a.Directory)) {
-			continue
-		}
 		addr, err := address.Of(ctx, reg, c)
 		if err != nil {
 			return Result{}, err
@@ -114,7 +121,12 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Address, r.Engine, r.State, folder(r.Directory), when(r.LastActivity))
 	}
 	w.Flush()
-	return Result{Text: strings.TrimSuffix(b.String(), "\n"), Data: map[string]any{"chats": rows, "killed_count": killed}}, nil
+	data := map[string]any{"chats": rows, "killed_count": killed}
+	if leftOut > 0 {
+		data["left_out"] = leftOut
+		fmt.Fprintf(&b, "%d older ended chats are left out; --uncapped lists them\n", leftOut)
+	}
+	return Result{Text: strings.TrimSuffix(b.String(), "\n"), Data: data}, nil
 }
 
 // statusData is status's and whoami's structured result.

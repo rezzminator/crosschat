@@ -101,6 +101,10 @@ func adopterOf(args []string) (string, engine.Adopter) {
 // process between the listing and that read.
 var environment = proc.Env
 
+// ancestors is how one reads an adapter's parents: a test ends the adapter
+// between its lookup and that read.
+var ancestors = proc.Ancestors
+
 // one records the chat of process p, when it is ours and has none loaded.
 func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adopter, p proc.Process, state string) error {
 	env, err := environment(p.PID)
@@ -120,8 +124,9 @@ func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adop
 		return err
 	}
 	if adapter.PID != 0 { // a server chats share may only deliver this one's mail
-		up, err := proc.Ancestors(adapter.PID)
-		if err != nil {
+		up, err := ancestors(adapter.PID)
+		// An adapter that ended meanwhile says nothing of p's own life.
+		if err != nil && !errors.Is(err, proc.ErrNoProcess) {
 			return err
 		}
 		if slices.ContainsFunc(up, func(a proc.Process) bool { return a.PID == p.PID }) {

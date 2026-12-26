@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/worker"
 )
@@ -86,9 +87,9 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 	if err := worker.StartTurns(ctx, reg, to.ChatID); err != nil {
 		return Result{}, fmt.Errorf("ask: message %d queued, but its turn did not start: %w", id, err)
 	}
-	why, restart, err := unreached(ctx, reg, to)
-	if err != nil {
-		return Result{}, err
+	why, restart, unchecked := unreached(ctx, reg, to)
+	if unchecked != nil { // the message is queued: the wait goes on and keeps its id
+		jsonlog.Error("ask", "cannot tell whether crosschat reaches the chat", "chat", to.ChatID, "error", unchecked.Error())
 	}
 	if restart {
 		deadline = time.Now() // no waiting brings it in
@@ -100,6 +101,9 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 	}
 	if m.DeliveredAt == 0 {
 		d.Outcome, d.Error = "undelivered", m.FailedReason
+		if d.Error == "" && unchecked != nil {
+			d.Error = "whether crosschat reaches the chat could not be checked: " + unchecked.Error()
+		}
 		if why != "" {
 			d.Error = "not delivered, the message waits: " + cmp.Or(m.FailedReason, why)
 		}
@@ -113,8 +117,8 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 	switch {
 	case err == nil:
 		return Result{Text: d.Answer, Data: d}, nil
-	case errors.Is(err, ErrNotRunning):
-		return Result{}, fmt.Errorf("ask: message %d was delivered, then the chat ended: %w", id, err)
+	case errors.Is(err, ErrNotRunning): // the result goes with it: outcome ended
+		return Result{Data: d}, &PartialError{Text: d.Answer, Err: fmt.Errorf("ask: message %d was delivered, then the chat ended: %w", id, err)}
 	case d.Outcome == "":
 		return Result{}, err
 	}
@@ -143,7 +147,7 @@ func pollDeliveryUntil(ctx context.Context, reg *registry.Registry, chatID strin
 			return m, err
 		}
 		if !c.Running() {
-			return m, nil
+			return reg.Message(ctx, id) // it may have been taken just before the chat ended
 		}
 		if err := sleep(ctx, deliveryPoll); err != nil {
 			return m, err

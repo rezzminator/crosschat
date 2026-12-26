@@ -328,3 +328,24 @@ func TestScanBindsAMintedChatAndNamesWhatItCannotTell(t *testing.T) {
 		t.Errorf("a malformed sessions file: error %v; want one naming process %d", err, p.PID)
 	}
 }
+
+func TestScanRecordsTheChatWhoseSharedAdapterEndsUnderIt(t *testing.T) {
+	ctx := context.Background()
+	reg, home := openTemp(t), t.TempDir()
+	p := engineProcess(t, []string{"CLAUDE_CONFIG_DIR=" + home}, "claude")
+	claudeSession(t, home, p, "s1", "idle")
+	other := engineProcess(t, nil, "adapter")
+	if err := reg.Load(ctx, "claude", p, other); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ancestors = proc.Ancestors })
+	ancestors = func(pid int) ([]proc.Process, error) {
+		if pid == other.PID {
+			return nil, proc.ErrNoProcess
+		}
+		return proc.Ancestors(pid)
+	}
+	if got := scanned(t, reg); len(got) != 1 || got[0].SessionID != "s1" {
+		t.Errorf("recorded %+v; want session s1", got)
+	}
+}

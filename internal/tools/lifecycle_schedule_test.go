@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/rezzminator/crosschat/internal/proc"
 	"os"
 	"path/filepath"
 	"strings"
@@ -184,4 +185,78 @@ func TestReloadSwitchAndBranchLeaveSchedulesAlone(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, "schedules", read(), before)
+}
+
+// A reload --new that cannot mark the chat left behind still queues the then
+// messages for the one that took its place.
+func TestReloadNewQueuesTheThensWhenTheOldChatCannotBeMarked(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "crosschat.db")
+	reg, err := registry.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	withFakes(t, nil)
+	if _, err := run(t, reg, nil, "new", `{"name":"r","directory":"/work/r","bin":"/opt/claude","terminal":"none"}`); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "CREATE TRIGGER stuck BEFORE UPDATE ON chat WHEN NEW.name LIKE '%(before --new)' BEGIN SELECT RAISE(ABORT, 'no mark'); END"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = run(t, reg, nil, "reload", `{"chat":"r","new":true,"then":["carry on"]}`)
+	var queued int
+	if serr := db.QueryRowContext(ctx, "SELECT count(*) FROM message WHERE body = 'carry on'").Scan(&queued); serr != nil {
+		t.Fatal(serr)
+	}
+	expect(t, "reload", []any{err != nil && strings.Contains(err.Error(), "no mark"), queued}, []any{true, 1})
+}
+
+// A message already stored is not failed by a check made after it.
+func TestCallKeepsTheMessageWhenItCannotTellWhetherTheChatIsReached(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "crosschat.db")
+	reg, err := registry.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { reg.Close() })
+	withFakes(t, nil)
+	start, err := proc.Start(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s-alpha", Name: "alpha", NameSource: "user", HostPID: os.Getpid(), HostStart: start}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// The check fails only once the message is stored and its turns were seen to.
+	dropped := make(chan error, 1)
+	go func() {
+		for stored, i := 0, 0; stored == 0 && i < 2000; i++ {
+			if err := db.QueryRowContext(ctx, "SELECT count(*) FROM message").Scan(&stored); err != nil {
+				dropped <- err
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(500 * time.Millisecond)
+		_, err := db.ExecContext(ctx, "DROP TABLE adapter")
+		dropped <- err
+	}()
+	res, err := run(t, reg, nil, "call", `{"to":"alpha","message":"hi","wait":2}`)
+	if derr := <-dropped; derr != nil {
+		t.Fatal(derr)
+	}
+	d, _ := res.Data.(callData)
+	expect(t, "call", []any{errText(err), d.MessageID, d.Delivery, strings.Contains(d.Reason, "could not be checked")}, []any{"", 1, "queued", true})
 }

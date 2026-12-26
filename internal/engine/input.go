@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"regexp"
 	"slices"
 	"strings"
@@ -28,6 +29,9 @@ type look struct {
 }
 
 var looks sync.Map // terminal.Ref -> look
+
+// ErrInputHeld is a chat whose input is not free: what is typed would join the draft a person left there.
+var ErrInputHeld = errors.New("the chat's input holds a draft, or its screen shows no input; what is to be typed waits until it is free")
 
 // Wait for a typed character to show.
 var (
@@ -79,17 +83,24 @@ func InputFree(ctx context.Context, eng Engine, b terminal.Backend, ref terminal
 		looks.Store(ref, was)
 		return false, nil
 	}
-	if err := b.Keys(ctx, ref, []string{"/"}, true, 0); err != nil {
-		return false, err
-	}
+	// A send that errs may have landed: the screen says whether it did.
+	sent := b.Keys(ctx, ref, []string{"/"}, true, 0)
 	now := text
 	for deadline := time.Now().Add(echoWait); err == nil && now == text && time.Now().Before(deadline); time.Sleep(echoPoll) {
 		now, _, err = read()
 	}
-	if kerr := b.Keys(ctx, ref, []string{"BSpace"}, false, 0); err == nil {
-		err = kerr
+	if sent != nil && !probed(text, now) {
+		return false, sent
 	}
-	if err != nil {
+	// The "/" must not stay in a person's input, a cancelled ctx or not.
+	back := context.WithoutCancel(ctx)
+	if kerr := b.Keys(back, ref, []string{"BSpace"}, false, 0); kerr != nil {
+		if left, _, rerr := readInput(back, composer, b, ref); rerr == nil && probed(text, left) {
+			kerr = errors.Join(kerr, b.Keys(back, ref, []string{"BSpace"}, false, 0))
+		}
+		err = errors.Join(err, kerr)
+	}
+	if err = errors.Join(sent, err); err != nil {
 		return false, err
 	}
 	if now != "/" {
@@ -98,6 +109,20 @@ func InputFree(ctx context.Context, eng Engine, b terminal.Backend, ref terminal
 	}
 	looks.Delete(ref)
 	return true, nil
+}
+
+// probed reports whether now is text with the typed "/" in it: the "/" alone
+// where text was a suggestion, else one "/" added to a draft.
+func probed(text, now string) bool {
+	if now == "/" && text != "/" {
+		return true
+	}
+	for i := range len(now) {
+		if now[i] == '/' && now[:i]+now[i+1:] == text {
+			return true
+		}
+	}
+	return false
 }
 
 // boxed is the text between the line that starts with prompt and the first

@@ -157,6 +157,22 @@ test("a title set before the first prompt is a person's", async () => {
   assert.deepEqual(watchLines().at(-1), { op: "title", session: SID, title: "Mine", renamed: true });
 });
 
+test("a session created with no title still has its later titles sent", async () => {
+  reset();
+  const hooks = await load({ client: fakeClient({ messages }) });
+  const created = fixture("session.created.json");
+  delete created.properties.info.title;
+  const updated = fixture("session.updated.json");
+  const chat = fixture("chat.message.json");
+  await hooks.event({ event: created });
+  await hooks["chat.message"](chat.inp, { parts: [{ type: "text", text: "hi" }] });
+  updated.properties.info.title = "Greeting";
+  await hooks.event({ event: updated });
+  await hooks.dispose();
+  await waitFor("watch closed", () => fakeLines().some((l) => l.closed));
+  assert.deepEqual(watchLines().at(-1), { op: "title", session: SID, title: "Greeting" });
+});
+
 test("an inject line is answered by promptAsync and an ack, a refused one by a failed ack", async () => {
   reset();
   const client = fakeClient({

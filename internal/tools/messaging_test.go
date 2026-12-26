@@ -187,6 +187,22 @@ func TestAskOutcomes(t *testing.T) {
 			t.Errorf("ask %s: error %v; want %q", bad.args, err, bad.want)
 		}
 	}
+	// A chat that ends during the wait is its own outcome, handed back with the result.
+	left, _ := reg.Claim(ctx, chats["beta"].ChatID, registry.ByHook) // the never delivered one
+	for _, m := range left {
+		reg.Delivered(ctx, m.ID)
+	}
+	receiver(t, reg, func([]registry.Message) {
+		if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: "codex", SessionID: "s-beta", Source: "exit"}); err != nil {
+			t.Error(err)
+		}
+	})
+	res, err := run(t, reg, &alpha, "ask", `{"to":"beta","message":"q7","settle":0}`)
+	d, ok := res.Data.(askData)
+	var partial *PartialError
+	if !errors.Is(err, ErrNotRunning) || !errors.As(err, &partial) || !ok || d.Outcome != "ended" || d.To != "beta" {
+		t.Fatalf("ask of a chat that ends = %+v, %v; want outcome ended and ErrNotRunning", res.Data, err)
+	}
 }
 
 // ask tells what the chat did for this answer: its tool calls and entries from

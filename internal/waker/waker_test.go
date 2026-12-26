@@ -2,6 +2,7 @@ package waker
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
@@ -438,7 +440,7 @@ func TestDeliverTypesACommandIntoTheChatsOwnInput(t *testing.T) {
 	}{
 		{"typed bare", "tmux:/s:%1", "", nil, []string{"/compact keep the plan"}, true, 1, ""},
 		{"unconfirmed", "tmux:/s:%2", "", terminal.ErrUnconfirmed, []string{"/compact keep the plan"}, true, 1, "sent, not confirmed"},
-		{"a draft", "tmux:/s:%3", "half a", nil, nil, false, 0, errInputHeld.Error()},
+		{"a draft", "tmux:/s:%3", "half a", nil, nil, false, 0, engine.ErrInputHeld.Error()},
 		{"no terminal", "", "", nil, nil, false, 1, `a command is typed into the chat's own terminal: no terminal: ""`},
 	} {
 		t.Run(row.name, func(t *testing.T) {
@@ -588,5 +590,92 @@ func TestPassServesEveryChatOfASharedServersHome(t *testing.T) {
 		if unjoined, err := reg.Unjoined(ctx, c); err != nil || unjoined != (row.adapter.Start != other.Start && !row.served) {
 			t.Errorf("%s: unjoined = %v, %v", row.name, unjoined, err)
 		}
+	}
+}
+
+// An interrupted chat is idle when its mail goes in: an answer given during the injection is later than it.
+func TestAnAnswerAfterAnInterruptComesAfterTheDelivery(t *testing.T) {
+	ctx := context.Background()
+	host := self(t)
+	reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+	record := func(e registry.Event) (registry.Chat, error) {
+		e.Engine, e.SessionID, e.HostPID, e.HostStart = "claude", "s", host.PID, host.Start
+		return reg.Record(ctx, e)
+	}
+	c, err := record(registry.Event{Kind: registry.Prompt, Prompt: "long work"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := reg.Post(ctx, registry.Mail{To: c, FromLabel: "tester", Body: "hi", Interrupt: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := func(context.Context, registry.Chat, string, string) error {
+		_, err := record(registry.Event{Kind: registry.Stop, Answer: "stopped"})
+		return err
+	}
+	inject := func(context.Context, registry.Chat, string) error {
+		began := time.Now().UnixMilli()
+		waitFor(t, "the clock to move on", func() bool { return time.Now().UnixMilli() > began })
+		if _, err := record(registry.Event{Kind: registry.Prompt, Prompt: "hi"}); err != nil {
+			return err
+		}
+		_, err := record(registry.Event{Kind: registry.Stop, Answer: "yes"})
+		return err
+	}
+	if err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, inject, stop, false); err != nil {
+		t.Fatal(err)
+	}
+	m, err := reg.Message(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err = reg.Get(ctx, c.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	if m.DeliveredAt == 0 || c.LastAnswer != "yes" || c.LastAnswerAt <= m.DeliveredAt {
+		t.Fatalf("delivered at %d, answer %q at %d; want the answer later than its question", m.DeliveredAt, c.LastAnswer, c.LastAnswerAt)
+	}
+}
+
+// One chat whose adapter cannot be read keeps only its own mail waiting.
+func TestPassOfASharedServerServesPastAChatItCannotRead(t *testing.T) {
+	ctx := context.Background()
+	home := t.TempDir()
+	t.Setenv("CODEX_HOME", home)
+	path := filepath.Join(t.TempDir(), "crosschat.db")
+	reg := openAt(t, path)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var ids []int64
+	for _, session := range []string{"broken", "fine"} {
+		p := screen(t)
+		c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "codex", SessionID: session, Home: home, HostPID: p.PID, HostStart: p.Start})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if session == "broken" {
+			if _, err := db.Exec("INSERT INTO adapter(engine, host_pid, host_start, pid, start) VALUES ('codex', ?, ?, 'no number', '')", p.PID, p.Start); err != nil {
+				t.Fatal(err)
+			}
+		}
+		id, err := reg.Send(ctx, c, nil, "tester", "hi", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	inject := func(context.Context, registry.Chat, string) error { return nil }
+	err = Pass(ctx, reg, sharerEngine{fakeEngine{name: "codex"}}, self(t), inject, noPerform, false)
+	if err == nil || !strings.Contains(err.Error(), "read the adapter of codex process") {
+		t.Errorf("Pass = %v; want the unreadable adapter named", err)
+	}
+	broken, berr := reg.Message(ctx, ids[0])
+	fine, ferr := reg.Message(ctx, ids[1])
+	if berr != nil || ferr != nil || broken.DeliveredAt != 0 || fine.DeliveredAt == 0 {
+		t.Fatalf("broken %+v %v, fine %+v %v; want the fine chat's mail delivered alone", broken, berr, fine, ferr)
 	}
 }

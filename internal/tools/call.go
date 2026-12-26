@@ -189,13 +189,31 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	woken := false
 	if !to.Running() {
 		d.Reason = "the receiver is not running; it gets the message when it is resumed"
+		resumed := false // opened by someone else since the look above
 		if a.Wake && to.KilledAt == 0 {
-			if err := wakeClosed(ctx, reg, to.ChatID); err != nil {
+			started, err := wakeClosed(ctx, reg, to.ChatID)
+			if err != nil {
 				return d, fmt.Errorf("call: message %d queued, but its turn did not start: %w", id, err)
 			}
-			woken, d.Reason = true, "the receiver is not running; one headless turn delivers it"
+			if !started { // no turn of this call's: another's may be at it
+				c, err := reg.Get(ctx, to.ChatID)
+				if err != nil {
+					return d, err
+				}
+				m, err := reg.Message(ctx, id)
+				if err != nil {
+					return d, err
+				}
+				started = runnerLive(c) || m.DeliveredAt != 0
+				resumed = !started && c.Running()
+			}
+			if started {
+				woken, d.Reason = true, "the receiver is not running; one headless turn delivers it"
+			}
 		}
-		if !woken || a.Wait == 0 {
+		if resumed {
+			d.Reason = ""
+		} else if !woken || a.Wait == 0 {
 			return d, nil
 		}
 	}
@@ -203,24 +221,28 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	if w := time.Duration(a.Wait) * time.Second; w > limit {
 		limit = w
 	}
-	m, err := pollDelivery(ctx, reg, id, start.Add(limit))
+	m, err := pollDelivery(ctx, reg, id, start.Add(limit), woken)
 	if err != nil {
 		return d, err
 	}
 	if m.DeliveredAt == 0 {
+		if woken && m.FailedReason != "" {
+			d.Reason = "the receiver's headless turn failed, the message waits: " + m.FailedReason
+			return d, nil
+		}
 		if woken {
 			d.TimedOut = true
 			return d, nil
 		}
 		d.Reason = "the receiver is running and has not picked it up yet"
 		why, _, err := unreached(ctx, reg, to)
-		if err != nil {
-			return d, err
-		}
 		if why != "" {
 			d.Reason = "not delivered, the message waits: " + cmp.Or(m.FailedReason, why) // the joiner knows more
 		} else if m.FailedReason != "" {
 			d.Reason += " (last attempt: " + m.FailedReason + ")"
+		}
+		if err != nil { // the message is queued all the same
+			d.Reason += fmt.Sprintf(" (whether crosschat reaches it could not be checked: %v)", err)
 		}
 		d.TimedOut = a.Wait > 0
 		return d, nil
@@ -234,7 +256,7 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	}
 	if last != id {
 		// The later rows each wait for the one before to settle.
-		if m, err = pollDelivery(ctx, reg, last, start.Add(time.Duration(a.Wait)*time.Second)); err != nil {
+		if m, err = pollDelivery(ctx, reg, last, start.Add(time.Duration(a.Wait)*time.Second), false); err != nil {
 			return d, err
 		}
 		if m.DeliveredAt == 0 {
@@ -268,7 +290,7 @@ func FireDue(ctx context.Context, reg *registry.Registry) error {
 	if err := worker.StartTurns(ctx, reg, chats...); err != nil {
 		jsonlog.Error("schedule", "a fired schedule's turn did not start", "chats", strings.Join(chats, ","), "error", err.Error())
 	}
-	if err := wakeClosed(ctx, reg); err != nil {
+	if _, err := wakeClosed(ctx, reg); err != nil {
 		jsonlog.Error("schedule", "a closed chat's turn did not start", "error", err.Error())
 	}
 	if err := ensureScheduleRunner(ctx, reg); err != nil {
@@ -278,17 +300,18 @@ func FireDue(ctx context.Context, reg *registry.Registry) error {
 }
 
 // wakeClosed starts a headless turn for each closed chat of chatIDs (none:
-// every chat) holding mail that asked to wake it.
-func wakeClosed(ctx context.Context, reg *registry.Registry, chatIDs ...string) error {
+// every chat) holding mail that asked to wake it; started says whether there
+// was one.
+func wakeClosed(ctx context.Context, reg *registry.Registry, chatIDs ...string) (started bool, _ error) {
 	chats, err := reg.WakeDue(ctx, chatIDs...)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var errs error
 	for _, c := range chats {
 		errs = errors.Join(errs, startWorker(ctx, "turn", "--chat", c.ChatID))
 	}
-	return errs
+	return len(chats) > 0, errs
 }
 
 // fromLabel is the reply address frozen into a message: the caller's
@@ -307,10 +330,12 @@ func fromLabel(ctx context.Context, reg *registry.Registry, caller *registry.Cha
 }
 
 // pollDelivery reads message id until it is delivered or deadline passes.
-func pollDelivery(ctx context.Context, reg *registry.Registry, id int64, deadline time.Time) (registry.Message, error) {
+// With woken it also stops at a failed attempt: the one turn started for the
+// message is over then.
+func pollDelivery(ctx context.Context, reg *registry.Registry, id int64, deadline time.Time, woken bool) (registry.Message, error) {
 	for {
 		m, err := reg.Message(ctx, id)
-		if err != nil || m.DeliveredAt != 0 || !time.Now().Before(deadline) {
+		if err != nil || m.DeliveredAt != 0 || woken && m.FailedReason != "" || !time.Now().Before(deadline) {
 			return m, err
 		}
 		if err := sleep(ctx, deliveryPoll); err != nil {

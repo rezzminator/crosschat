@@ -29,9 +29,9 @@ func TestRunRefusesWhatItCannotParse(t *testing.T) {
 		stderr string
 	}{
 		{[]string{"fly"}, "crosschat: unknown command \"fly\"\n" + usage() + "\n"},
-		{[]string{"ls", "--bogus"}, "crosschat ls: unknown flag --bogus\nusage: crosschat ls [--all] [--killed] [--engine E] [--directory D] [--json]\n"},
-		{[]string{"ls", "--engine"}, "crosschat ls: --engine needs a value\nusage: crosschat ls [--all] [--killed] [--engine E] [--directory D] [--json]\n"},
-		{[]string{"ls", "--json=yes"}, "crosschat ls: --json takes no value\nusage: crosschat ls [--all] [--killed] [--engine E] [--directory D] [--json]\n"},
+		{[]string{"ls", "--bogus"}, "crosschat ls: unknown flag --bogus\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--json]\n"},
+		{[]string{"ls", "--engine"}, "crosschat ls: --engine needs a value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--json]\n"},
+		{[]string{"ls", "--json=yes"}, "crosschat ls: --json takes no value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--json]\n"},
 		{[]string{"status"}, "crosschat status: status takes 1 argument(s), got 0\nusage: crosschat status CHAT [--json] [--summary] [--ask] [--engine claude|codex] [--model M]\n"},
 		{[]string{"call", "a", "b", "--wait", "soon"}, "crosschat call: --wait \"soon\" is not a number of seconds\n"},
 		{[]string{"whoami"}, "crosschat: this process runs inside no chat crosschat knows; name one with --chat\n"},

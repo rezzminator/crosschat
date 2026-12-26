@@ -107,6 +107,23 @@ func TestFactsOfEachEngine(t *testing.T) {
 	}
 }
 
+// A session with no message says nothing of its turn.
+func TestFactsOfAnOpenCodeSessionWithNoMessage(t *testing.T) {
+	home := opencodeStore(t, 1)
+	db, err := sql.Open("sqlite", filepath.Join(home, "opencode.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("DELETE FROM message"); err != nil {
+		t.Fatal(err)
+	}
+	f, err := FactsOf(registry.Chat{Engine: "opencode", SessionID: "ses_demo1", Home: home})
+	if err != nil || f.Turn != TurnUnknown {
+		t.Fatalf("FactsOf = %+v, %v; want no turn", f, err)
+	}
+}
+
 // A turn its person stopped ends in an answer that says so.
 func TestAnInterruptedTurnIsTheNewestEntry(t *testing.T) {
 	for engine, line := range map[string]string{
@@ -132,7 +149,7 @@ func TestTailLinesDropsTheLineItsWindowCuts(t *testing.T) {
 	for _, row := range []struct {
 		limit int64
 		want  string
-	}{{100, "one|two|three"}, {13, "one|two|three"}, {12, "two|three"}, {5, ""}, {6, "three"}} {
+	}{{100, "one|two|three"}, {13, "one|two|three"}, {12, "two|three"}, {5, "three"}, {6, "three"}, {4, ""}} {
 		lines, err := TailLines(path, row.limit)
 		got := make([]string, len(lines))
 		for i, l := range lines {

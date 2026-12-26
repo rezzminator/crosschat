@@ -219,3 +219,27 @@ func TestASenderIsToldThatTheMessageWaits(t *testing.T) {
 	}
 	expect(t, "ask", res.Data.(askData).Error, restart)
 }
+
+// A turn that starts while the input is looked at is never typed into.
+func TestWorkJoinTypesNothingIntoATurnThatJustBegan(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx := context.Background()
+	defer func(p, w, a time.Duration) { joinPoll, loadWait, joinAfter = p, w, a }(joinPoll, loadWait, joinAfter)
+	joinPoll, loadWait, joinAfter = 5*time.Millisecond, 50*time.Millisecond, 0
+	term := &fakeTerminal{screen: emptyInput}
+	withFakes(t, term)
+	c := strangers(t, reg)["claude"]
+	at := time.Now().UnixMilli()
+	term.seen = func() {
+		if _, err := reg.Record(ctx, registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: c.SessionID, State: registry.StateBusy}); err != nil {
+			t.Error(err)
+		}
+		if _, err := reg.Set(ctx, c.ChatID, registry.Patch{KillAt: &at}); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := WorkJoin(ctx, reg, c.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "terminal calls", term.took(), []string{"capture fake:7 60"})
+}

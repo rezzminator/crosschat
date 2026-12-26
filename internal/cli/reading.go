@@ -217,12 +217,18 @@ func runFind(ctx context.Context, e env, c command) int {
 			fmt.Fprintln(e.stderr, "crosschat: the registry could not be read, only the default homes are searched:", err)
 		}
 		failed := err != nil
-		for _, home := range c.multi["also-home"] {
+		// One folder written two ways is searched once.
+		claude := append(homes["claude"], c.multi["also-home"]...)
+		homes["claude"] = nil
+		for _, home := range claude {
 			if home = filepath.Clean(home); !slices.Contains(homes["claude"], home) {
 				homes["claude"] = append(homes["claude"], home)
 			}
 		}
 		found := findResult{Hits: []findHit{}, Unread: []findUnread{}}
+		if failed {
+			found.Unread = append(found.Unread, findUnread{"", "registry", err.Error()})
+		}
 		for _, name := range transcript.Engines {
 			reader, err := transcript.For(name)
 			if err != nil {

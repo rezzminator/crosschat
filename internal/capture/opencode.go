@@ -50,7 +50,7 @@ func opencodeLine(line []byte, host proc.Process) (registry.Event, bool, error) 
 		e.Kind, e.Answer = registry.Stop, in.Answer
 	case "title":
 		e.Kind = registry.Refresh
-		if e.Name, e.NameSource = engine.OpenCodeTitle(in.Title); in.Renamed && e.Name != "" {
+		if e.Name, e.NameSource = engine.OpenCodeTitle(in.Title); in.Renamed && e.NameSource == "engine" {
 			e.NameSource = "user"
 		}
 	case "waiting":

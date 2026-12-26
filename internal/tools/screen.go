@@ -44,17 +44,17 @@ func screenOf(ctx context.Context, reg *registry.Registry, tool, chat string, ta
 	if err != nil {
 		return Result{}, err
 	}
-	return onScreen(ctx, reg, c, text, "screen", text)
-}
-
-// onScreen is the result of an act on c's terminal: which chat, at which
-// address, on which terminal, and what key holds.
-func onScreen(ctx context.Context, reg *registry.Registry, c registry.Chat, text, key string, value any) (Result, error) {
 	addr, err := address.Of(ctx, reg, c)
 	if err != nil {
 		return Result{}, err
 	}
-	return Result{Text: text, Data: map[string]any{"chat_id": c.ChatID, "address": addr, "terminal": c.Terminal, key: value}}, nil
+	return onScreen(c, addr, text, "screen", text), nil
+}
+
+// onScreen is the result of an act on c's terminal: which chat, at which
+// address, on which terminal, and what key holds.
+func onScreen(c registry.Chat, addr, text, key string, value any) Result {
+	return Result{Text: text, Data: map[string]any{"chat_id": c.ChatID, "address": addr, "terminal": c.Terminal, key: value}}
 }
 
 // keys is `keys`: key names or literal text typed into the chat's terminal.
@@ -83,13 +83,22 @@ func keys(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args js
 	if err != nil {
 		return Result{}, err
 	}
+	// Read before the keys go: a failure after them would invite a second send.
+	addr, err := address.Of(ctx, reg, c)
+	if err != nil {
+		return Result{}, err
+	}
 	if err := b.Keys(ctx, ref, a.Keys, a.Literal, time.Duration(a.Delay)*time.Millisecond); err != nil {
 		return Result{}, err
 	}
 	if a.Capture {
-		return screenOf(ctx, reg, "keys", c.ChatID, terminal.Visible)
+		text, err := b.Capture(ctx, ref, terminal.Visible)
+		if err != nil {
+			return Result{}, fmt.Errorf("keys: sent %d key(s) to %s, but its screen could not be read; do not send them again: %w", len(a.Keys), c.ChatID, err)
+		}
+		return onScreen(c, addr, text, "screen", text), nil
 	}
-	return onScreen(ctx, reg, c, fmt.Sprintf("sent %d key(s) to %s", len(a.Keys), c.ChatID), "keys", len(a.Keys))
+	return onScreen(c, addr, fmt.Sprintf("sent %d key(s) to %s", len(a.Keys), c.ChatID), "keys", len(a.Keys)), nil
 }
 
 // space is `space`: the chat's window placed in a named space ("" the

@@ -129,9 +129,9 @@ started=()
 
 type_in() { # engine text
   ready "$1" 60 || return 1
-  tmux -L "${sock[$1]}" send-keys -t chat -l "$2"
-  sleep 1
-  tmux -L "${sock[$1]}" send-keys -t chat Enter
+  tmux -L "${sock[$1]}" send-keys -t chat -l "$2" && sleep 1 && tmux -L "${sock[$1]}" send-keys -t chat Enter && return 0
+  fail "$1: tmux could not type into its pane"
+  return 1
 }
 
 start_claude() { start_bare_claude "$repo/plugins/crosschat"; }
@@ -197,7 +197,7 @@ start_codex() { # [resume THREAD]
   cat >"$d/launch.sh" <<EOF
 #!/bin/bash
 cd ${ws[codex]} || exit 1
-exec env -i HOME=$HOME PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin USER=$USER TERM=xterm-256color LANG=en_US.UTF-8 \\
+exec env -i HOME=$HOME PATH=$(dirname "$codex_bin"):/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin USER=$USER TERM=xterm-256color LANG=en_US.UTF-8 \\
   CODEX_HOME=$home CROSSCHAT_STATE=$state PLUGIN_LOG_DIR=$root/logs TMUX=\$TMUX TMUX_PANE=\$TMUX_PANE \\
   $codex_bin --disable memories --dangerously-bypass-hook-trust ${*}
 EOF
@@ -358,7 +358,9 @@ ready() {
 # say ENGINE CHAT TEXT: types a line into a chat crosschat started, once its own input is on screen.
 say() {
   ready "$1" 60 "$2" || return 1
-  cx keys --literal "$2" "$3" >/dev/null && sleep 1 && cx keys "$2" Enter >/dev/null
+  cx keys --literal "$2" "$3" >/dev/null && sleep 1 && cx keys "$2" Enter >/dev/null && return 0
+  fail "$1: crosschat keys could not type into $2"
+  return 1
 }
 # chat_of engine: the running chat recorded for this engine's workspace.
 chat_of() {

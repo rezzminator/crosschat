@@ -143,6 +143,12 @@ func (r *Registry) Record(ctx context.Context, e Event) (Chat, error) {
 		if err != nil {
 			return err
 		}
+		// An end read off a closed session's transcript is for a session nobody
+		// holds: one recorded meanwhile has its own word.
+		if e.Kind == End && e.Source == "stored" && !minted {
+			out = c
+			return nil
+		}
 		if err := takeOver(ctx, tx, &c, e, ms); err != nil {
 			return err
 		}

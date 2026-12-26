@@ -39,6 +39,9 @@ var (
 // errHerdrDown is a Herdr that is not running, or not installed.
 var errHerdrDown = errors.New("herdr is not running")
 
+// errNoRoot is a pane whose process Herdr does not name.
+var errNoRoot = errors.New("names no process")
+
 // herdrRefusal is Herdr's own answer that it did not do what was asked.
 type herdrRefusal struct{ Code, Message string }
 
@@ -217,18 +220,24 @@ func (h herdrClient) root(ctx context.Context, paneID string) (int, error) {
 		return 0, err
 	}
 	if out.Info.ShellPID <= 1 {
-		return 0, fmt.Errorf("herdr pane.process_info at %s: pane %s names no process", h.socket, paneID)
+		return 0, fmt.Errorf("herdr pane.process_info at %s: pane %s %w", h.socket, paneID, errNoRoot)
 	}
 	return out.Info.ShellPID, nil
 }
 
 // holding is the pane started with one of pids, a zero pane when none is. A
-// pane that closes meanwhile is passed over; any other failure ends the
-// search: "could not look" is never "not there".
+// pane that closes meanwhile is passed over; one that names no process is too,
+// its error returned only when no other pane holds them; any other failure
+// ends the search: "could not look" is never "not there".
 func (h herdrClient) holding(ctx context.Context, panes []herdrPane, pids map[int]bool) (herdrPane, error) {
+	var blind error
 	for _, p := range panes {
 		root, err := h.root(ctx, p.PaneID)
 		if refusedAs(err, "pane_not_found") {
+			continue
+		}
+		if errors.Is(err, errNoRoot) {
+			blind = err
 			continue
 		}
 		if err != nil {
@@ -238,5 +247,5 @@ func (h herdrClient) holding(ctx context.Context, panes []herdrPane, pids map[in
 			return p, nil
 		}
 	}
-	return herdrPane{}, nil
+	return herdrPane{}, blind
 }

@@ -40,6 +40,28 @@ func TestResolveAndOfRoundTrip(t *testing.T) {
 		}
 		chats[e.SessionID] = c
 	}
+	// An ended chat that was named what ls shows for a running unnamed one.
+	shown := chats["nameless"].DisplayName()
+	for _, e := range []registry.Event{
+		{Kind: registry.Start, Engine: "claude", SessionID: "was-shown", Name: shown, NameSource: "user"},
+		{Kind: registry.End, Engine: "claude", SessionID: "was-shown", Source: "exit"},
+	} {
+		c, err := reg.Record(ctx, e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chats[e.SessionID] = c
+	}
+	if c, err := Resolve(ctx, reg, shown); err != nil || c.ChatID != chats["nameless"].ChatID {
+		t.Errorf("Resolve(%q) = %s, %v; want the running chat ls shows by it, %s", shown, c.ChatID, err, chats["nameless"].ChatID)
+	}
+	ended := chats["was-shown"]
+	if addr, err := Of(ctx, reg, ended); err != nil || !strings.HasPrefix(addr, shown+"#") {
+		t.Errorf("Of(the ended %q) = %q, %v; want %s#hex", shown, addr, err, shown)
+	} else if c, err := Resolve(ctx, reg, addr); err != nil || c.ChatID != ended.ChatID {
+		t.Errorf("Resolve(%q) = %s, %v; want the ended chat %s", addr, c.ChatID, err, ended.ChatID)
+	}
+
 	solo := chats["solo-1"]
 
 	of := func(session string) string {

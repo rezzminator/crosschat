@@ -150,35 +150,61 @@ func TestCodexRefreshEndsABusyChatWhoseRolloutEndsInterrupted(t *testing.T) {
 }
 
 func TestCodexWakeTypesIntoThePaneAfterAnInterruptedTurn(t *testing.T) {
-	name := fmt.Sprintf("cc-codex-%d", os.Getpid())
-	t.Setenv("CROSSCHAT_TMUX_SOCKET", name)
-	t.Cleanup(func() { exec.Command("tmux", "-L", name, "kill-server").Run() })
-	tmux, err := terminal.Pick("tmux")
-	if err != nil {
-		t.Fatalf("tmux is required: %v", err)
+	for i, row := range []struct {
+		name, composer, typed string
+		err                   error
+	}{
+		{"empty input", "› ", "line one\n\nline -three\n", nil},
+		{"a person's draft", "› half a thought", "", ErrInputHeld},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			name := fmt.Sprintf("cc-codex-%d-%d", os.Getpid(), i)
+			t.Setenv("CROSSCHAT_TMUX_SOCKET", name)
+			t.Cleanup(func() { exec.Command("tmux", "-L", name, "kill-server").Run() })
+			tmux, err := terminal.Pick("tmux")
+			if err != nil {
+				t.Fatalf("tmux is required: %v", err)
+			}
+			dir := t.TempDir()
+			typed := filepath.Join(dir, "typed")
+			ref, err := tmux.Spawn(context.Background(), terminal.Command{Argv: []string{"sh", "-c", "printf '\\n%s\\n\\n' \"$1\"; exec cat > " + typed, "sh", row.composer}}, "chat", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rollout := filepath.Join(dir, "rollout.jsonl")
+			if err := os.WriteFile(rollout, []byte(`{"type":"event_msg","payload":{"type":"turn_aborted"}}`+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			chat := registry.Chat{ChatID: "c1", SessionID: "t1", Terminal: string(ref), TranscriptPath: rollout}
+			waitForScreen(t, tmux, ref, row.composer)
+			if err := (Codex{}).Wake(context.Background(), chat, "line one\n\nline -three"); !errors.Is(err, row.err) {
+				t.Fatalf("Wake = %v; want %v", err, row.err)
+			}
+			var got []byte
+			for deadline := time.Now().Add(5 * time.Second); row.err == nil && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+				if got, _ = os.ReadFile(typed); strings.HasSuffix(string(got), "-three\n") {
+					break
+				}
+			}
+			got, _ = os.ReadFile(typed)
+			if string(got) != row.typed {
+				t.Errorf("typed text in %s = %q; want %q", typed, got, row.typed)
+			}
+		})
 	}
-	dir := t.TempDir()
-	typed := filepath.Join(dir, "typed")
-	ref, err := tmux.Spawn(context.Background(), terminal.Command{Argv: []string{"sh", "-c", "cat > " + typed}}, "chat", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rollout := filepath.Join(dir, "rollout.jsonl")
-	if err := os.WriteFile(rollout, []byte(`{"type":"event_msg","payload":{"type":"turn_aborted"}}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	chat := registry.Chat{ChatID: "c1", SessionID: "t1", Terminal: string(ref), TranscriptPath: rollout}
-	if err := (Codex{}).Wake(context.Background(), chat, "line one\n\nline -three"); err != nil {
-		t.Fatalf("Wake = %v; want typed", err)
-	}
-	var got []byte
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
-		if got, _ = os.ReadFile(typed); strings.HasSuffix(string(got), "-three\n") {
-			break
+}
+
+// waitForScreen waits until the pane shows text.
+func waitForScreen(t *testing.T, b terminal.Backend, ref terminal.Ref, text string) {
+	t.Helper()
+	for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		screen, err := b.Capture(context.Background(), ref, 0)
+		if err == nil && strings.Contains(screen, strings.TrimSpace(text)) {
+			return
 		}
-	}
-	if want := "line one\n\nline -three\n"; string(got) != want {
-		t.Errorf("typed text in %s = %q; want %q", typed, got, want)
+		if time.Now().After(deadline) {
+			t.Fatalf("the pane never showed %q: %q, %v", text, screen, err)
+		}
 	}
 }
 

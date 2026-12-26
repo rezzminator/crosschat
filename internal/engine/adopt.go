@@ -239,6 +239,7 @@ func (c Codex) Adopt(p Running) (Found, error) {
 		return Found{}, ErrNotAChat
 	}
 	home := homeIn(p.Env, "CODEX_HOME", ".codex")
+	dir := codexFolder(line, p.Dir)
 	thread, path, err := codexHeld(p.PID)
 	if err != nil {
 		return Found{}, err
@@ -251,13 +252,15 @@ func (c Codex) Adopt(p Running) (Found, error) {
 		if err != nil {
 			return Found{}, err
 		}
-		dir := firstOf(line.taken["-C"], line.taken["--cd"], p.Dir)
 		ids, err := transcript.CodexThreads(home, dir, began.Add(-startSlack))
 		if err != nil {
 			return Found{}, err
 		}
 		if len(ids) != 1 {
 			return Found{}, fmt.Errorf("%w: %d threads began in %s since it started", ErrNoSession, len(ids), dir)
+		}
+		if err := c.alone(p.PID, dir, home); err != nil {
+			return Found{}, err
 		}
 		thread = ids[0]
 	}
@@ -272,16 +275,85 @@ func (c Codex) Adopt(p Running) (Found, error) {
 	var own []string
 	for i := 0; i < len(line.own); i++ {
 		// the effort lives in the chat's own column, which codexTuning passes
-		if a := line.own[i]; (a == "-c" || a == "--config") && i+1 < len(line.own) {
-			if v, ok := strings.CutPrefix(line.own[i+1], "model_reasoning_effort="); ok {
-				e.Effort = strings.Trim(v, `"`)
-				i++
-				continue
-			}
+		flag, pair, words := line.own[i], "", 0
+		switch {
+		case (flag == "-c" || flag == "--config") && i+1 < len(line.own):
+			pair, words = line.own[i+1], 1
+		case strings.HasPrefix(flag, "--config="):
+			pair = strings.TrimPrefix(flag, "--config=")
+		case strings.HasPrefix(flag, "-c"):
+			pair = strings.TrimPrefix(flag[2:], "=")
+		}
+		if v, ok := strings.CutPrefix(pair, "model_reasoning_effort="); ok {
+			e.Effort = strings.Trim(v, `"`)
+			i += words
+			continue
 		}
 		own = append(own, line.own[i])
 	}
-	return Found{e, launch.Spec{Args: own, Dir: p.Dir, Env: launchEnv(p.Env, []string{"CODEX_", "OPENAI_"}, []string{"CODEX_THREAD_ID"})}}, nil
+	return Found{e, launch.Spec{Args: own, Dir: dir, Env: launchEnv(p.Env, []string{"CODEX_", "OPENAI_"}, []string{"CODEX_THREAD_ID"})}}, nil
+}
+
+// codexFolder is the folder a codex started in cwd works in: its -C, else cwd.
+func codexFolder(line commandLine, cwd string) string {
+	return in(cwd, firstOf(line.taken["-C"], line.taken["--cd"]))
+}
+
+// in is path as a process working in cwd reads it; cwd for no path.
+func in(cwd, path string) string {
+	switch {
+	case path == "":
+		return cwd
+	case filepath.IsAbs(path):
+		return path
+	}
+	return filepath.Join(cwd, path)
+}
+
+// alone is nil when no other screen of home could hold the thread folder dir
+// shows: one that neither holds a rollout nor resumes a thread by id.
+func (c Codex) alone(self int, dir, home string) error {
+	return alone(self, dir, c.Candidate, func(p Running) (bool, error) {
+		line := readArgs(p.Args[1:], codexFlags)
+		verb := ""
+		if len(line.words) > 0 {
+			verb = line.words[0]
+		}
+		if slices.Contains(codexCommands, verb) || homeIn(p.Env, "CODEX_HOME", ".codex") != home || codexFolder(line, p.Dir) != dir {
+			return false, nil
+		}
+		thread, _, err := codexHeld(p.PID)
+		return thread == "" && (verb != "resume" || c.Resumed(p.Process) == ""), err
+	})
+}
+
+// alone is nil when rival accepts no other live process candidate takes: a
+// store names no process, so two screens of a folder leave its newest session
+// anyone's. A process that cannot be read leaves it unknown too.
+func alone(self int, dir string, candidate func([]string) bool, rival func(Running) (bool, error)) error {
+	procs, err := proc.List()
+	if err != nil {
+		return err
+	}
+	for _, q := range procs {
+		if q.PID == self || !candidate(q.Args) {
+			continue
+		}
+		other := Running{Process: q}
+		var could bool
+		if other.Env, err = proc.Env(q.PID); err == nil {
+			if other.Dir, err = proc.Dir(q.PID); err == nil {
+				could, err = rival(other)
+			}
+		}
+		if err != nil && proc.Alive(q.PID, q.Start) {
+			return fmt.Errorf("%w: another screen, process %d, cannot be read: %w", ErrNoSession, q.PID, err)
+		}
+		if err == nil && could {
+			return fmt.Errorf("%w: process %d runs in %s too", ErrNoSession, q.PID, dir)
+		}
+	}
+	return nil
 }
 
 // codexHeld is the person's thread whose rollout pid holds open, the one
@@ -334,21 +406,13 @@ func (OpenCode) Candidate(args []string) bool {
 // Adopt names the session an OpenCode screen was opened on, else the one of
 // its folder used last since it started: the store does not say which session
 // a screen shows.
-func (OpenCode) Adopt(p Running) (Found, error) {
+func (o OpenCode) Adopt(p Running) (Found, error) {
 	line := readArgs(p.Args[1:], openCodeFlags)
-	dir := p.Dir
-	if len(line.words) > 0 {
-		if slices.Contains(openCodeCommands, line.words[0]) {
-			return Found{}, ErrNotAChat
-		}
-		if dir = line.words[0]; !filepath.IsAbs(dir) {
-			dir = filepath.Join(p.Dir, dir)
-		}
+	dir, chat := openCodeFolder(line, p.Dir)
+	if !chat {
+		return Found{}, ErrNotAChat
 	}
-	home := p.Env["OPENCODE_CONFIG_DIR"]
-	if home == "" {
-		home = filepath.Join(homeIn(p.Env, "XDG_CONFIG_HOME", ".config"), "opencode")
-	}
+	home := openCodeHome(p.Env)
 	began, err := proc.StartedAt(p.Start)
 	if err != nil {
 		return Found{}, err
@@ -360,9 +424,35 @@ func (OpenCode) Adopt(p Running) (Found, error) {
 	if err != nil {
 		return Found{}, err
 	}
+	if firstOf(line.taken["-s"], line.taken["--session"]) == "" {
+		err := alone(p.PID, dir, o.Candidate, func(q Running) (bool, error) {
+			other := readArgs(q.Args[1:], openCodeFlags)
+			folder, chat := openCodeFolder(other, q.Dir)
+			return chat && folder == dir && openCodeHome(q.Env) == home && firstOf(other.taken["-s"], other.taken["--session"]) == "", nil
+		})
+		if err != nil {
+			return Found{}, err
+		}
+	}
 	e := registry.Event{Engine: "opencode", SessionID: s.ID, Home: home, Directory: s.Directory, Model: firstOf(line.taken["-m"], line.taken["--model"])}
 	e.Name, e.NameSource = OpenCodeTitle(s.Title)
 	return Found{e, launch.Spec{Args: line.own, Dir: dir, Env: launchEnv(p.Env, []string{"OPENCODE_"}, nil)}}, nil
+}
+
+// openCodeFolder is the folder an OpenCode screen started in cwd works in: its
+// project argument, else cwd. false for a subcommand, which opens no chat.
+func openCodeFolder(line commandLine, cwd string) (string, bool) {
+	if len(line.words) == 0 {
+		return cwd, true
+	}
+	return in(cwd, line.words[0]), !slices.Contains(openCodeCommands, line.words[0])
+}
+
+func openCodeHome(env map[string]string) string {
+	if home := env["OPENCODE_CONFIG_DIR"]; home != "" {
+		return home
+	}
+	return filepath.Join(homeIn(env, "XDG_CONFIG_HOME", ".config"), "opencode")
 }
 
 // openCodePlaceholder opens the title OpenCode gives a session until it names it.

@@ -13,7 +13,7 @@
 
 > **Status: not yet released.** Version 0.1.0 is in development. No release, tag or published binary exists, so the install commands below do not work yet.
 
-crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer or window manager is needed, and no message is typed into a window; only an engine's own command (a message such as `/compact`) is, into the chat's tmux or Herdr pane, once its input is empty.
+crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer or window manager is needed, and no message is typed into a window; only an engine's own command (a message such as `/compact`) is, into the chat's tmux or Herdr pane, once its input is empty, and a message to a Codex chat whose last turn was interrupted.
 
 There is no daemon, no listening port and no network use. Every crosschat process is a child of an engine process and exits with it.
 
@@ -23,7 +23,7 @@ The same 15 tools reach the model in every engine, and the `crosschat` command l
 
 | Tool | What it does |
 |---|---|
-| `ls` | Lists running chats: address, engine, name, state, folder, last activity. `all` adds ended chats. |
+| `ls` | Lists running chats: address, engine, name, state, folder, last activity. `all` adds ended chats, `killed` the killed ones: the newest 100 of each, saying how many older ones are left out, unless `uncapped`. |
 | `status` | Shows one chat in full: ids, model, state, prompt count, last prompt, last answer time. |
 | `last` | Returns the last answer of a chat. |
 | `call` | Sends a message to another chat. With `wait`, returns its answer. |

@@ -368,7 +368,7 @@ export const CrosschatPlugin = async ({ client }) => {
           if (!info?.id) break;
           if (info.parentID) children.add(info.id);
           else {
-            titles.set(info.id, info.title);
+            titles.set(info.id, typeof info.title === "string" ? info.title : PLACEHOLDER_TITLE);
             unprompted.add(info.id);
             send(bound({ op: "start", session: info.id, directory: info.directory, title: info.title }));
           }

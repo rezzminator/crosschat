@@ -188,6 +188,14 @@ func load(ctx context.Context, reg *registry.Registry, chatID string) (string, e
 				return "its terminal: " + err.Error(), nil
 			}
 			if free {
+				// A turn may have begun during the look at its input.
+				now, err := reg.Get(ctx, chatID)
+				if err != nil {
+					return "", err
+				}
+				if now.State != registry.StateIdle || now.KillAt != 0 {
+					continue
+				}
 				if err := b.Prompt(ctx, ref, loadCommand); err != nil && !errors.Is(err, terminal.ErrUnconfirmed) {
 					return "its terminal: " + err.Error(), nil
 				}

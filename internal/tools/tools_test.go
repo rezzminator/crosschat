@@ -119,6 +119,47 @@ func TestLsListsRunningChatsAndFilters(t *testing.T) {
 	}
 }
 
+// A capped listing says how many ended chats it left out; uncapped leaves none out, and the filters are
+// applied before the cap.
+func TestLsSaysHowManyEndedChatsItLeftOut(t *testing.T) {
+	ctx := context.Background()
+	reg, _ := fleet(t) // gamma is one ended chat already, the oldest
+	ended := 1
+	for _, tc := range []struct {
+		ended   int
+		args    string
+		rows    int
+		leftOut any
+	}{
+		{100, `{"all":true}`, 102, nil},
+		{101, `{"all":true}`, 102, 1},
+		{102, `{"all":true}`, 102, 2},
+		{102, `{"all":true,"uncapped":true}`, 104, nil},
+		{102, `{"all":true,"engine":"opencode"}`, 1, nil},
+	} {
+		for ; ended < tc.ended; ended++ {
+			id := fmt.Sprintf("s-old-%d", ended)
+			for _, kind := range []registry.Kind{registry.Start, registry.End} {
+				if _, err := reg.Record(ctx, registry.Event{Kind: kind, Engine: "claude", SessionID: id, Source: "exit", At: t0.Add(2*time.Hour + time.Duration(ended)*time.Second)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		got, err := run(t, reg, nil, "ls", tc.args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data := got.Data.(map[string]any)
+		if rows := len(data["chats"].([]lsRow)); rows != tc.rows || data["left_out"] != tc.leftOut {
+			t.Errorf("ls %s with %d ended: %d rows, left out %v; want %d, %v", tc.args, tc.ended, rows, data["left_out"], tc.rows, tc.leftOut)
+		}
+		line := fmt.Sprintf("\n%v older ended chats are left out; --uncapped lists them", tc.leftOut)
+		if tc.leftOut != nil && !strings.HasSuffix(got.Text, line) {
+			t.Errorf("ls %s text ends %q; want %q", tc.args, got.Text[max(0, len(got.Text)-80):], line)
+		}
+	}
+}
+
 // A chat killed, or ended and then killed, leaves ls and stays reachable;
 // unkill lists it again, and so does the chat itself once it runs.
 func TestKillHidesTheChatFromLs(t *testing.T) {

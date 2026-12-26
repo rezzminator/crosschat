@@ -749,6 +749,7 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 			}
 		}
 	}
+	before := c
 	if c, err = reg.Set(ctx, c.ChatID, p); err != nil {
 		return Result{}, err
 	}
@@ -764,12 +765,16 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	}
 	if c.Hosting == registry.HostingHeadless || !c.Running() {
 		unmoved := ""
+		var replaceErr error
 		if a.New {
-			if unmoved, err = replaced(ctx, reg, c, target.ChatID, a.Hide); err != nil {
-				return Result{}, err
-			}
+			unmoved, replaceErr = replaced(ctx, reg, c, target.ChatID, a.Hide)
 		}
-		if err := postChain(ctx, reg, target, caller, "", 0, a.Then); err != nil {
+		// The then messages are queued whatever replacing the old chat said.
+		postErr := postChain(ctx, reg, target, caller, "", 0, a.Then)
+		if a.New && replaceErr == nil && postErr != nil {
+			return Result{}, fmt.Errorf("reload: chat %s was reloaded as %s, but %w", c.ChatID, target.ChatID, postErr)
+		}
+		if err := errors.Join(replaceErr, postErr); err != nil {
 			return Result{}, err
 		}
 		res, err := launchResult(ctx, reg, target, "reloaded", launchData{})
@@ -792,7 +797,14 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		w = append(w, "--then", t)
 	}
 	if err := startWorker(ctx, "reload", w...); err != nil {
-		return Result{}, err
+		// No restart happens: the record goes back to what the running process was started with.
+		back := context.WithoutCancel(ctx)
+		_, restoreErr := reg.Set(back, before.ChatID, registry.Patch{Launch: &before.Launch, Model: &before.Model, Effort: &before.Effort, Directory: &before.Directory})
+		var endErr error
+		if a.New {
+			_, endErr = reg.Record(back, registry.Event{Kind: registry.End, Engine: target.Engine, SessionID: target.SessionID, Source: "failed"})
+		}
+		return Result{}, errors.Join(err, restoreErr, endErr)
 	}
 	res, err := launchResult(ctx, reg, target, "reloading", launchData{})
 	if err == nil && !a.Force {

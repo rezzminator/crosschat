@@ -37,6 +37,7 @@ type fakeHerdr struct {
 	answer map[string]string
 	// slow holds back the server's answer to a method.
 	slow map[string]time.Duration
+	bare bool // pane.move answers no terminal id
 }
 
 type fakePane struct {
@@ -176,6 +177,9 @@ func (f *fakeHerdr) act(method string, in map[string]any) (map[string]any, strin
 			p.WorkspaceID, p.TabID, p.label = to["workspace_id"].(string), f.id("t"), to["label"].(string)
 		}
 		p.PaneID = f.id("p") // the real one changes it too
+		if f.bare {
+			return map[string]any{"move_result": map[string]any{"pane": herdrPane{PaneID: p.PaneID}}}, ""
+		}
 		return map[string]any{"move_result": map[string]any{"pane": p}}, ""
 	case "workspace.list":
 		return map[string]any{"workspaces": f.spaces}, ""
@@ -544,6 +548,13 @@ func TestHerdrRespawnKeepsThePlaceAndNeverRunsBoth(t *testing.T) {
 		t.Errorf("Respawn of %s = %s with %d panes; want one new terminal in its place", ref, next, len(f.panes))
 	}
 
+	f.bare = true
+	if next, err = f.backend(next, f.owner(next)).Respawn(ctx, next, Command{Argv: []string{"sleep", "60"}}); err != nil || f.find(next) == nil {
+		t.Fatalf("Respawn when the move names no terminal = %q, %v; want a ref that finds its pane", next, err)
+	}
+	f.bare = false
+	f.took()
+
 	// A command naming a folder starts there, as a reload into another directory does.
 	cmd.Dir = t.TempDir()
 	if next, err = f.backend(next, f.owner(next)).Respawn(ctx, next, cmd); err != nil {
@@ -614,6 +625,18 @@ func TestHerdrActsOnlyOnThePaneItsOwnerRunsIn(t *testing.T) {
 	if err := f.backend(other, proc.Process{}).Keys(ctx, other, []string{"x"}, true, 0); !errors.Is(err, ErrNoTerminal) {
 		t.Errorf("Keys on a terminal that is gone = %v; want ErrNoTerminal", err)
 	}
+	// One pane that names no process does not hide the chat's own, further on.
+	f.mu.Lock()
+	f.panes = slices.Insert(f.panes, 0, &fakePane{herdrPane: herdrPane{PaneID: "p-blind", TerminalID: "term_blind"}})
+	f.mu.Unlock()
+	if err := f.backend(ref, owner).Keys(ctx, ref, []string{"x"}, true, 0); err != nil {
+		t.Errorf("Keys past a pane with no process: %v", err)
+	}
+	f.mu.Lock()
+	f.panes = f.panes[1:]
+	f.mu.Unlock()
+	f.took()
+
 	// A pane whose process Herdr does not name proves nothing.
 	f.set("pane.process_info", `{"result":{"process_info":{}}}`)
 	if alive, err := f.backend(ref, owner).Alive(ctx, ref); alive || err == nil || errors.Is(err, ErrNoTerminal) {

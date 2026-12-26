@@ -69,7 +69,7 @@ func Stored(ctx context.Context, reg *registry.Registry, session string) (regist
 			e, err := stored(name, home, session)
 			if err == nil {
 				c, err := reg.Record(ctx, e)
-				if err == nil && home != engine.Home(name) {
+				if err == nil && home != engine.Home(name) && !c.Running() {
 					c, err = pinHome(ctx, reg, c)
 				}
 				return c, err == nil, err

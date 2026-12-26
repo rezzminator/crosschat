@@ -50,14 +50,19 @@ func TailLines(path string, limit int64) ([][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	offset := max(info.Size()-limit, 0)
+	// A cut window starts one byte early: that byte tells whether its first line is whole.
+	cut := info.Size() > limit
+	var offset int64
+	if cut {
+		offset = info.Size() - limit - 1
+	}
 	tail, err := io.ReadAll(io.NewSectionReader(f, offset, info.Size()-offset))
 	if err != nil {
 		return nil, err
 	}
 	lines := bytes.Split(tail, []byte("\n"))
-	if offset > 0 {
-		lines = lines[1:] // the first line is cut by the window
+	if cut {
+		lines = lines[1:] // cut by the window, or empty when the window starts a line
 	}
 	return lines, nil
 }
@@ -249,7 +254,7 @@ func (opencodeReader) Facts(c registry.Chat) (Facts, error) {
 	if err != nil {
 		return Facts{}, err
 	}
-	f := Facts{Turn: TurnEnded}
+	var f Facts
 	for _, m := range msgs {
 		if entries := m.entries(s.lay.version); len(entries) > 0 {
 			f.Newest = entries[len(entries)-1]

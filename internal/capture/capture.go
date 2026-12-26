@@ -137,6 +137,8 @@ func drain(ctx context.Context, reg *registry.Registry, chat registry.Chat, in H
 		return fmt.Errorf("hook drain of chat %s: %w", chat.ChatID, err)
 	}
 	if _, err := stdout.Write(append(out, '\n')); err != nil {
+		// Never shown: a cut output is no JSON the engine reads.
+		err = errors.Join(err, reg.Undeliver(context.WithoutCancel(ctx), "hook drain: "+err.Error(), ids...))
 		return fmt.Errorf("hook drain of chat %s: write the hook output of messages %v: %w", chat.ChatID, ids, err)
 	}
 	return nil

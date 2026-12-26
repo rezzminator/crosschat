@@ -327,25 +327,22 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 	}
 	t := string(ref)
 	_, setErr := reg.Set(context.WithoutCancel(ctx), target.ChatID, registry.Patch{Terminal: &t, HostGone: c.HostPID})
+	// The process restarted: what fails from here on is reported, and the then messages are still queued.
 	if newID != "" { // the old process is gone whatever the record of the new pane said
-		if _, err := replaced(context.WithoutCancel(ctx), reg, c, newID, hide); err != nil { // unmoved schedules are logged there
-			return errors.Join(setErr, err)
-		}
-	}
-	if setErr != nil {
-		return setErr
+		_, err := replaced(context.WithoutCancel(ctx), reg, c, newID, hide) // unmoved schedules are logged there
+		setErr = errors.Join(setErr, err)
 	}
 	var after int64
 	if prompt != "" && len(then) > 1 { // the next one follows the turn of a prompt already given
 		if after, err = reg.Post(ctx, registry.Mail{To: target, Body: prompt, FromLabel: "reload"}); err != nil {
-			return err
+			return errors.Join(setErr, err)
 		}
 		if err := reg.Delivered(ctx, after); err != nil {
-			return err
+			return errors.Join(setErr, err)
 		}
 	}
 	if prompt != "" {
 		then = then[1:]
 	}
-	return postChain(ctx, reg, target, nil, "reload", after, then)
+	return errors.Join(setErr, postChain(ctx, reg, target, nil, "reload", after, then))
 }

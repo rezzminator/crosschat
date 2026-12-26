@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -34,6 +35,7 @@ type fakeTerminal struct {
 	screen  string              // what Capture shows, "" a line naming the pane
 	typed   func()              // runs when a prompt is typed
 	looked  func()              // runs when Alive is asked
+	seen    func()              // runs when the screen is captured
 	spawned func(chatID string) // runs in the new pane's stead
 	blank   int                 // so many captures show no input before screen does
 	noLook  error               // Capture fails with it
@@ -87,6 +89,9 @@ func (f *fakeTerminal) Respawn(_ context.Context, ref terminal.Ref, cmd terminal
 }
 func (f *fakeTerminal) Capture(_ context.Context, ref terminal.Ref, tail int) (string, error) {
 	f.log("capture %s %d", ref, tail)
+	if f.seen != nil {
+		f.seen()
+	}
 	if f.noLook != nil {
 		return "", f.noLook
 	}
@@ -264,7 +269,7 @@ func TestPaneChatStartsShowsTakesKeysAndStops(t *testing.T) {
 	expect(t, "end row", []string{w2.State, w2.EndReason}, []string{"ended", "ended"})
 	expect(t, "end calls", term.took(), []string{"close fake:2"})
 
-	// A window nobody can tell to be the chat's stays open; the chat still ends.
+	// A window nobody can tell to be the chat's stays open; the chat still ends, and end says so.
 	if _, err := run(t, reg, nil, "new", `{"name":"w3","directory":"`+dir+`","bin":"/opt/claude"}`); err != nil {
 		t.Fatal(err)
 	}
@@ -272,7 +277,8 @@ func TestPaneChatStartsShowsTakesKeysAndStops(t *testing.T) {
 	term.panes, term.unsure = 2, errors.New("no answer")
 	res, err = run(t, reg, nil, "end", `{"chat":"w3"}`)
 	term.unsure = nil
-	expect(t, "end with a silent terminal", fmt.Sprint(res.Text, err), `ended "w3" (`+byName(t, reg, "w3").ChatID+`)<nil>`)
+	w3 := byName(t, reg, "w3")
+	expect(t, "end with a silent terminal", errText(err), "stopped chat "+w3.ChatID+", but its terminal fake:3 could not be checked and is left open: no answer")
 	expect(t, "calls with a silent terminal", term.took(), []string(nil))
 
 	// open in place: the command for this terminal, though a backend could give it a window.
@@ -609,7 +615,7 @@ func TestNewWaitsForTheFirstAnswer(t *testing.T) {
 		{"still working", []registry.Event{{Kind: registry.Start}, {Kind: registry.Prompt, Prompt: "hi"}}, "", "", "", "timeout", ErrAskTimeout},
 		{"held before its session begins", nil, "", "", "", "undelivered", ErrAskUndelivered},
 		{"held by a dialog", nil, "› old\n──────\n Do you trust the contents of this directory?\n\n› 1. Yes, continue\n  2. No, quit\n", "Do you trust the contents of this directory?\n› 1. Yes, continue\n2. No, quit", "", "undelivered", ErrAskUndelivered},
-		{"ended", []registry.Event{{Kind: registry.Start}, {Kind: registry.End, Source: "exit"}}, "", "", "", "timeout", ErrNotRunning},
+		{"ended", []registry.Event{{Kind: registry.Start}, {Kind: registry.End, Source: "exit"}}, "", "", "", "ended", ErrNotRunning},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			reg, _ := fleet(t)
@@ -1000,4 +1006,112 @@ func TestScreenResultsNameTheChatAndItsTerminal(t *testing.T) {
 		}
 		expect(t, row.tool+" "+row.args+" data", res.Data, row.want)
 	}
+}
+
+// A terminal that cannot say whether it holds the chat is left open, and the
+// stop says so; the chat stays listed, not hidden.
+func TestStopSaysWhichTerminalItCouldNotCheck(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx := context.Background()
+	term := &fakeTerminal{unsure: errors.New("no answer")}
+	withFakes(t, term)
+	c, err := reg.Mint(ctx, registry.Chat{Engine: "claude", Terminal: "fake:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = stopChat(ctx, reg, c, "killed", 100*time.Millisecond)
+	expect(t, "stopChat", errText(err), "stopped chat "+c.ChatID+", but its terminal fake:1 could not be checked and is left open: no answer")
+	if c, err = reg.Get(ctx, c.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "the chat", []any{c.State, c.EndReason, c.KilledAt}, []any{"ended", "ended", 0})
+	expect(t, "terminal calls", term.took(), []string(nil))
+}
+
+// A chat opened between a kill's look and its hide is killed as a running one.
+func TestKillOfAChatOpenedMeanwhileStopsIt(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx := context.Background()
+	term := &fakeTerminal{dead: true}
+	workers := withFakes(t, term)
+	c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "raced", Name: "raced", NameSource: "user", Terminal: "fake:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: "claude", SessionID: "raced", Source: "exit"}); err != nil {
+		t.Fatal(err)
+	}
+	term.looked = func() {
+		term.looked = nil
+		if _, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "raced", Source: "resume"}); err != nil {
+			t.Error(err)
+		}
+	}
+	res, err := run(t, reg, nil, "kill", `{"chat":"raced"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err = reg.Get(ctx, c.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "kill", []any{res.Data.(stopData).Outcome, c.State, c.KilledAt, c.KillAt > 0}, []any{"pending", "idle", 0, true})
+	expect(t, "workers", *workers, []string{"finish --chat " + c.ChatID})
+}
+
+// Keys that reached the terminal are reported as sent, whatever fails after.
+func TestKeysSaysTheyWereSentWhenTheScreenCannotBeRead(t *testing.T) {
+	reg, chats := fleet(t)
+	term := &fakeTerminal{noLook: errors.New("screen gone")}
+	withFakes(t, term)
+	at := "fake:1"
+	if _, err := reg.Set(context.Background(), chats["alpha"].ChatID, registry.Patch{Terminal: &at}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := run(t, reg, nil, "keys", `{"chat":"alpha","keys":["Enter"],"capture":true}`)
+	expect(t, "keys", errText(err), "keys: sent 1 key(s) to "+chats["alpha"].ChatID+", but its screen could not be read; do not send them again: screen gone")
+	expect(t, "terminal calls", term.took(), []string{"keys fake:1 [Enter] literal=false pause=0s", fmt.Sprintf("capture fake:1 %d", terminal.Visible)})
+}
+
+// A reload whose worker does not start leaves the chat's record as it was.
+func TestReloadThatStartsNoWorkerKeepsTheRecord(t *testing.T) {
+	reg, chats := fleet(t)
+	ctx := context.Background()
+	term := &fakeTerminal{screen: emptyInput}
+	withFakes(t, term)
+	startWorker = func(context.Context, string, ...string) error { return errors.New("no process") }
+	at, old := "fake:1", launch.Spec{Bin: "/old/claude"}.Encode()
+	before, err := reg.Set(ctx, chats["alpha"].ChatID, registry.Patch{Terminal: &at, Launch: &old})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = run(t, reg, nil, "reload", `{"chat":"alpha","bin":"/new/claude","model":"m2"}`)
+	expect(t, "reload", errText(err), "no process")
+	c, err := reg.Get(ctx, before.ChatID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "the record", []any{c.Launch, c.Model, c.Directory}, []any{old, "m1", "/work/one"})
+}
+
+// A then message that cannot be queued is reported with the chat that took the reloaded one's place.
+func TestReloadNewNamesTheSuccessorWhenAThenFails(t *testing.T) {
+	reg, chats := fleet(t)
+	ctx := context.Background()
+	withFakes(t, nil)
+	alpha := chats["alpha"]
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: "claude", SessionID: "s-alpha", Source: "exit"}); err != nil {
+		t.Fatal(err)
+	}
+	args, err := json.Marshal(map[string]any{"chat": alpha.ChatID, "new": true, "then": []string{"ok", strings.Repeat("x", registry.MaxBody+1)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = Run(ctx, reg, nil, "reload", args)
+	next := byName(t, reg, "alpha")
+	for _, c := range []registry.Chat{next} {
+		if c.ChatID == alpha.ChatID {
+			t.Fatalf("alpha still names the old chat")
+		}
+	}
+	expect(t, "reload", errText(err), fmt.Sprintf("reload: chat %s was reloaded as %s, but then message 2 of 2: message is %d bytes; the limit is %d", alpha.ChatID, next.ChatID, registry.MaxBody+1, registry.MaxBody))
 }

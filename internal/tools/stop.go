@@ -69,11 +69,18 @@ func requestKill(ctx context.Context, reg *registry.Registry, c registry.Chat, n
 	}
 	if !c.Running() {
 		at := time.Now().UnixMilli()
-		c, err := reg.Set(ctx, c.ChatID, registry.Patch{KilledAt: &at})
+		hidden, err := reg.Set(ctx, c.ChatID, registry.Patch{KilledAt: &at})
 		if err != nil {
 			return Result{}, err
 		}
-		return stopResult(ctx, reg, c, "hidden", "%q (%s) had ended; ls lists it no more, unkill brings it back")
+		if !hidden.Running() {
+			return stopResult(ctx, reg, hidden, "hidden", "%q (%s) had ended; ls lists it no more, unkill brings it back")
+		}
+		// Opened since the look above: it is killed as a running chat.
+		shown := int64(0)
+		if c, err = reg.Set(ctx, c.ChatID, registry.Patch{KilledAt: &shown}); err != nil {
+			return Result{}, err
+		}
 	}
 	if c.Hosting == registry.HostingHeadless && !runnerLive(c) {
 		c, err := stopChat(ctx, reg, c, "killed", killGrace)
@@ -175,13 +182,14 @@ func stopChat(ctx context.Context, reg *registry.Registry, c registry.Chat, reas
 	// shortcut: Origin "created" stands for "crosschat spawned its terminal";
 	// an outside chat crosschat later opened in a window keeps that window.
 	ours := false
+	var unproven error
 	if c.Origin == "created" && c.Hosting == registry.HostingPane && c.Terminal != "" {
 		b, ref, err := paneOf(c)
 		if err == nil {
 			ours, err = b.Alive(ctx, ref)
 		}
 		if err != nil {
-			ours = false
+			ours, unproven = false, err
 			jsonlog.Error("tools", "terminal left open: cannot tell whether it holds the chat", "chat", c.ChatID, "terminal", c.Terminal, "error", err.Error())
 		}
 	}
@@ -213,6 +221,14 @@ func stopChat(ctx context.Context, reg *registry.Registry, c registry.Chat, reas
 		if err := closePane(ctx, terminal.Ref(c.Terminal)); err != nil {
 			return c, fmt.Errorf("stop chat %s: close its terminal: %w", c.ChatID, err)
 		}
+	}
+	if unproven != nil {
+		// Recorded as ended, not killed: ls keeps listing the chat whose terminal stays open.
+		ended, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "ended"})
+		if err != nil {
+			return c, errors.Join(unproven, err)
+		}
+		return ended, fmt.Errorf("stopped chat %s, but its terminal %s could not be checked and is left open: %w", c.ChatID, c.Terminal, unproven)
 	}
 	return reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: reason})
 }

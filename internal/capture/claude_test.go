@@ -3,6 +3,7 @@ package capture
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -182,5 +183,37 @@ func TestHookEventsCarryTheProcessChatAndTerminal(t *testing.T) {
 	fromProcess(context.Background(), &e, func(string) string { return "" })
 	if e.ChatID != "" || e.Terminal != "" {
 		t.Errorf("no environment: chat %q terminal %q; want none", e.ChatID, e.Terminal)
+	}
+}
+
+type refusingWriter struct{}
+
+func (refusingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
+
+// Mail whose hook output could not be written was never shown.
+func TestHookLeavesMailPendingWhenItsOutputCannotBeWritten(t *testing.T) {
+	ctx := context.Background()
+	const sid = "3b15550b-698d-4a07-af1f-fc06ff5cfe6c"
+	claudeHome(t, 4242, `{"sessionId":"`+sid+`"}`)
+	ancestors := []proc.Process{{PID: 4242, Start: "b"}}
+	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: sid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := reg.Send(ctx, c, nil, "tester", "hi", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Hook(ctx, reg, "claude", bytes.NewReader(fixture(t, "stop.json")), refusingWriter{}, ancestors); err == nil {
+		t.Fatal("Hook = nil; want the write's error")
+	}
+	m, err := reg.Message(ctx, id)
+	if err != nil || m.DeliveredAt != 0 || m.ClaimedAt != 0 {
+		t.Fatalf("message %+v, %v; want pending", m, err)
 	}
 }

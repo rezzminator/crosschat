@@ -337,7 +337,8 @@ func (b herdrBackend) Respawn(ctx context.Context, ref Ref, cmd Command) (Ref, e
 	err = b.herdr.call(ctx, herdrAct, "pane.move", map[string]any{"pane_id": p.PaneID, "focus": false,
 		"destination": map[string]any{"type": "tab", "tab_id": old.TabID, "target_pane_id": old.PaneID, "split": "right"}}, &moved)
 	if err == nil {
-		p = moved.Result.Pane
+		// The move changes the pane's id alone: the terminal id lives with the process.
+		p.PaneID = moved.Result.Pane.PaneID
 		// The gate leaves at once when the command does not exist: the old process then stays.
 		if _, err = b.herdr.root(ctx, p.PaneID); err != nil {
 			err = fmt.Errorf("terminal: %s did not start, the chat was left as it was: %w", cmd.Argv[0], err)

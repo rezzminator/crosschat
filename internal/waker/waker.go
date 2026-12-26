@@ -122,9 +122,7 @@ func Pass(ctx context.Context, reg *registry.Registry, eng engine.Engine, host p
 		shared = s.SharedServer(host)
 	}
 	chats, err := served(ctx, reg, eng, host, shared)
-	if err != nil {
-		return errors.Join(errs, err)
-	}
+	errs = errors.Join(errs, err) // the chats that could be read are still served
 	errs = errors.Join(errs, performOps(ctx, reg, chats, perform))
 	here := ""
 	if refresh && len(chats) > 0 && !shared { // a shared server runs in no chat's pane
@@ -173,6 +171,7 @@ func served(ctx context.Context, reg *registry.Registry, eng engine.Engine, host
 		return nil, err
 	}
 	var out []registry.Chat
+	var errs error
 	for _, c := range running {
 		if c.Engine != eng.Name() || c.Home != engine.Home(eng.Name()) || c.Hosting != registry.HostingPane || c.Pending() {
 			continue
@@ -184,7 +183,8 @@ func served(ctx context.Context, reg *registry.Registry, eng engine.Engine, host
 				err = reg.Load(ctx, c.Engine, screen, self)
 			}
 			if err != nil {
-				return nil, err
+				errs = errors.Join(errs, err)
+				continue
 			}
 			if a.PID != 0 && a.PID != self.PID {
 				continue
@@ -192,7 +192,7 @@ func served(ctx context.Context, reg *registry.Registry, eng engine.Engine, host
 		}
 		out = append(out, c)
 	}
-	return out, nil
+	return out, errs
 }
 
 // performOps claims and performs every op of chats, finishing each with its
@@ -267,10 +267,6 @@ func interrupt(ctx context.Context, reg *registry.Registry, eng engine.Engine, c
 	return "still busy " + interruptWait.String() + " after the interrupt"
 }
 
-// errInputHeld is a chat whose input is not free: what is typed would join
-// the draft a person left there.
-var errInputHeld = errors.New("the chat's input holds a draft, or its screen shows no input; the command waits until it is free")
-
 // typeCommand types an engine's own command into c's input, as a person
 // would: no engine takes one through its message route.
 func typeCommand(ctx context.Context, eng engine.Engine, c registry.Chat, command string) error {
@@ -284,7 +280,7 @@ func typeCommand(ctx context.Context, eng engine.Engine, c registry.Chat, comman
 		return err
 	}
 	if !free {
-		return errInputHeld
+		return engine.ErrInputHeld
 	}
 	return backend.Prompt(ctx, ref, command)
 }
@@ -307,6 +303,10 @@ func deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 			break
 		}
 	}
+	// c was read before the claim, and an interrupt changes it.
+	if got, gerr := reg.Get(ctx, c.ChatID); gerr == nil {
+		c.State = got.State
+	}
 	text, err := envelope.Messages(ctx, reg, msgs)
 	sent := time.Now()
 	switch {
@@ -316,8 +316,13 @@ func deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 	default:
 		err = inject(ctx, c, text)
 	}
-	if errors.Is(err, errInputHeld) {
-		return reg.Defer(ctx, msgs[0].ID, err.Error())
+	if errors.Is(err, engine.ErrInputHeld) {
+		reason := err.Error()
+		err = nil
+		for _, m := range msgs {
+			err = errors.Join(err, reg.Defer(ctx, m.ID, m.ClaimedAt, reason))
+		}
+		return err
 	}
 	doubt := ""
 	if errors.Is(err, terminal.ErrUnconfirmed) {
