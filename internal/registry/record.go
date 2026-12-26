@@ -143,6 +143,9 @@ func (r *Registry) Record(ctx context.Context, e Event) (Chat, error) {
 		if err != nil {
 			return err
 		}
+		if err := takeOver(ctx, tx, &c, e, ms); err != nil {
+			return err
+		}
 		if c.SessionID != e.SessionID {
 			var held int
 			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM session WHERE engine = ? AND session_id = ?", e.Engine, e.SessionID).Scan(&held); err != nil {
@@ -215,7 +218,7 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return Chat{}, false, fmt.Errorf("read chat %s: %w", e.ChatID, err)
 		}
-		if err == nil && c.Pending() {
+		if err == nil && c.Pending() && c.EndReason != "replaced" { // a replaced one gave its place away (takeOver)
 			return c, false, nil
 		}
 	}
@@ -246,6 +249,42 @@ func findOrMint(ctx context.Context, tx *sql.Tx, e Event, ms int64) (Chat, bool,
 		return Chat{}, false, fmt.Errorf("mint chat session: %w", err)
 	}
 	return c, true, nil
+}
+
+// takeOver is rule 13: the process crosschat started for a pending chat took up a session chat c already has (its
+// engine was told to resume or continue it). c runs on in that place, under that launch; the pending chat, which
+// never had a session, ends hidden and its waiting mail goes to c.
+func takeOver(ctx context.Context, tx *sql.Tx, c *Chat, e Event, ms int64) error {
+	if e.ChatID == "" || e.ChatID == c.ChatID || e.Kind != Start && e.Kind != Prompt {
+		return nil
+	}
+	p, err := scanChat(tx.QueryRowContext(ctx, "SELECT "+chatColumns+" FROM chat WHERE chat_id = ? AND engine = ?", e.ChatID, e.Engine))
+	if errors.Is(err, sql.ErrNoRows) || err == nil && (!p.Pending() || !p.Running()) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read chat %s: %w", e.ChatID, err)
+	}
+	c.Hosting, c.Launch = p.Hosting, p.Launch
+	if p.Terminal != "" {
+		c.Terminal = p.Terminal
+	}
+	if p.Space != "" {
+		c.Space = p.Space
+	}
+	for _, q := range []struct {
+		query string
+		args  []any
+	}{
+		{"UPDATE chat SET hosting = ?, launch = ?, space = ? WHERE chat_id = ?", []any{c.Hosting, c.Launch, c.Space, c.ChatID}},
+		{"UPDATE chat SET state = 'ended', end_reason = 'replaced', ended_at = ?, killed_at = ?, updated_at = ? WHERE chat_id = ?", []any{ms, ms, ms, p.ChatID}},
+		{"UPDATE message SET to_chat = ? WHERE to_chat = ? AND delivered_at = 0", []any{c.ChatID, p.ChatID}},
+	} {
+		if _, err := tx.ExecContext(ctx, q.query, q.args...); err != nil {
+			return fmt.Errorf("record: chat %s takes the place of %s: %w", c.ChatID, p.ChatID, err)
+		}
+	}
+	return nil
 }
 
 // headlessEnds are the End reasons that close a headless chat: crosschat's own

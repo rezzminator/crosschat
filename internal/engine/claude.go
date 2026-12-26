@@ -304,7 +304,7 @@ func claudeSession(c registry.Chat) []string {
 func claudeArgv(s launch.Spec, own []string, c registry.Chat, text string) []string {
 	argv := append([]string{s.BinOr("claude")}, own...)
 	argv = append(argv, claudeTuning(c)...)
-	argv = append(argv, s.Args...)
+	argv = append(argv, s.EngineArgs()...)
 	if text != "" {
 		argv = append(argv, "--", text)
 	}
@@ -314,7 +314,30 @@ func claudeArgv(s launch.Spec, own []string, c registry.Chat, text string) []str
 // Interactive is `claude --session-id {chat id} [-n NAME]` for a pending chat,
 // else `claude --resume {session}`; the prompt opens a pending chat's first turn.
 func (Claude) Interactive(c registry.Chat, s launch.Spec, prompt string) (terminal.Command, error) {
-	return terminal.Command{Argv: claudeArgv(s, claudeSession(c), c, prompt)}, nil
+	own := claudeSession(c)
+	if c.Pending() && claudeNamesSession(s.First) {
+		own = own[2:] // without --session-id
+	}
+	return terminal.Command{Argv: claudeArgv(s, own, c, prompt)}, nil
+}
+
+// claudeNamesSession reports whether args pick the session themselves: a resume (its picker included), a
+// continue or an id of their own. Claude Code refuses --session-id beside the first two.
+func claudeNamesSession(args []string) bool {
+	for _, a := range args {
+		if a == "--" {
+			return false
+		}
+		name, _, _ := strings.Cut(a, "=")
+		switch name {
+		case "--resume", "--continue", "--session-id", "--from-pr":
+			return true
+		}
+		if strings.HasPrefix(a, "-r") || strings.HasPrefix(a, "-c") { // -r ID, -rID, -c
+			return true
+		}
+	}
+	return false
 }
 
 // Turn is `claude -p --output-format json {session} ... -- TEXT`.

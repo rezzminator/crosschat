@@ -662,3 +662,46 @@ func TestClaimFollowsACommandThatStartsNoTurn(t *testing.T) {
 		}
 	}
 }
+
+// A process started for a new chat whose engine resumes or continues a session on record is that session's chat, in
+// the new one's place and under its launch; the new one is no second chat, and a later /clear stays with the first.
+func TestAStartThatResumesAKnownSessionLeavesOneChat(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	known, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "s1", Name: "known", NameSource: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Record(ctx, Event{Kind: End, Engine: "claude", SessionID: "s1", Source: "exit"}); err != nil {
+		t.Fatal(err)
+	}
+	minted, err := r.Mint(ctx, Chat{Engine: "claude", Terminal: "tmux:/s:%4", Launch: `{"bin":"/new"}`, Space: "lab"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Post(ctx, Mail{To: minted, Body: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	host := Event{Kind: Start, Engine: "claude", SessionID: "s1", Source: "resume", ChatID: minted.ChatID, HostPID: 42, HostStart: "9"}
+	got, err := r.Record(ctx, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ChatID != known.ChatID || got.Name != "known" || got.Terminal != "tmux:/s:%4" || got.Launch != `{"bin":"/new"}` || got.Space != "lab" || got.HostPID != 42 {
+		t.Errorf("the resumed chat = %+v; want chat %s in the minted one's place", got, known.ChatID)
+	}
+	if mail, err := r.Claim(ctx, known.ChatID, ByHook); err != nil || len(mail) != 1 || mail[0].Body != "hello" {
+		t.Errorf("mail of the resumed chat = %+v, %v; want the minted one's", mail, err)
+	}
+	host.SessionID, host.Source = "s2", "clear"
+	if got, err = r.Record(ctx, host); err != nil || got.ChatID != known.ChatID {
+		t.Errorf("after /clear = %s, %v; want chat %s", got.ChatID, err, known.ChatID)
+	}
+	host.SessionID, host.Source = "s3", "startup"
+	if got, err = r.Record(ctx, host); err != nil || got.ChatID == minted.ChatID {
+		t.Errorf("a new session of that process = %s, %v; want no return of the replaced chat", got.ChatID, err)
+	}
+	if left, err := r.Get(ctx, minted.ChatID); err != nil || left.State != StateEnded || left.EndReason != "replaced" || left.KilledAt == 0 {
+		t.Errorf("the minted chat = %+v, %v; want it ended as replaced and hidden", left, err)
+	}
+}

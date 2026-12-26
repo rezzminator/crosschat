@@ -30,7 +30,7 @@ The same 15 tools reach the model in every engine, and the `crosschat` command l
 | `whoami` | Shows the calling chat's own row and address. |
 | `name` | Names a chat so others can address it. |
 | `resolve` | Turns a chat address into its ids, state and terminal. |
-| `new` | Starts a chat in a folder, in a new terminal window or headless. |
+| `new` | Starts a chat in a folder, in a new terminal window, in this very terminal (`--here`) or headless. |
 | `open` | Shows a chat in a terminal window; an ended chat resumes there. |
 | `kill` | Stops another chat once its current turn ends. |
 | `unkill` | Cancels a pending kill, or lists a killed chat again. |

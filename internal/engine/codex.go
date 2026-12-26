@@ -282,7 +282,7 @@ func codexTuning(c registry.Chat) []string {
 func codexArgv(s launch.Spec, own []string, c registry.Chat, text string) []string {
 	argv := append([]string{s.BinOr("codex")}, own...)
 	argv = append(argv, codexTuning(c)...)
-	argv = append(argv, s.Args...)
+	argv = append(argv, s.EngineArgs()...)
 	if text != "" {
 		argv = append(argv, "--", text)
 	}
@@ -305,7 +305,7 @@ func codexDir(c registry.Chat, s launch.Spec) []string {
 // hooks and MCP child run under its own process, in its own pane. Codex
 // refuses the flag beside --remote and given twice.
 func codexScreen(s launch.Spec, own []string, c registry.Chat, text string) []string {
-	if !slices.ContainsFunc(s.Args, func(a string) bool { return a == "--no-daemon" || a == "--remote" || strings.HasPrefix(a, "--remote=") }) {
+	if !slices.ContainsFunc(s.EngineArgs(), func(a string) bool { return a == "--no-daemon" || a == "--remote" || strings.HasPrefix(a, "--remote=") }) {
 		own = append(own, "--no-daemon")
 	}
 	return codexArgv(s, own, c, text)
@@ -316,7 +316,13 @@ func codexScreen(s launch.Spec, own []string, c registry.Chat, text string) []st
 // opens the first turn.
 func (Codex) Interactive(c registry.Chat, s launch.Spec, prompt string) (terminal.Command, error) {
 	if c.Pending() {
-		return terminal.Command{Argv: codexScreen(s, codexDir(c, s), c, prompt)}, nil
+		var own []string
+		// A caller's own first arguments may name a folder, which Codex takes once, or resume a thread, which
+		// then asks about no other folder; the process starts in the chat's folder either way.
+		if len(s.First) == 0 {
+			own = codexDir(c, s)
+		}
+		return terminal.Command{Argv: codexScreen(s, own, c, prompt)}, nil
 	}
 	return terminal.Command{Argv: codexScreen(s, []string{"resume", c.SessionID}, c, prompt)}, nil
 }

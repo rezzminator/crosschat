@@ -220,6 +220,21 @@ func TestClaudeLauncherCommandLines(t *testing.T) {
 		want string
 	}{
 		{"new", func() (terminal.Command, error) { return c.Interactive(pending, spec, "") }, "/opt/claude --session-id " + id + " -n worker --model haiku --effort low --add-dir /x"},
+		{"new with arguments of its first start", func() (terminal.Command, error) {
+			return c.Interactive(pending, launch.Spec{Args: []string{"--add-dir", "/x"}, First: []string{"--model=opus", "-debug me", "--", "-c"}}, "")
+		}, "claude --session-id " + id + " -n worker --model haiku --effort low --add-dir /x --model=opus -debug me -- -c"},
+		{"told to resume", func() (terminal.Command, error) {
+			return c.Interactive(pending, launch.Spec{First: []string{"--fork-session", "--resume", "s9"}}, "")
+		}, "claude -n worker --model haiku --effort low --fork-session --resume s9"},
+		{"told to open the resume picker", func() (terminal.Command, error) {
+			return c.Interactive(pending, launch.Spec{First: []string{"-r"}}, "")
+		}, "claude -n worker --model haiku --effort low -r"},
+		{"told to continue", func() (terminal.Command, error) {
+			return c.Interactive(pending, launch.Spec{First: []string{"-c"}}, "")
+		}, "claude -n worker --model haiku --effort low -c"},
+		{"given a session id", func() (terminal.Command, error) {
+			return c.Interactive(pending, launch.Spec{First: []string{"--session-id=s9"}}, "")
+		}, "claude -n worker --model haiku --effort low --session-id=s9"},
 		{"new with a prompt", func() (terminal.Command, error) { return c.Interactive(pending, launch.Spec{}, "-hi") }, "claude --session-id " + id + " -n worker --model haiku --effort low -- -hi"},
 		{"resume", func() (terminal.Command, error) { return c.Interactive(resumed, spec, "") }, "/opt/claude --resume s1 --add-dir /x"},
 		{"resume with a prompt", func() (terminal.Command, error) { return c.Interactive(resumed, spec, "hi") }, "/opt/claude --resume s1 --add-dir /x -- hi"},

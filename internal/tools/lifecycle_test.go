@@ -269,6 +269,17 @@ func TestPaneChatStartsShowsTakesKeysAndStops(t *testing.T) {
 	expect(t, "open in place", []any{inPlace.Run, inPlace.Dir}, []any{[]string{"/opt/claude", "--session-id", w2.ChatID, "-n", "w2"}, dir})
 	expect(t, "open in place calls", term.took(), []string(nil))
 
+	// new in place: the command for this terminal, its first arguments kept out of what a later start repeats.
+	res, err = run(t, reg, nil, "new", `{"name":"w9","directory":"`+dir+`","bin":"/opt/claude","args":["--x"],"first":["--resume","s9"],"here":true}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w9 := byName(t, reg, "w9")
+	inPlace = res.Data.(launchData)
+	expect(t, "new in place", []any{inPlace.Run, inPlace.Dir, w9.Hosting, w9.Terminal, w9.Launch},
+		[]any{[]string{"/opt/claude", "-n", "w9", "--x", "--resume", "s9"}, dir, "pane", "fake:caller", `{"bin":"/opt/claude","args":["--x"],"dir":"` + dir + `"}`})
+	expect(t, "new in place calls", term.took(), []string(nil))
+
 	// open of the ended chat resumes it in a new window.
 	res, err = run(t, reg, nil, "open", `{"chat":"w2"}`)
 	expect(t, "open ended", fmt.Sprint(res.Text, err), `opened "w2" (`+w2.ChatID+`) in fake:3<nil>`)

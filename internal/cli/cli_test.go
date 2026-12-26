@@ -168,8 +168,11 @@ func TestLifecycleVerbsRefuseWhatTheyCannotRun(t *testing.T) {
 		stderr string
 	}{
 		{[]string{"new", "a", "b"}, 2, "crosschat new: takes at most one PROMPT (quote it), got 2\n"},
-		{[]string{"new", "--env", "nokey"}, 2, "crosschat new: --env \"nokey\" is not K=V\n"},
+		{[]string{"new", "--env", "nokey"}, 2, "crosschat new: --env \"nokey\" is neither K=V nor a variable set here\n"},
 		{[]string{"reload", "--chat", "x", "word"}, 2, "crosschat reload: takes no arguments before --; engine arguments follow --\n"},
+		{[]string{"new", "--here", "--terminal", "tmux"}, 1, "crosschat: new: --here runs the chat in this terminal: give no --terminal, --attach or --wait beside it\n"},
+		{[]string{"new", "--here", "--attach"}, 1, "crosschat: new: --here runs the chat in this terminal: give no --terminal, --attach or --wait beside it\n"},
+		{[]string{"new", "--terminal", "none", "--first", "-c"}, 1, "crosschat: new: arguments of the first start alone need a terminal: a headless chat starts anew at each turn\n"},
 		{[]string{"new", "--progress", "x"}, 2, "crosschat new: --progress needs --wait\n"},
 		{[]string{"new", "--wait", "5"}, 1, "crosschat: new: wait needs a prompt to wait for, and settle needs wait\n"},
 		{[]string{"new", "--settle", "5", "x"}, 1, "crosschat: new: wait needs a prompt to wait for, and settle needs wait\n"},
@@ -189,7 +192,7 @@ func TestLifecycleVerbsRefuseWhatTheyCannotRun(t *testing.T) {
 		{[]string{"open", "nobody", "--terminal", "screen"}, 1, "crosschat: open: terminal \"screen\": want auto, tmux or herdr\n"},
 		{[]string{"switch", "nobody", "--terminal", "none"}, 1, "crosschat: switch: terminal \"none\": want auto, tmux or herdr\n"},
 		{[]string{"open", "nobody", "--here", "--terminal", "tmux"}, 1, "crosschat: open: --here runs the chat in this terminal: give --here or --terminal, not both\n"},
-		{[]string{"branch", "--env", "nokey"}, 2, "crosschat branch: --env \"nokey\" is not K=V\n"},
+		{[]string{"branch", "--env", "nokey"}, 2, "crosschat branch: --env \"nokey\" is neither K=V nor a variable set here\n"},
 		{[]string{"branch", "a", "b", "--", "--x"}, 2, "crosschat branch: takes at most one PROMPT (quote it), got 2\n"},
 		{[]string{"branch", "--chat", "nobody", "--bin", "/opt/x", "--env", "K=V", "--", "--x"}, 4, "crosschat: no chat matches \"nobody\"\n"},
 		{[]string{"reload", "--chat", "nobody", "--bin", "/opt/x"}, 4, "crosschat: no chat matches \"nobody\"\n"},

@@ -7,6 +7,7 @@ package launch
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 )
 
 // Spec is what the caller of new, branch or reload fixed about how the chat's engine process starts.
@@ -15,7 +16,13 @@ type Spec struct {
 	Args []string          `json:"args,omitempty"` // extra engine arguments, appended after crosschat's own
 	Env  map[string]string `json:"env,omitempty"`  // extra environment; a home passed as --home lands here under the engine's own variable
 	Dir  string            `json:"dir,omitempty"`
+	// First is engine arguments of the chat's first start alone, after Args; one that names a session takes the place
+	// of the new one crosschat would name. It is never stored: a later start resumes what the first one began.
+	First []string `json:"-"`
 }
+
+// EngineArgs is the caller's arguments of this start: Args, then First.
+func (s Spec) EngineArgs() []string { return slices.Concat(s.Args, s.First) }
 
 // Decode reads a stored spec; "" is the empty spec.
 func Decode(raw string) (Spec, error) {

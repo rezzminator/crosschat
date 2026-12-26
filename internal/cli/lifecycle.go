@@ -1,15 +1,20 @@
 package cli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 
+	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/tools"
 )
@@ -19,8 +24,8 @@ import (
 func lifecycleVerbs() []verb {
 	js := map[string]bool{"json": false}
 	return []verb{
-		{"new", "[--engine claude|codex|opencode] [--name N] [--directory D] [--model M] [--effort E] [--home H] [--terminal auto|tmux|herdr|none] [--space S] [--prompt-file F] [--attach] [--wait S [--settle S] [--progress]] [--env K=V]... [--bin PATH] [--json] [PROMPT] [-- ENGINE_ARGS...]",
-			map[string]bool{"engine": true, "name": true, "directory": true, "model": true, "effort": true, "home": true, "terminal": true, "space": true, "prompt-file": true, "attach": false, "wait": true, "settle": true, "progress": false, "env": true, "bin": true, "json": false}, -1, runNew},
+		{"new", "[--engine claude|codex|opencode] [--name N] [--directory D] [--model M] [--effort E] [--home H] [--terminal auto|tmux|herdr|none] [--here] [--space S] [--prompt-file F] [--attach] [--wait S [--settle S] [--progress]] [--env K[=V]]... [--bin PATH] [--first ENGINE_ARG]... [--json] [PROMPT] [-- ENGINE_ARGS...]",
+			map[string]bool{"here": false, "first": true, "engine": true, "name": true, "directory": true, "model": true, "effort": true, "home": true, "terminal": true, "space": true, "prompt-file": true, "attach": false, "wait": true, "settle": true, "progress": false, "env": true, "bin": true, "json": false}, -1, runNew},
 		{"open", "CHAT [--here] [--terminal auto|tmux|herdr] [--json]", map[string]bool{"here": false, "terminal": true, "json": false}, 1, runOpen("open")},
 		{"switch", "CHAT [--terminal auto|tmux|herdr] [--json]", map[string]bool{"terminal": true, "json": false}, 1, runOpen("switch")},
 		{"capture", "CHAT [--tail N] [--json]", map[string]bool{"tail": true, "json": false}, 1, runCapture},
@@ -29,9 +34,9 @@ func lifecycleVerbs() []verb {
 		{"unkill", "CHAT [--json]", js, 1, chatTool("unkill")},
 		{"end", "CHAT [--json]", js, 1, chatTool("end")},
 		{"exit", "[--json]", js, 0, runExit},
-		{"reload", "[--chat CHAT] [--model M] [--effort E] [--home H] [--directory D] [--env K=V]... [--bin PATH] [--new [--hide]] [--then PROMPT]... [--force] [--json] [-- ENGINE_ARGS...]",
+		{"reload", "[--chat CHAT] [--model M] [--effort E] [--home H] [--directory D] [--env K[=V]]... [--bin PATH] [--new [--hide]] [--then PROMPT]... [--force] [--json] [-- ENGINE_ARGS...]",
 			map[string]bool{"chat": true, "model": true, "effort": true, "home": true, "directory": true, "env": true, "bin": true, "new": false, "hide": false, "then": true, "force": false, "json": false}, -1, runReload},
-		{"branch", "[--chat CHAT] [--name N] [--directory D] [--terminal auto|tmux|herdr|none] [--space S] [--home H] [--bin PATH] [--env K=V]... [--json] [PROMPT] [-- ENGINE_ARGS...]",
+		{"branch", "[--chat CHAT] [--name N] [--directory D] [--terminal auto|tmux|herdr|none] [--space S] [--home H] [--bin PATH] [--env K[=V]]... [--json] [PROMPT] [-- ENGINE_ARGS...]",
 			map[string]bool{"chat": true, "name": true, "directory": true, "terminal": true, "space": true, "home": true, "bin": true, "env": true, "json": false}, -1, runBranch},
 		{"join", "CHAT|--all [--json]", map[string]bool{"all": false, "json": false}, -1, runJoin},
 		{"space", "[NAME] [--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, -1, runSpace},
@@ -56,7 +61,8 @@ func copyFlags(c command, args map[string]any, names ...string) {
 	}
 }
 
-// envFlags is the --env K=V values as a map.
+// envFlags is the --env values as a map: K=V, or K alone for this process's own value, which then shows in no
+// process list.
 func envFlags(c command) (map[string]string, error) {
 	if len(c.multi["env"]) == 0 {
 		return nil, nil
@@ -64,8 +70,11 @@ func envFlags(c command) (map[string]string, error) {
 	env := map[string]string{}
 	for _, kv := range c.multi["env"] {
 		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			v, ok = os.LookupEnv(k)
+		}
 		if !ok || k == "" {
-			return nil, fmt.Errorf("--env %q is not K=V", kv)
+			return nil, fmt.Errorf("--env %q is neither K=V nor a variable set here", kv)
 		}
 		env[k] = v
 	}
@@ -107,6 +116,9 @@ func runNew(ctx context.Context, e env, c command) int {
 	if c.rest != nil {
 		args["args"] = c.rest
 	}
+	if first := c.multi["first"]; first != nil {
+		args["first"] = first
+	}
 	if !secondsFlags(e, c, "new", args, "wait", "settle") {
 		return exitUsage
 	}
@@ -117,9 +129,46 @@ func runNew(ctx context.Context, e env, c command) int {
 		ctx = progressTo(ctx, e)
 	}
 	args["attach"] = c.has("attach") // run by showAfter on a terminal, else handed back in the result
+	args["here"] = c.has("here")
 	return withRegistry(ctx, e, func(reg *registry.Registry) int {
+		if c.has("here") && !c.has("json") && e.data == nil {
+			return becomeChat(ctx, e, reg, args)
+		}
 		return showAfter(ctx, e, c, reg, nil, "new", args)
 	})
+}
+
+// becomeChat is new --here: this process becomes the engine, so the caller keeps its terminal, its signals and its
+// exit code. The chat is hosted by this process from now on, so one whose engine ends before its first session is
+// closed as lost, and one whose engine cannot be run ends at once.
+func becomeChat(ctx context.Context, e env, reg *registry.Registry, args map[string]any) int {
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return fail(e, err)
+	}
+	res, err := tools.Run(ctx, reg, nil, "new", raw)
+	if err != nil {
+		return fail(e, err)
+	}
+	var s shown
+	if raw, err = json.Marshal(res.Data); err == nil {
+		err = json.Unmarshal(raw, &s)
+	}
+	if err != nil {
+		return fail(e, err)
+	}
+	host := proc.Process{PID: os.Getpid()}
+	if host.Start, err = proc.Start(host.PID); err == nil {
+		_, err = reg.Set(ctx, s.ChatID, registry.Patch{Host: &host})
+	}
+	if err == nil {
+		err = execHere(s.Run, s.Dir, overlay(os.Environ(), s.Env))
+	}
+	c, endErr := reg.Get(ctx, s.ChatID)
+	if endErr == nil {
+		_, endErr = reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "failed"})
+	}
+	return fail(e, fmt.Errorf("new: start chat %s here: %w", s.ChatID, errors.Join(err, endErr)))
 }
 
 func runOpen(name string) func(context.Context, env, command) int {
@@ -134,6 +183,7 @@ func runOpen(name string) func(context.Context, env, command) int {
 
 // shown is the part of new's, open's and switch's result this terminal acts on.
 type shown struct {
+	ChatID string   `json:"chat_id"`
 	Attach []string `json:"attach"`
 	Run    []string `json:"run"`
 	Dir    string   `json:"dir"`
@@ -148,7 +198,15 @@ func showAfter(ctx context.Context, e env, c command, reg *registry.Registry, ca
 	if e.data == nil {
 		e.data = &data
 	}
-	if code := printTool(ctx, e, c, reg, caller, name, args); code != exitDone || !onTerminal(e) {
+	onTerm := onTerminal(e)
+	var said bytes.Buffer
+	stdout := e.stdout
+	if onTerm {
+		e.stdout = &said // printed unless the terminal is about to show the chat itself
+	}
+	code := printTool(ctx, e, c, reg, caller, name, args)
+	if code != exitDone || !onTerm {
+		io.Copy(stdout, &said)
 		return code
 	}
 	raw, err := json.Marshal(*e.data)
@@ -163,8 +221,10 @@ func showAfter(ctx context.Context, e env, c command, reg *registry.Registry, ca
 	case len(s.Run) > 0:
 		return fail(e, execHere(s.Run, s.Dir, overlay(os.Environ(), s.Env)))
 	case len(s.Attach) > 0:
-		return fail(e, execHere(s.Attach, "", os.Environ()))
+		// tmux refuses to attach inside another tmux while TMUX names it.
+		return fail(e, execHere(s.Attach, "", slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMUX=") })))
 	}
+	io.Copy(stdout, &said)
 	return exitDone
 }
 

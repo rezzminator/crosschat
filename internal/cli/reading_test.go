@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -206,6 +208,45 @@ func TestOpenHereAsksForThisTerminal(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(out), &d); code != 0 || err != nil || strings.Join(d.Run, " ") != "claude --resume dddddddd-1111-2222-3333-444444444444" {
 		t.Fatalf("open --here = %d, %q, %q; want the resume command for this terminal", code, out, errOut)
+	}
+}
+
+// new --here makes this process the engine, whatever stdout is: the chat is on record under this process, with a
+// named variable's value read here, and an engine that cannot run leaves no running chat.
+func TestNewHereBecomesTheEngine(t *testing.T) {
+	newReadingWorld(t)
+	t.Setenv("FROM_HERE", "a value")
+	saved := execHere
+	defer func() { execHere = saved }()
+	var ran []string
+	var row registry.Chat
+	execHere = func(argv []string, dir string, env []string) error {
+		ran = append(slices.Clone(argv), dir)
+		if !slices.Contains(env, "FROM_HERE=a value") || !slices.ContainsFunc(env, func(kv string) bool { return strings.HasPrefix(kv, "CROSSCHAT_CHAT=") }) {
+			t.Errorf("the engine's environment misses FROM_HERE or CROSSCHAT_CHAT")
+		}
+		reg, err := open(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reg.Close()
+		if found, err := reg.ByName(context.Background(), "typed"); err != nil || len(found) != 1 {
+			t.Errorf("chats named typed = %d, %v; want 1", len(found), err)
+		} else {
+			row = found[0]
+		}
+		return errors.New("no such engine")
+	}
+	dir := t.TempDir()
+	code, out, errOut := runCLI(t, "", "new", "--here", "--name", "typed", "--directory", dir, "--env", "FROM_HERE", "--first", "-c", "--first", "fix it", "--", "--x")
+	if want := []string{"claude", "-n", "typed", "--x", "-c", "fix it", dir}; !slices.Equal(ran, want) || out != "" || code != 1 || !strings.HasSuffix(errOut, " here: no such engine\n") {
+		t.Errorf("new --here ran %q = %d, stdout %q, stderr %q; want %q, 1, nothing, the engine's error", ran, code, out, errOut, want)
+	}
+	if row.HostPID != os.Getpid() || row.State != registry.StateIdle {
+		t.Errorf("the chat at its start is %s under process %d; want idle under %d", row.State, row.HostPID, os.Getpid())
+	}
+	if _, listed, _ := runCLI(t, "", "ls", "--json"); strings.Contains(listed, "typed") {
+		t.Errorf("a chat whose engine never ran still runs: %s", listed)
 	}
 }
 

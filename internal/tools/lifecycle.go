@@ -14,6 +14,7 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -36,10 +37,18 @@ type launchData struct {
 	Hosting   string   `json:"hosting"`
 	Terminal  string   `json:"terminal,omitempty"`
 	Attach    []string `json:"attach,omitempty"` // the command the caller's terminal execs to show the chat
-	Run       []string `json:"run,omitempty"`    // open with no terminal backend: the command to run in the caller's own terminal
+	Run       []string `json:"run,omitempty"`    // the command to run in the caller's own terminal
 	Dir       string   `json:"dir,omitempty"`
 	Env       []string `json:"env,omitempty"`
 	*turnData          // new with wait: how the first turn ended
+}
+
+// runs makes cmd what the caller's own terminal runs.
+func (d *launchData) runs(cmd terminal.Command) {
+	d.Run, d.Dir = cmd.Argv, cmd.Dir
+	for _, k := range slices.Sorted(maps.Keys(cmd.Env)) {
+		d.Env = append(d.Env, k+"="+cmd.Env[k])
+	}
 }
 
 // launcherOf is the engine of c and its Launcher.
@@ -213,6 +222,8 @@ type newArgs struct {
 	Env       map[string]string `json:"env"`
 	Bin       string            `json:"bin"`
 	Args      []string          `json:"args"`
+	First     []string          `json:"first"` // engine arguments of this first start alone (launch.Spec.First)
+	Here      bool              `json:"here"`  // the caller runs the chat in its own terminal
 	Attach    bool              `json:"attach"`
 	Wait      *int              `json:"wait"` // seconds to wait for the answer to prompt, 0 no limit; absent: no wait
 	Settle    *int              `json:"settle"`
@@ -234,6 +245,9 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	if a.Wait == nil && a.Settle != nil || a.Wait != nil && a.Prompt == "" {
 		return Result{}, errors.New("new: wait needs a prompt to wait for, and settle needs wait")
 	}
+	if a.Here && (a.Terminal != "auto" || a.Attach || a.Wait != nil) {
+		return Result{}, errors.New("new: --here runs the chat in this terminal: give no --terminal, --attach or --wait beside it")
+	}
 	deadline, settle, err := waitFlags("new", a.Wait, a.Settle, 0)
 	if err != nil {
 		return Result{}, err
@@ -247,19 +261,30 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 			return Result{}, fmt.Errorf("new: the folder: %w", err)
 		}
 	}
-	spec, err := withHome(eng, launch.Spec{Bin: a.Bin, Args: a.Args, Env: a.Env, Dir: a.Directory}, a.Home)
+	spec, err := withHome(eng, launch.Spec{Bin: a.Bin, Args: a.Args, Env: a.Env, Dir: a.Directory, First: a.First}, a.Home)
 	if err != nil {
 		return Result{}, err
 	}
-	backend, err := terminalPick(a.Terminal)
-	if err != nil {
-		return Result{}, err
+	var backend terminal.Backend
+	if !a.Here {
+		if backend, err = terminalPick(a.Terminal); err != nil {
+			return Result{}, err
+		}
 	}
-	hosting := registry.HostingHeadless
-	if backend != nil {
+	hosting, here := registry.HostingHeadless, terminal.Ref("")
+	if backend != nil || a.Here {
 		hosting = registry.HostingPane
 	}
-	c, err := reg.Mint(ctx, registry.Chat{Engine: a.Engine, Name: a.Name, Directory: a.Directory, Model: a.Model, Effort: a.Effort, Home: a.Home, Hosting: hosting, Launch: spec.Encode(), Space: a.Space})
+	if a.Here {
+		if here, err = terminalHere(ctx); err != nil {
+			// The chat starts all the same: its first hook names the terminal.
+			jsonlog.Error("new", "terminal unknown", "engine", a.Engine, "error", err.Error())
+		}
+	}
+	if hosting == registry.HostingHeadless && len(a.First) > 0 {
+		return Result{}, errors.New("new: arguments of the first start alone need a terminal: a headless chat starts anew at each turn")
+	}
+	c, err := reg.Mint(ctx, registry.Chat{Engine: a.Engine, Name: a.Name, Directory: a.Directory, Model: a.Model, Effort: a.Effort, Home: a.Home, Hosting: hosting, Terminal: string(here), Launch: spec.Encode(), Space: a.Space})
 	if err != nil {
 		return Result{}, err
 	}
@@ -272,7 +297,7 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 		}
 		return firstAnswer(ctx, reg, c, own, settle, deadline, res)
 	}
-	if backend == nil {
+	if hosting == registry.HostingHeadless {
 		var own int64
 		if a.Prompt != "" {
 			if own, err = postTo(ctx, reg, c, caller, registry.Mail{Body: a.Prompt}); err != nil {
@@ -285,7 +310,12 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	if err != nil {
 		return Result{}, err
 	}
-	if c, err = spawn(ctx, reg, backend, c, prepare(cmd, c, spec)); err != nil {
+	cmd = prepare(cmd, c, spec)
+	if a.Here {
+		d.runs(cmd)
+		return started(0)
+	}
+	if c, err = spawn(ctx, reg, backend, c, cmd); err != nil {
 		return Result{}, err
 	}
 	if a.Attach {
@@ -427,10 +457,7 @@ func open(ctx context.Context, reg *registry.Registry, c registry.Chat, a openAr
 		if !a.Here && !a.InPlace {
 			return Result{}, fmt.Errorf("open: no terminal backend to resume chat %s in: %w", c.ChatID, terminal.ErrNoTerminal)
 		}
-		d.Run, d.Dir = cmd.Argv, cmd.Dir
-		for _, k := range slices.Sorted(maps.Keys(cmd.Env)) {
-			d.Env = append(d.Env, k+"="+cmd.Env[k])
-		}
+		d.runs(cmd)
 		return launchResult(ctx, reg, c, verb, d)
 	}
 	if c, err = spawn(ctx, reg, backend, c, cmd); err != nil {

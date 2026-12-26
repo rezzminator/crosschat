@@ -66,6 +66,8 @@ type Patch struct {
 	Hosting, Terminal, Launch, Space, ParentChat, Model, Effort *string
 	KillAt                                                      *int64
 	KilledAt                                                    *int64 // hidden from ls, 0 shown
+	// Host is the process the chat's engine is about to be: one that never begins a session is then reaped as lost.
+	Host *proc.Process
 	// HostGone is the pid of a host crosschat replaced: while it is still the
 	// recorded one, the chat has no host until its new process's first event.
 	HostGone int
@@ -95,6 +97,10 @@ func (r *Registry) Set(ctx context.Context, chatID string, p Patch) (Chat, error
 	if p.KilledAt != nil {
 		sets = append(sets, "killed_at = ?")
 		args = append(args, *p.KilledAt)
+	}
+	if p.Host != nil {
+		sets = append(sets, "host_pid = ?", "host_start = ?")
+		args = append(args, p.Host.PID, p.Host.Start)
 	}
 	if p.HostGone != 0 {
 		// every right-hand side reads the row as it was before the update

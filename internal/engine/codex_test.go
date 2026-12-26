@@ -308,6 +308,9 @@ func TestCodexLauncherCommandLines(t *testing.T) {
 	}{
 		{"new", func() (terminal.Command, error) { return c.Interactive(pending, launch.Spec{}, "") }, "codex -C /work/demo --no-daemon -m gpt-5.6-luna -c model_reasoning_effort=low"},
 		{"new in the spec's folder with args and a prompt", func() (terminal.Command, error) { return c.Interactive(pending, spec, "-hi") }, "/opt/codex -C /spec/dir --no-daemon -m gpt-5.6-luna -c model_reasoning_effort=low --add-dir /x -- -hi"},
+		{"new with arguments of its first start", func() (terminal.Command, error) {
+			return c.Interactive(pending, launch.Spec{Args: []string{"--x"}, First: []string{"-C", "/there", "resume", "--last"}}, "")
+		}, "codex --no-daemon -m gpt-5.6-luna -c model_reasoning_effort=low --x -C /there resume --last"},
 		{"resume on a remote server", func() (terminal.Command, error) {
 			return c.Interactive(resumed, launch.Spec{Args: []string{"--remote", "ws://x"}}, "")
 		}, "codex resume " + thread + " --remote ws://x"},

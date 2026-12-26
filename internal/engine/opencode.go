@@ -216,7 +216,7 @@ func openCodeTUI(c registry.Chat, s launch.Spec, own []string, prompt string) te
 	if prompt != "" {
 		argv = append(argv, "--prompt="+prompt)
 	}
-	return terminal.Command{Argv: append(argv, s.Args...)}
+	return terminal.Command{Argv: append(argv, s.EngineArgs()...)}
 }
 
 // Interactive is `opencode [-m M] [--prompt=P]` for a pending chat, else
