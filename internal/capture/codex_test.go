@@ -128,8 +128,8 @@ func TestCodexHookDrainsPendingMailIntoTheHookOutput(t *testing.T) {
 		{"session-start.json", "", ""},
 		{"user-prompt-submit.json", "hi", `{"hookSpecificOutput":{"additionalContext":` + quote(letter) + `,"hookEventName":"UserPromptSubmit"}}` + "\n"},
 		{"stop.json", "hi", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
-		{"session-start.json", "hi", `{"hookSpecificOutput":{"additionalContext":` + quote(letter) + `,"hookEventName":"SessionStart"}}` + "\n"},
-		{"stop.json", "", ""},
+		{"session-start.json", "hi", ""}, // left for the waker, whose injection starts a turn
+		{"stop.json", "", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
 		{"session-end.json", "", ""},
 	} {
 		if tc.mail != "" {

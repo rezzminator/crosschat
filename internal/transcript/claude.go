@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -19,6 +20,41 @@ func (claudeReader) path(c registry.Chat) (string, error) {
 		return c.TranscriptPath, nil
 	}
 	return (claudeReader{}).Locate(c.Home, c.SessionID)
+}
+
+// TitleClaude appends the record /rename writes to c's transcript, whose last
+// one is the session's title. No Claude may have the session open.
+func TitleClaude(c registry.Chat, title string) error {
+	path, err := (claudeReader{}).path(c)
+	if err != nil {
+		return err
+	}
+	line, err := json.Marshal(map[string]string{"type": "custom-title", "customTitle": title, "sessionId": c.SessionID})
+	if err != nil {
+		return fmt.Errorf("title %s: %w", path, err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("title %s: %w", path, err)
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("title %s: %w", path, err)
+	}
+	if size := info.Size(); size > 0 {
+		last := make([]byte, 1)
+		if _, err := f.ReadAt(last, size-1); err != nil {
+			return fmt.Errorf("title %s: %w", path, err)
+		}
+		if last[0] != '\n' { // a killed Claude left its last line open
+			line = append([]byte{'\n'}, line...)
+		}
+	}
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		return fmt.Errorf("title %s: %w", path, err)
+	}
+	return nil
 }
 
 func (claudeReader) Open(c registry.Chat) (Source, error) {
@@ -77,7 +113,8 @@ func (claudeReader) Find(home, excerpt string) ([]Hit, error) {
 }
 
 // claudeEntries maps one session line: user and assistant text, each tool use.
-// Sidechains (sub-agents), compaction summaries, meta rows and every other type are skipped.
+// Sidechains (sub-agents), compaction summaries, meta rows and every other type are skipped;
+// the marker of an interrupted turn is that turn's end.
 func claudeEntries(line []byte) []Entry {
 	var rec struct {
 		Type        string `json:"type"`
@@ -97,7 +134,11 @@ func claudeEntries(line []byte) []Entry {
 	}
 	at := parseTime(rec.Timestamp)
 	var out []Entry
-	if text := visible(rec.Message.Content); text != "" && !(rec.Type == RoleUser && junkPrompt(text)) {
+	text := visible(rec.Message.Content)
+	if rec.Type == RoleUser && strings.HasPrefix(text, "[Request interrupted by user") {
+		return aborted(at)
+	}
+	if text != "" && !(rec.Type == RoleUser && junkPrompt(text)) {
 		out = append(out, Entry{Role: rec.Type, Text: text, At: at})
 	}
 	var blocks []struct {

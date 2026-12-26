@@ -421,3 +421,17 @@ func TestCodexHasNoRouteToInterruptOrRetune(t *testing.T) {
 		t.Errorf("Stop of a headless chat = %v; want nothing to do", err)
 	}
 }
+
+// A name the index holds after the one the chat goes by is a person's /rename; any other is the engine's word.
+func TestCodexRefreshTakesARenameOverTheChatsOwnName(t *testing.T) {
+	c := registry.Chat{ChatID: "c1", SessionID: "01a29999-e416-70e2-ac69-01475838b635", Home: t.TempDir(), Name: "born", NameSource: "user"}
+	for _, step := range []struct{ write, source string }{{"older", "engine"}, {"born", "engine"}, {"mine", "user"}} {
+		if err := (Codex{}).Rename(context.Background(), c, step.write); err != nil {
+			t.Fatal(err)
+		}
+		e, err := Codex{}.Refresh(context.Background(), c)
+		if err != nil || e.Name != step.write || e.NameSource != step.source {
+			t.Errorf("Refresh once the index says %q = name %q from %q, %v; want it from %q", step.write, e.Name, e.NameSource, err, step.source)
+		}
+	}
+}

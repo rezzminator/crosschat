@@ -35,6 +35,27 @@ var (
 	echoPoll = 50 * time.Millisecond
 )
 
+func readInput(ctx context.Context, composer Composer, b terminal.Backend, ref terminal.Ref) (text string, shown bool, err error) {
+	screen, err := b.Capture(ctx, ref, inputTail)
+	if err != nil {
+		return "", false, err
+	}
+	text, shown = composer.Input(screen)
+	return text, shown, nil
+}
+
+// InputShown reports whether the pane shows an input at all: an engine that
+// is still starting, or holds a dialog, shows none. An engine that is no
+// Composer is taken to show one.
+func InputShown(ctx context.Context, eng Engine, b terminal.Backend, ref terminal.Ref) (bool, error) {
+	composer, ok := eng.(Composer)
+	if !ok {
+		return true, nil
+	}
+	_, shown, err := readInput(ctx, composer, b, ref)
+	return shown, err
+}
+
 // InputFree reports whether text typed into the pane of an idle chat of eng
 // is a prompt of its own. A draft and a suggestion read alike, so text that
 // stood still between two calls is told apart once: a typed character
@@ -45,14 +66,7 @@ func InputFree(ctx context.Context, eng Engine, b terminal.Backend, ref terminal
 	if !ok {
 		return true, nil
 	}
-	read := func() (string, bool, error) {
-		screen, err := b.Capture(ctx, ref, inputTail)
-		if err != nil {
-			return "", false, err
-		}
-		text, shown := composer.Input(screen)
-		return text, shown, nil
-	}
+	read := func() (string, bool, error) { return readInput(ctx, composer, b, ref) }
 	text, shown, err := read()
 	if err != nil || !shown || text == "" {
 		looks.Delete(ref)

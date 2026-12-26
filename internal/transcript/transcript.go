@@ -241,6 +241,11 @@ func junkPrompt(text string) bool {
 		len(text) >= 2 && text[0] == '<' && text[1] >= 'a' && text[1] <= 'z'
 }
 
+// aborted is the entry of a turn its person stopped, in the answer's place.
+func aborted(at time.Time) []Entry {
+	return []Entry{{Role: RoleAssistant, Text: "[turn aborted: interrupted]", At: at}}
+}
+
 // visible is a message body's text: a string as itself, a block list as the
 // text blocks joined by blank lines, system reminders dropped.
 func visible(raw json.RawMessage) string {

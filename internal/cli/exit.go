@@ -34,10 +34,10 @@ func exitCode(err error) int {
 		return exitNoChat
 	case errors.As(err, &ambiguous), errors.Is(err, errUsage):
 		return exitUsage
+	case errors.Is(err, tools.ErrNotRunning), errors.Is(err, terminal.ErrOwnerEnded):
+		return exitNotRunning
 	case errors.Is(err, terminal.ErrNoTerminal):
 		return exitNoTerminal
-	case errors.Is(err, tools.ErrNotRunning):
-		return exitNotRunning
 	case errors.Is(err, tools.ErrAskTimeout):
 		return exitTimedOut
 	case errors.Is(err, tools.ErrAskUndelivered):

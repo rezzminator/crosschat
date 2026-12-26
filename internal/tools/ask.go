@@ -64,6 +64,9 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 	if caller != nil && caller.ChatID == to.ChatID {
 		return Result{}, errors.New("ask: a chat may not ask itself")
 	}
+	if to, err = begun(ctx, reg, to); err != nil {
+		return Result{}, err
+	}
 	if !to.Running() {
 		return Result{}, fmt.Errorf("ask: %w", ErrNotRunning)
 	}

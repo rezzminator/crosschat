@@ -45,6 +45,8 @@ type lsRow struct {
 	LastPrompt   string `json:"last_prompt"` // its first lastPromptShown bytes
 	KilledAt     int64  `json:"killed_at"`
 	EndReason    string `json:"end_reason"`
+	Unnamed      bool   `json:"unnamed,omitempty"` // Name is made up from the folder and the chat id
+	Origin       string `json:"origin"`            // created: crosschat started it; else the person did
 }
 
 func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
@@ -87,6 +89,10 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		}
 		chats = append(chats, some...)
 	}
+	killed, err := reg.KilledCount(ctx)
+	if err != nil {
+		return Result{}, err
+	}
 	rows := []lsRow{}
 	for _, c := range chats {
 		if (a.Engine != "" && c.Engine != a.Engine) || (a.Directory != "" && filepath.Clean(c.Directory) != filepath.Clean(a.Directory)) {
@@ -96,10 +102,10 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		if err != nil {
 			return Result{}, err
 		}
-		rows = append(rows, lsRow{addr, c.ChatID, c.SessionID, c.Engine, c.DisplayName(), c.State, c.Directory, c.LastActivity(), c.Model, c.Home, c.Hosting, c.Terminal, c.WaitingFor, head(c.LastPrompt), c.KilledAt, c.EndReason})
+		rows = append(rows, lsRow{addr, c.ChatID, c.SessionID, c.Engine, c.DisplayName(), c.State, c.Directory, c.LastActivity(), c.Model, c.Home, c.Hosting, c.Terminal, c.WaitingFor, head(c.LastPrompt), c.KilledAt, c.EndReason, c.Name == "", c.Origin})
 	}
 	if len(rows) == 0 {
-		return Result{Text: "no chats", Data: map[string]any{"chats": rows}}, nil
+		return Result{Text: "no chats", Data: map[string]any{"chats": rows, "killed_count": killed}}, nil
 	}
 	var b strings.Builder
 	w := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
@@ -108,7 +114,7 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", r.Address, r.Engine, r.State, folder(r.Directory), when(r.LastActivity))
 	}
 	w.Flush()
-	return Result{Text: strings.TrimSuffix(b.String(), "\n"), Data: map[string]any{"chats": rows}}, nil
+	return Result{Text: strings.TrimSuffix(b.String(), "\n"), Data: map[string]any{"chats": rows, "killed_count": killed}}, nil
 }
 
 // statusData is status's and whoami's structured result.
@@ -118,6 +124,7 @@ type statusData struct {
 	SessionID      string `json:"session_id"`
 	Engine         string `json:"engine"`
 	Name           string `json:"name"`
+	Unnamed        bool   `json:"unnamed,omitempty"` // name is made up from the folder and the chat id
 	State          string `json:"state"`
 	Model          string `json:"model"`
 	Effort         string `json:"effort"`
@@ -140,7 +147,9 @@ type statusData struct {
 	SummaryCached  bool   `json:"summary_cached,omitempty"`
 
 	KilledAt      int64  `json:"killed_at"`
+	Origin        string `json:"origin"` // created: crosschat started it; else the person did
 	Home          string `json:"home"`
+	LastEntry     string `json:"last_entry"`      // the newest transcript entry on one line: U prompt, A answer, T tool|input
 	LastAnswer    string `json:"last_answer"`     // its first lastPromptShown bytes; last gives it whole
 	IdleSeconds   int64  `json:"idle_seconds"`    // since the last turn ended, 0 while one runs
 	TurnStartedAt int64  `json:"turn_started_at"` // 0 while idle
@@ -263,10 +272,10 @@ func statusResult(ctx context.Context, reg *registry.Registry, c registry.Chat) 
 	if err != nil {
 		return Result{}, err
 	}
-	d := statusData{Address: addr, ChatID: c.ChatID, SessionID: c.SessionID, Engine: c.Engine, Name: c.DisplayName(), State: c.State, Model: c.Model, Effort: c.Effort,
+	d := statusData{Address: addr, ChatID: c.ChatID, SessionID: c.SessionID, Engine: c.Engine, Name: c.DisplayName(), Unnamed: c.Name == "", State: c.State, Model: c.Model, Effort: c.Effort,
 		Directory: c.Directory, TranscriptPath: c.TranscriptPath, PromptCount: c.PromptCount, LastPrompt: head(c.LastPrompt), LastAnswerAt: c.LastAnswerAt, BornAt: c.BornAt,
 		EndedAt: c.EndedAt, EndReason: c.EndReason, Hosting: c.Hosting, Terminal: c.Terminal, WaitingFor: c.WaitingFor, LastError: c.LastError, LastErrorAt: c.LastErrorAt,
-		KillAt: c.KillAt, KilledAt: c.KilledAt, Home: c.Home, LastAnswer: head(c.LastAnswer)}
+		KillAt: c.KillAt, KilledAt: c.KilledAt, Origin: c.Origin, Home: c.Home, LastAnswer: head(c.LastAnswer)}
 	switch c.State {
 	case registry.StateIdle:
 		d.IdleSeconds = max(0, time.Now().UnixMilli()-max(c.BornAt, c.LastAnswerAt, c.LastErrorAt)) / 1000
@@ -277,7 +286,10 @@ func statusResult(ctx context.Context, reg *registry.Registry, c registry.Chat) 
 		f, err := transcript.FactsOf(c)
 		switch {
 		case err == nil:
-			d.ContextTokens, d.ContextWindow = f.ContextTokens, f.ContextWindow
+			d.ContextTokens, d.ContextWindow, d.LastEntry = f.ContextTokens, f.ContextWindow, transcript.Condensed(f.Newest)
+			if d.Model == "" { // the engine's hooks name it only once a turn ends
+				d.Model = f.Model
+			}
 			if f.ContextWindow > 0 {
 				d.ContextPct = f.ContextTokens * 100 / f.ContextWindow
 			}
@@ -382,13 +394,14 @@ func name(ctx context.Context, reg *registry.Registry, caller *registry.Chat, ar
 	if err != nil {
 		return Result{}, err
 	}
+	// The window first: a program that decorates window titles redraws at the engine's own change of title.
+	window, windowErr := titleWindow(ctx, c, newName)
 	pushed, err := pushName(ctx, c, newName)
 	if err != nil {
 		return Result{}, err
 	}
-	window, err := titleWindow(ctx, c, newName)
-	if err != nil {
-		return Result{}, fmt.Errorf("name: the registry holds the name; the window's title: %w", err)
+	if windowErr != nil {
+		return Result{}, fmt.Errorf("name: the registry holds the name; the window's title: %w", windowErr)
 	}
 	pushed += window
 	return Result{Text: fmt.Sprintf("named %q; address %q; %s", newName, addr, pushed), Data: map[string]any{"address": addr, "name": newName, "chat_id": c.ChatID, "engine_title": pushed}}, nil

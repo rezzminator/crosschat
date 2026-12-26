@@ -33,9 +33,12 @@ type fakeTerminal struct {
 	unsure  error               // Alive cannot tell
 	screen  string              // what Capture shows, "" a line naming the pane
 	typed   func()              // runs when a prompt is typed
+	looked  func()              // runs when Alive is asked
 	spawned func(chatID string) // runs in the new pane's stead
+	blank   int                 // so many captures show no input before screen does
 	noLook  error               // Capture fails with it
 	noTitle error               // Rename fails with it
+	respawn func() error        // runs as the pane is respawned; its error fails the respawn
 }
 
 func (f *fakeTerminal) log(format string, a ...any) {
@@ -75,6 +78,11 @@ func (f *fakeTerminal) Spawn(_ context.Context, cmd terminal.Command, title, spa
 }
 func (f *fakeTerminal) Respawn(_ context.Context, ref terminal.Ref, cmd terminal.Command) (terminal.Ref, error) {
 	f.log("respawn %s env=[%s] %s", ref, envLine(cmd.Env), strings.Join(cmd.Argv, " "))
+	if f.respawn != nil {
+		if err := f.respawn(); err != nil {
+			return "", err
+		}
+	}
 	return ref + "r", nil
 }
 func (f *fakeTerminal) Capture(_ context.Context, ref terminal.Ref, tail int) (string, error) {
@@ -82,7 +90,9 @@ func (f *fakeTerminal) Capture(_ context.Context, ref terminal.Ref, tail int) (s
 	if f.noLook != nil {
 		return "", f.noLook
 	}
-	if f.screen != "" {
+	if f.blank > 0 {
+		f.blank--
+	} else if f.screen != "" {
 		return f.screen, nil
 	}
 	return "screen of " + string(ref), nil
@@ -117,7 +127,12 @@ func (f *fakeTerminal) Close(_ context.Context, ref terminal.Ref) error {
 	}
 	return nil
 }
-func (f *fakeTerminal) Alive(context.Context, terminal.Ref) (bool, error) { return !f.dead, f.unsure }
+func (f *fakeTerminal) Alive(context.Context, terminal.Ref) (bool, error) {
+	if f.looked != nil {
+		f.looked()
+	}
+	return !f.dead, f.unsure
+}
 
 // withFakes installs f as every terminal (nil f: none) and records each
 // worker start.
@@ -270,14 +285,14 @@ func TestPaneChatStartsShowsTakesKeysAndStops(t *testing.T) {
 	expect(t, "open in place calls", term.took(), []string(nil))
 
 	// new in place: the command for this terminal, its first arguments kept out of what a later start repeats.
-	res, err = run(t, reg, nil, "new", `{"name":"w9","directory":"`+dir+`","bin":"/opt/claude","args":["--x"],"first":["--resume","s9"],"here":true}`)
+	res, err = run(t, reg, nil, "new", `{"name":"w9","directory":"`+dir+`","bin":"/opt/claude","env":{"K":"V"},"args":["--x"],"first":["--resume","s9"],"here":true}`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	w9 := byName(t, reg, "w9")
 	inPlace = res.Data.(launchData)
-	expect(t, "new in place", []any{inPlace.Run, inPlace.Dir, w9.Hosting, w9.Terminal, w9.Launch},
-		[]any{[]string{"/opt/claude", "-n", "w9", "--x", "--resume", "s9"}, dir, "pane", "fake:caller", `{"bin":"/opt/claude","args":["--x"],"dir":"` + dir + `"}`})
+	expect(t, "new in place", []any{inPlace.Run, inPlace.Dir, inPlace.Env, w9.Hosting, w9.Terminal, w9.Launch},
+		[]any{[]string{"/opt/claude", "-n", "w9", "--x", "--resume", "s9"}, dir, []string{"CODEX_THREAD_ID=", "CROSSCHAT_CHAT=" + w9.ChatID, "CROSSCHAT_SESSION=", "K=V"}, "pane", "fake:caller", `{"bin":"/opt/claude","args":["--x"],"env":{"K":"V"},"dir":"` + dir + `"}`})
 	expect(t, "new in place calls", term.took(), []string(nil))
 
 	// open of the ended chat resumes it in a new window.
@@ -457,6 +472,7 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 	}
 	expect(t, "no worker for a refused reload", *workers, []string(nil))
 	term.screen, term.noLook = emptyInput, nil
+	term.blank = 3 // a chat still starting draws its input a moment later
 	term.took()
 	res, err := run(t, reg, nil, "reload", `{"chat":"r1","model":"opus","env":{"A":"1"},"then":["go on"]}`)
 	expect(t, "reload", fmt.Sprint(res.Text, err), `reloading "r1" (`+r1.ChatID+`) in fake:1 once its turn ends<nil>`)
@@ -481,14 +497,34 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 	}
 	fresh := res.Data.(launchData).ChatID
 	expect(t, "reload --new worker", *workers, []string{"reload --chat " + r1.ChatID + " --force --new " + fresh})
+	// The old chat ends before its process does, so what runs beside that process reads it replaced; a
+	// respawn that fails leaves it running.
+	oldNow := func() string {
+		old, err := reg.Get(ctx, r1.ChatID)
+		return fmt.Sprint(old.State, " ", old.EndReason, " ", old.Name, " ", err)
+	}
+	var atRespawn string
+	noRoom := errors.New("no room")
+	term.respawn = func() error {
+		atRespawn = oldNow()
+		return noRoom
+	}
+	if err := WorkReload(ctx, reg, r1.ChatID, true, fresh, false, nil); !errors.Is(err, noRoom) {
+		t.Fatalf("reload --new over a failing respawn = %v", err)
+	}
+	expect(t, "old at the respawn", atRespawn, "ended replaced r1 <nil>")
+	expect(t, "old after a failed respawn", oldNow(), "idle  r1 <nil>")
+	term.respawn = nil
+	term.took()
 	if err := WorkReload(ctx, reg, r1.ChatID, true, fresh, false, nil); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "respawn new", term.took(), []string{"respawn fake:1r env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " --model opus"})
+	expect(t, "respawn new", term.took(), []string{"respawn fake:1r env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " -n r1 --model opus"})
+	// The name goes with the pane: every by-name call reaches the chat that runs.
 	old, err := reg.Get(ctx, r1.ChatID)
-	expect(t, "old after --new", fmt.Sprint(old.State, " ", old.EndReason, " ", err), "ended replaced <nil>")
+	expect(t, "old after --new", fmt.Sprint(old.State, " ", old.EndReason, " ", old.Name, " ", err), "ended replaced r1 (before --new) <nil>")
 	n, err := reg.Get(ctx, fresh)
-	expect(t, "new after --new", fmt.Sprint(n.Hosting, " ", n.Terminal, " ", n.State, " ", err), "pane fake:1rr idle <nil>")
+	expect(t, "new after --new", fmt.Sprint(n.Hosting, " ", n.Terminal, " ", n.State, " ", n.Name, " ", err), "pane fake:1rr idle r1 <nil>")
 }
 
 // Every then message runs as a turn of its own, in order, and --hide takes the
@@ -525,9 +561,9 @@ func TestReloadQueuesEveryThenAndHidesTheOldChat(t *testing.T) {
 	if err := WorkReload(ctx, reg, old.ChatID, false, fresh, true, []string{"one", "two", "three"}); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " -- one"})
+	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " -n r2 -- one"})
 	expect(t, "mail", mail(fresh), "1 one after 0 delivered true; 2 two after 1 delivered false; 3 three after 2 delivered false")
-	old = byName(t, reg, "r2")
+	old = byName(t, reg, "r2 (before --new)")
 	expect(t, "the old chat", []any{old.State, old.EndReason, old.KilledAt == old.EndedAt && old.EndedAt != 0}, []any{"ended", "replaced", true})
 
 	// a headless chat takes them all as mail, and without hide the old chat stays listed
@@ -538,7 +574,7 @@ func TestReloadQueuesEveryThenAndHidesTheOldChat(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, "headless mail", mail(res.Data.(launchData).ChatID), "4 four after 0 delivered false; 5 five after 4 delivered false")
-	expect(t, "the old headless chat stays listed", byName(t, reg, "r3").KilledAt, 0)
+	expect(t, "the old headless chat stays listed", byName(t, reg, "r3 (before --new)").KilledAt, 0)
 }
 
 func TestNewWaitsForTheFirstAnswer(t *testing.T) {
@@ -743,6 +779,95 @@ func TestOpenAndSwitchTakeTheNamedTerminal(t *testing.T) {
 		}
 		expect(t, row.tool+" "+row.args+" picked", strings.Join(picked, " "), row.picked)
 		term.took()
+	}
+}
+
+// A detached open starts or finds the chat and moves no terminal to it.
+func TestADetachedOpenShowsTheChatToNobody(t *testing.T) {
+	reg, _ := fleet(t)
+	term := &fakeTerminal{}
+	withFakes(t, term)
+	if _, err := run(t, reg, nil, "new", `{"name":"d1","directory":"/work/d","bin":"/opt/claude"}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		args, want string
+	}{
+		{`{"chat":"d1"}`, `from "fake:caller"`},
+		{`{"chat":"d1","detached":true}`, `from ""`},
+	} {
+		term.took()
+		if _, err := run(t, reg, nil, "open", row.args); err != nil {
+			t.Fatal(err)
+		}
+		if calls := term.took(); len(calls) != 1 || !strings.HasSuffix(calls[0], row.want) {
+			t.Errorf("open %s = %q; want one show ending %q", row.args, calls, row.want)
+		}
+	}
+}
+
+// An open answers before the chat's session has reported, and until then the
+// chat still counts as ended.
+func TestAVerbRightBehindAnOpenTakesTheChatAsRunning(t *testing.T) {
+	for _, row := range []struct {
+		tool, args, want string
+	}{
+		{"end", `{"chat":"q1"}`, `ended "q1"`},
+		{"kill", `{"chat":"q1"}`, `"q1"`},
+		{"open", `{"chat":"q1"}`, `opened "q1"`},
+		{"reload", `{"chat":"q1","force":true}`, `reloading "q1"`},
+	} {
+		t.Run(row.tool, func(t *testing.T) {
+			reg, _ := fleet(t)
+			term := &fakeTerminal{}
+			withFakes(t, term)
+			if _, err := run(t, reg, nil, "new", `{"name":"q1","directory":"/work/q","bin":"/opt/claude"}`); err != nil {
+				t.Fatal(err)
+			}
+			for _, tool := range []string{"end", "open"} {
+				if _, err := run(t, reg, nil, tool, `{"chat":"q1"}`); err != nil {
+					t.Fatal(err)
+				}
+			}
+			q1 := byName(t, reg, "q1")
+			if q1.Running() {
+				t.Fatalf("an open whose session said nothing yet = %+v; want it ended still", q1)
+			}
+			term.took()
+			term.looked = func() {
+				term.looked = nil
+				if _, err := reg.Record(context.Background(), registry.Event{Kind: registry.Start, Source: "resume", Engine: "claude", SessionID: "s-q1", ChatID: q1.ChatID, Terminal: q1.Terminal}); err != nil {
+					t.Error(err)
+				}
+			}
+			res, err := run(t, reg, nil, row.tool, row.args)
+			if err != nil || !strings.Contains(res.Text, row.want) || strings.Contains(res.Text, "had ended") {
+				t.Errorf("%s = %q, %v; want it to act on the running chat: %q", row.tool, res.Text, err, row.want)
+			}
+			for _, call := range term.took() {
+				if strings.HasPrefix(call, "spawn") {
+					t.Errorf("%s started the chat a second time: %s", row.tool, call)
+				}
+			}
+		})
+	}
+}
+
+func TestAVerbBehindAnOpenThatDiedSaysSo(t *testing.T) {
+	reg, _ := fleet(t)
+	term := &fakeTerminal{}
+	withFakes(t, term)
+	if _, err := run(t, reg, nil, "new", `{"name":"q2","directory":"/work/q","bin":"/opt/claude"}`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tool := range []string{"end", "open"} {
+		if _, err := run(t, reg, nil, tool, `{"chat":"q2"}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	term.dead = true
+	if _, err := run(t, reg, nil, "end", `{"chat":"q2"}`); !errors.Is(err, ErrNotRunning) {
+		t.Errorf("end = %v; want ErrNotRunning", err)
 	}
 }
 

@@ -13,7 +13,7 @@ import (
 )
 
 // A closed chat is woken only by mail that asks for it, one headless turn at a
-// time, and never once it is killed.
+// time; once it is killed, only by a schedule, which brings it back.
 func TestWakingMailRunsAClosedChatsTurn(t *testing.T) {
 	ctx := context.Background()
 	reg, chats := fleet(t)
@@ -71,13 +71,17 @@ func TestWakingMailRunsAClosedChatsTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// a killed chat is never woken
+	// a killed chat stays closed for a message, and a waking schedule brings it back
 	if _, err := run(t, reg, nil, "kill", `{"chat":"gamma"}`); err != nil {
 		t.Fatal(err)
 	}
 	took()
-	due(gamma.ChatID, true)
+	due(gamma.ChatID, false)
 	expect(t, "killed", took(), []string(nil))
+	due(gamma.ChatID, true)
+	expect(t, "killed, a waking schedule", took(), []string{"turn --chat " + gamma.ChatID})
+	c, err := reg.Get(ctx, gamma.ChatID)
+	expect(t, "its kill", []any{c.KilledAt, err}, []any{int64(0), nil})
 }
 
 func TestAWakingScheduleDeliversToAClosedChat(t *testing.T) {

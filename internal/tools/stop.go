@@ -63,6 +63,10 @@ func exitChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat
 }
 
 func requestKill(ctx context.Context, reg *registry.Registry, c registry.Chat, now bool) (Result, error) {
+	c, err := begun(ctx, reg, c)
+	if err != nil {
+		return Result{}, err
+	}
 	if !c.Running() {
 		at := time.Now().UnixMilli()
 		c, err := reg.Set(ctx, c.ChatID, registry.Patch{KilledAt: &at})
@@ -79,8 +83,7 @@ func requestKill(ctx context.Context, reg *registry.Registry, c registry.Chat, n
 		return stopResult(ctx, reg, c, "stopped", "killed %q (%s): it had no turn running")
 	}
 	at := time.Now().UnixMilli()
-	c, err := reg.Set(ctx, c.ChatID, registry.Patch{KillAt: &at})
-	if err != nil {
+	if c, err = reg.Set(ctx, c.ChatID, registry.Patch{KillAt: &at}); err != nil {
 		return Result{}, err
 	}
 	w := []string{"--chat", c.ChatID}
@@ -123,6 +126,9 @@ func unkill(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args 
 func end(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
 	c, err := chatArgument(ctx, reg, "end", args)
 	if err != nil {
+		return Result{}, err
+	}
+	if c, err = begun(ctx, reg, c); err != nil {
 		return Result{}, err
 	}
 	if !c.Running() {

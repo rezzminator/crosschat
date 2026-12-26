@@ -414,3 +414,33 @@ func TestClaudeRetuneRefusesBeforeAnyRoute(t *testing.T) {
 		}
 	}
 }
+
+// A stored chat takes the title record Claude's own /rename writes, on a line
+// of its own though the last one was cut; one with no transcript is told so.
+func TestClaudeRenamesAStoredChatInItsTranscript(t *testing.T) {
+	home := t.TempDir()
+	path := filepath.Join(home, "projects", "-work", "s-1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"type":"user"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := registry.Chat{ChatID: "c1", Engine: "claude", SessionID: "s-1", Home: home, State: registry.StateEnded}
+	for _, name := range []string{"one", "two (before --new)"} {
+		if err := (Claude{}).Rename(context.Background(), c, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := os.ReadFile(path)
+	want := `{"type":"user"}` + "\n" + `{"customTitle":"one","sessionId":"s-1","type":"custom-title"}` + "\n" +
+		`{"customTitle":"two (before --new)","sessionId":"s-1","type":"custom-title"}` + "\n"
+	if err != nil || string(got) != want {
+		t.Fatalf("transcript = %q, %v; want %q", got, err, want)
+	}
+	c.SessionID = "s-2"
+	var noRoute *ErrNoRoute
+	if err := (Claude{}).Rename(context.Background(), c, "x"); !errors.As(err, &noRoute) {
+		t.Fatalf("Rename without a transcript = %v; want ErrNoRoute", err)
+	}
+}

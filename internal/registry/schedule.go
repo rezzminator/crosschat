@@ -87,9 +87,22 @@ func (r *Registry) RemoveSchedule(ctx context.Context, id int64) error {
 	return nil
 }
 
+// moveSchedules hands every schedule still to fire for a chat to the chat that took its place (arguments:
+// new, new, old), id, times and text kept; one the chat set for itself is then set by its successor. A
+// fired once schedule stays as history, and those the chat set for others stay as they are.
+const moveSchedules = "UPDATE schedule SET to_chat = ?, from_chat = CASE from_chat WHEN to_chat THEN ? ELSE from_chat END WHERE to_chat = ? AND next_at > 0"
+
+// MoveSchedules hands chat from's schedules to chat to.
+func (r *Registry) MoveSchedules(ctx context.Context, from, to string) error {
+	if _, err := r.db.ExecContext(ctx, moveSchedules, to, to, from); err != nil {
+		return fmt.Errorf("move the schedules of chat %s to %s: %w", from, to, err)
+	}
+	return nil
+}
+
 // FireDue turns every schedule due at now into a message, in one transaction:
 // a once schedule is marked fired and dropped 30 days later, a repeating one
-// moves to its first time after now. It returns the chats that got mail, once each.
+// moves to its first time after now, and a waking one lifts its chat's kill. It returns the chats that got mail, once each.
 func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error) {
 	ms := now.UnixMilli()
 	var chats []string
@@ -113,6 +126,12 @@ func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error)
 			}
 			if _, err := post(ctx, tx, Mail{To: Chat{ChatID: s.ToChat}, From: from, FromLabel: "schedule #" + strconv.FormatInt(s.ID, 10), Body: s.Body, ScheduleID: s.ID, Wake: s.Wake}, ms); err != nil {
 				return fmt.Errorf("fire schedule %d: %w", s.ID, err)
+			}
+			if s.Wake {
+				// Waking a killed chat brings it back, as opening it does.
+				if _, err := tx.ExecContext(ctx, "UPDATE chat SET killed_at = 0 WHERE chat_id = ?", s.ToChat); err != nil {
+					return fmt.Errorf("fire schedule %d: lift the kill of its chat: %w", s.ID, err)
+				}
 			}
 			next := -ms
 			if s.EveryMS > 0 {

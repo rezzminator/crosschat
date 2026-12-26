@@ -247,6 +247,26 @@ func TestRecordEndsTheChatANewSessionReplaced(t *testing.T) {
 	}
 }
 
+// A replaced chat's own process ends after its place was given away: that end keeps the reason, a
+// deliberate one still takes it.
+func TestRecordKeepsAReplacedChatsReasonThroughItsProcessEnd(t *testing.T) {
+	ctx := context.Background()
+	for _, row := range []struct{ source, want string }{{"other", "replaced"}, {"", "replaced"}, {"killed", "killed"}} {
+		r := openTemp(t)
+		var c Chat
+		for _, e := range []Event{{Kind: Start}, {Kind: End, Source: "replaced"}, {Kind: End, Source: row.source}} {
+			e.Engine, e.SessionID = "claude", "s"
+			var err error
+			if c, err = r.Record(ctx, e); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if c.State != StateEnded || c.EndReason != row.want {
+			t.Errorf("after an End %q = %s %q; want ended %q", row.source, c.State, c.EndReason, row.want)
+		}
+	}
+}
+
 func TestRecordRefusesMalformedEventsAndCutsLongText(t *testing.T) {
 	ctx := context.Background()
 	r := openTemp(t)
@@ -276,8 +296,8 @@ func TestRecordRefusesMalformedEventsAndCutsLongText(t *testing.T) {
 	if c, err = r.Record(ctx, Event{Kind: Stop, Engine: "claude", SessionID: "x", Answer: exact}); err != nil || c.LastAnswer != exact {
 		t.Fatalf("answer of exactly MaxText bytes stored as %d bytes, %v; want it whole", len(c.LastAnswer), err)
 	}
-	if c.Origin != "adopted" || c.DisplayName() != "chat-"+c.ChatID[:2] {
-		t.Fatalf("chat first seen at a prompt: origin %q, display %q; want adopted, chat-%s", c.Origin, c.DisplayName(), c.ChatID[:2])
+	if c.Origin != "adopted" || c.DisplayName() != "chat-"+c.ChatID[len(c.ChatID)-4:] {
+		t.Fatalf("chat first seen at a prompt: origin %q, display %q; want adopted, chat-%s", c.Origin, c.DisplayName(), c.ChatID[len(c.ChatID)-4:])
 	}
 }
 
@@ -682,6 +702,9 @@ func TestAStartThatResumesAKnownSessionLeavesOneChat(t *testing.T) {
 	if _, err := r.Post(ctx, Mail{To: minted, Body: "hello"}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := r.AddSchedule(ctx, Schedule{ToChat: minted.ChatID, FromChat: minted.ChatID, Body: "later", NextAt: 4102444800000}); err != nil {
+		t.Fatal(err)
+	}
 	host := Event{Kind: Start, Engine: "claude", SessionID: "s1", Source: "resume", ChatID: minted.ChatID, HostPID: 42, HostStart: "9"}
 	got, err := r.Record(ctx, host)
 	if err != nil {
@@ -692,6 +715,9 @@ func TestAStartThatResumesAKnownSessionLeavesOneChat(t *testing.T) {
 	}
 	if mail, err := r.Claim(ctx, known.ChatID, ByHook); err != nil || len(mail) != 1 || mail[0].Body != "hello" {
 		t.Errorf("mail of the resumed chat = %+v, %v; want the minted one's", mail, err)
+	}
+	if all, err := r.Schedules(ctx, false); err != nil || len(all) != 1 || all[0].ToChat != known.ChatID || all[0].FromChat != known.ChatID {
+		t.Errorf("schedules of the resumed chat = %+v, %v; want the minted one's", all, err)
 	}
 	host.SessionID, host.Source = "s2", "clear"
 	if got, err = r.Record(ctx, host); err != nil || got.ChatID != known.ChatID {

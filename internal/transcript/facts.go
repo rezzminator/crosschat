@@ -32,6 +32,7 @@ type Facts struct {
 	Model, Effort string
 	ContextTokens int64 // what the last request filled of the context window
 	ContextWindow int64
+	Newest        Entry // the newest entry, zero without one
 }
 
 // factsTail is how much of a transcript file Facts reads, from its end: a
@@ -71,7 +72,7 @@ func FactsOf(c registry.Chat) (Facts, error) {
 }
 
 // fileFacts folds the tail of the transcript file at path with fold.
-func fileFacts(path string, fold func(f *Facts, line []byte)) (Facts, error) {
+func fileFacts(path string, fold func(f *Facts, line []byte), parse func(line []byte) []Entry) (Facts, error) {
 	lines, err := TailLines(path, factsTail)
 	if err != nil {
 		return Facts{}, fmt.Errorf("read transcript %s: %w", path, err)
@@ -80,6 +81,11 @@ func fileFacts(path string, fold func(f *Facts, line []byte)) (Facts, error) {
 	for _, line := range lines {
 		if len(bytes.TrimSpace(line)) > 0 {
 			fold(&f, line)
+		}
+	}
+	for i := len(lines) - 1; i >= 0 && f.Newest.Role == ""; i-- {
+		if entries := parse(lines[i]); len(entries) > 0 {
+			f.Newest = entries[len(entries)-1]
 		}
 	}
 	return f, nil
@@ -104,7 +110,7 @@ func (claudeReader) Facts(c registry.Chat) (Facts, error) {
 	if err != nil {
 		return Facts{}, err
 	}
-	return fileFacts(path, claudeFact)
+	return fileFacts(path, claudeFact, claudeEntries)
 }
 
 // claudeFact folds one session line. An answer is assistant text whose
@@ -158,7 +164,7 @@ func (codexReader) Facts(c registry.Chat) (Facts, error) {
 	if err != nil {
 		return Facts{}, err
 	}
-	f, err := fileFacts(path, codexFact)
+	f, err := fileFacts(path, codexFact, codexEntries)
 	if err == nil && f.Directory == "" {
 		var meta CodexMeta
 		if meta, err = ReadCodexMeta(path); err == nil {
@@ -245,6 +251,9 @@ func (opencodeReader) Facts(c registry.Chat) (Facts, error) {
 	}
 	f := Facts{Turn: TurnEnded}
 	for _, m := range msgs {
+		if entries := m.entries(s.lay.version); len(entries) > 0 {
+			f.Newest = entries[len(entries)-1]
+		}
 		if m.role == RoleUser {
 			f.said(m.entries(s.lay.version), RoleUser)
 			f.Turn = TurnOpen

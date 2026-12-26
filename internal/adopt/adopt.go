@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/paths"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -75,7 +76,7 @@ func scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err err
 		switch {
 		case errors.Is(err, engine.ErrNoSession):
 			unnamed = append(unnamed, fmt.Errorf("%s process %d: %w", name, p.PID, err))
-		case err == nil || !proc.Alive(p.PID, p.Start): // one that ended meanwhile is no chat
+		case err == nil || errors.Is(err, proc.ErrNoProcess) || !proc.Alive(p.PID, p.Start): // one that ended meanwhile is no chat
 		case errors.Is(err, errHidden):
 			unnamed = append(unnamed, fmt.Errorf("%s process %d: %w", name, p.PID, err))
 		default:
@@ -96,9 +97,13 @@ func adopterOf(args []string) (string, engine.Adopter) {
 	return "", nil
 }
 
+// environment is how one reads a process's environment: a test ends the
+// process between the listing and that read.
+var environment = proc.Env
+
 // one records the chat of process p, when it is ours and has none loaded.
 func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adopter, p proc.Process, state string) error {
-	env, err := proc.Env(p.PID)
+	env, err := environment(p.PID)
 	if errors.Is(err, fs.ErrPermission) {
 		return fmt.Errorf("%w: %w", errHidden, err)
 	}
@@ -116,8 +121,11 @@ func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adop
 	}
 	if adapter.PID != 0 { // a server chats share may only deliver this one's mail
 		up, err := proc.Ancestors(adapter.PID)
-		if err != nil || slices.ContainsFunc(up, func(a proc.Process) bool { return a.PID == p.PID }) {
+		if err != nil {
 			return err
+		}
+		if slices.ContainsFunc(up, func(a proc.Process) bool { return a.PID == p.PID }) {
+			return learnLaunch(ctx, reg, name, a, p, env)
 		}
 	}
 	dir, dirErr := proc.Dir(p.PID)
@@ -149,16 +157,39 @@ func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adop
 		}
 		e.Terminal = string(ref)
 	}
-	if held && e.Kind == registry.Refresh && same(c, e) {
-		return nil
+	if !held || e.Kind != registry.Refresh || !same(c, e) {
+		if c, err = reg.Record(ctx, e); err != nil {
+			return err
+		}
 	}
-	if c, err = reg.Record(ctx, e); err != nil {
+	return keepLaunch(ctx, reg, c, found.Launch)
+}
+
+// learnLaunch keeps how p was started for the one chat it runs, whose own
+// events tell everything else of it and no hook tells this.
+func learnLaunch(ctx context.Context, reg *registry.Registry, name string, a engine.Adopter, p proc.Process, env map[string]string) error {
+	chats, err := reg.OnHost(ctx, name, p.PID, p.Start)
+	if err != nil || len(chats) != 1 || chats[0].Launch != "" {
 		return err
 	}
-	if c.Launch == "" {
-		raw := found.Launch.Encode()
-		_, err = reg.Set(ctx, c.ChatID, registry.Patch{Launch: &raw})
+	dir, dirErr := proc.Dir(p.PID)
+	found, err := a.Adopt(engine.Running{Process: p, Env: env, Dir: dir})
+	if errors.Is(err, engine.ErrNotAChat) {
+		return nil
 	}
+	if err != nil {
+		return errors.Join(err, dirErr)
+	}
+	return keepLaunch(ctx, reg, chats[0], found.Launch)
+}
+
+// keepLaunch stores spec as how c was started, unless that is known.
+func keepLaunch(ctx context.Context, reg *registry.Registry, c registry.Chat, spec launch.Spec) error {
+	if c.Launch != "" {
+		return nil
+	}
+	raw := spec.Encode()
+	_, err := reg.Set(ctx, c.ChatID, registry.Patch{Launch: &raw})
 	return err
 }
 
@@ -199,6 +230,10 @@ func place(ctx context.Context, reg *registry.Registry, e *registry.Event, geten
 	return registry.Chat{Engine: e.Engine, SessionID: e.SessionID, Home: e.Home, TranscriptPath: e.TranscriptPath}, false, nil
 }
 
+// tick is how far a file's time may lag the clock: the kernel stamps a write
+// with its last timer tick.
+const tick = 10 * time.Millisecond
+
 // say adds what the chat's transcript says to e, unless the file has not
 // changed since the chat was last written. A chat with no transcript yet has
 // said nothing.
@@ -222,11 +257,14 @@ func say(e *registry.Event, c registry.Chat) error {
 			return err
 		}
 		e.TranscriptPath = c.TranscriptPath
-	} else if info, err := os.Stat(c.TranscriptPath); err == nil && e.Kind == registry.Refresh && e.Engine != "opencode" && info.ModTime().UnixMilli() < c.UpdatedAt {
+	} else if info, err := os.Stat(c.TranscriptPath); err == nil && e.Kind == registry.Refresh && e.Engine != "opencode" && info.ModTime().Add(tick).UnixMilli() < c.UpdatedAt {
 		return nil
 	}
 	e.At = time.Now() // before the read: what is written after it is read next time
 	f, err := r.Facts(c)
+	if errors.Is(err, transcript.ErrNotFound) { // the path is known before the file is written
+		return nil
+	}
 	if err != nil {
 		return err
 	}

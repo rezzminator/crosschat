@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/adopt"
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/launch"
@@ -136,6 +137,27 @@ func spawn(ctx context.Context, reg *registry.Registry, backend terminal.Backend
 	return reg.Set(ctx, c.ChatID, registry.Patch{Hosting: &pane, Terminal: &t, HostGone: c.HostPID})
 }
 
+// begun is c once it runs: a chat an open launched counts as ended until its
+// session reports, so a verb right behind that open gives it deliveryWait while
+// its new terminal is up. Any other chat is returned as it is.
+func begun(ctx context.Context, reg *registry.Registry, c registry.Chat) (registry.Chat, error) {
+	// spawn alone leaves an ended chat with a terminal and no process.
+	if c.Running() || c.Hosting != registry.HostingPane || c.HostPID != 0 || c.Terminal == "" {
+		return c, nil
+	}
+	b, ref, err := paneOf(c)
+	if err != nil {
+		return c, nil // a terminal nothing drives any more holds no start
+	}
+	return waitIdle(ctx, reg, c.ChatID, deliveryPoll, deliveryWait, func(now registry.Chat) bool {
+		if now.Running() {
+			return true
+		}
+		up, err := b.Alive(ctx, ref)
+		return err == nil && !up
+	})
+}
+
 // postTo stores one message to c from caller and starts c's turn runner
 // when c is headless: the step every message insert takes.
 func postTo(ctx context.Context, reg *registry.Registry, c registry.Chat, caller *registry.Chat, m registry.Mail) (int64, error) {
@@ -163,6 +185,21 @@ func chatOrCaller(ctx context.Context, reg *registry.Registry, tool, text string
 		return registry.Chat{}, fmt.Errorf("%s: the caller is not a chat; name one with chat", tool)
 	}
 	return *caller, nil
+}
+
+// launchOf is how c was started. A chat its hooks reported has told no command
+// line yet: a scan reads it off the running process, so its flags are not lost.
+func launchOf(ctx context.Context, reg *registry.Registry, c registry.Chat) (launch.Spec, error) {
+	if c.Launch == "" && c.Running() {
+		if _, err := adopt.Scan(ctx, reg); err != nil {
+			jsonlog.Error("tools", "a chat's start flags may be lost: not every running engine process could be read", "chat", c.ChatID, "error", err.Error())
+		}
+		var err error
+		if c, err = reg.Get(ctx, c.ChatID); err != nil {
+			return launch.Spec{}, err
+		}
+	}
+	return launch.Decode(c.Launch)
 }
 
 // runnerLive reports whether c has a headless turn in flight.
@@ -383,6 +420,8 @@ type openArgs struct {
 	InPlace bool `json:"in_place"`
 	// Terminal is the backend a resumed chat gets its window in, "" = auto; a running chat's window stays where it is.
 	Terminal string `json:"terminal"`
+	// Detached shows the chat to nobody: the result says how to see it, and no terminal moves to it.
+	Detached bool `json:"detached"`
 }
 
 // named is the backend a.Terminal names, nil for auto. A named terminal that
@@ -399,6 +438,15 @@ func (a openArgs) named(tool string) (terminal.Backend, error) {
 		return nil, fmt.Errorf("%s: --here runs the chat in this terminal: give --here or --terminal, not both", tool)
 	}
 	return terminalPick(a.Terminal)
+}
+
+// show brings the pane in front of the caller, or, detached, only answers
+// what a terminal runs to see it.
+func (a openArgs) show(ctx context.Context, b terminal.Backend, ref terminal.Ref) ([]string, error) {
+	if a.Detached {
+		return b.Show(ctx, ref, "")
+	}
+	return showHere(ctx, b, ref)
 }
 
 // openChat is `open`: show a running pane chat; resume a headless or ended
@@ -422,12 +470,16 @@ func openChat(ctx context.Context, reg *registry.Registry, _ *registry.Chat, arg
 // open shows or resumes c; backend is the one a names, nil for auto.
 func open(ctx context.Context, reg *registry.Registry, c registry.Chat, a openArgs, backend terminal.Backend, verb string) (Result, error) {
 	var d launchData
+	c, err := begun(ctx, reg, c)
+	if err != nil {
+		return Result{}, err
+	}
 	if c.Running() && c.Hosting == registry.HostingPane {
 		backend, ref, err := paneOf(c)
 		if err != nil {
 			return Result{}, err
 		}
-		if d.Attach, err = showHere(ctx, backend, ref); err != nil {
+		if d.Attach, err = a.show(ctx, backend, ref); err != nil {
 			return Result{}, err
 		}
 		return launchResult(ctx, reg, c, verb, d)
@@ -463,7 +515,7 @@ func open(ctx context.Context, reg *registry.Registry, c registry.Chat, a openAr
 	if c, err = spawn(ctx, reg, backend, c, cmd); err != nil {
 		return Result{}, err
 	}
-	if d.Attach, err = showHere(ctx, backend, terminal.Ref(c.Terminal)); err != nil {
+	if d.Attach, err = a.show(ctx, backend, terminal.Ref(c.Terminal)); err != nil {
 		return Result{}, err
 	}
 	return launchResult(ctx, reg, c, verb, d)
@@ -532,7 +584,7 @@ func branch(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if err != nil {
 		return Result{}, err
 	}
-	spec, err := launch.Decode(from.Launch)
+	spec, err := launchOf(ctx, reg, from)
 	if err != nil {
 		return Result{}, err
 	}
@@ -615,6 +667,8 @@ type reloadArgs struct {
 	Hide      bool     `json:"hide"` // with new: the chat left behind is hidden as kill hides one
 	Then      []string `json:"then"` // each sent once the turn before it ended
 	Force     bool     `json:"force"`
+	// Typed is a reload the person typed in the chat itself: a draft its input shows now was parked and brought back.
+	Typed bool `json:"typed"`
 }
 
 // reload is `reload`: retune in place where the engine can; a headless chat
@@ -647,6 +701,9 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if err != nil {
 		return Result{}, err
 	}
+	if c, err = begun(ctx, reg, c); err != nil {
+		return Result{}, err
+	}
 	eng, _, err := launcherOf(c.Engine)
 	if err != nil {
 		return Result{}, err
@@ -665,7 +722,7 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 			return Result{}, err
 		}
 	}
-	spec, err := launch.Decode(c.Launch)
+	spec, err := launchOf(ctx, reg, c)
 	if err != nil {
 		return Result{}, err
 	}
@@ -683,7 +740,7 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		if err != nil {
 			return Result{}, err
 		}
-		if !a.Force {
+		if !a.Force && !a.Typed {
 			if err := inputClear(ctx, eng, b, ref, c.ChatID); err != nil {
 				return Result{}, err
 			}
@@ -703,15 +760,20 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		}
 	}
 	if c.Hosting == registry.HostingHeadless || !c.Running() {
+		unmoved := ""
 		if a.New {
-			if err := replaced(ctx, reg, c, a.Hide); err != nil {
+			if unmoved, err = replaced(ctx, reg, c, target.ChatID, a.Hide); err != nil {
 				return Result{}, err
 			}
 		}
 		if err := postChain(ctx, reg, target, caller, "", 0, a.Then); err != nil {
 			return Result{}, err
 		}
-		return launchResult(ctx, reg, target, "reloaded", launchData{})
+		res, err := launchResult(ctx, reg, target, "reloaded", launchData{})
+		if err == nil && unmoved != "" {
+			res.Text += "; " + unmoved
+		}
+		return res, err
 	}
 	w := []string{"--chat", c.ChatID}
 	if a.Force {
@@ -738,7 +800,18 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 
 // inputClear refuses a reload that would lose what a person typed: two looks,
 // as a suggestion is told from a draft only once it stood still between them.
+// A chat that shows no input yet, as one just started, is given deliveryWait to
+// draw it.
 func inputClear(ctx context.Context, eng engine.Engine, b terminal.Backend, ref terminal.Ref, chatID string) error {
+	for deadline := time.Now().Add(deliveryWait); time.Now().Before(deadline); {
+		// An unreadable screen is refused below, in words.
+		if shown, err := engine.InputShown(ctx, eng, b, ref); shown || err != nil {
+			break
+		}
+		if err := sleep(ctx, deliveryPoll); err != nil {
+			return err
+		}
+	}
 	for look := 0; ; look++ {
 		free, err := engine.InputFree(ctx, eng, b, ref)
 		if err != nil {
@@ -756,13 +829,48 @@ func inputClear(ctx context.Context, eng engine.Engine, b terminal.Backend, ref 
 	}
 }
 
-// replaced ends c, whose place a reload gave to a new chat.
-func replaced(ctx context.Context, reg *registry.Registry, c registry.Chat, hide bool) error {
-	c, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "replaced"})
+// leftSuffix marks the name of a chat `reload --new` left behind.
+const leftSuffix = " (before --new)"
+
+// keepsName reports whether the chat that takes c's place takes its name too:
+// a title an engine made up of what was said belongs to that conversation.
+func keepsName(c registry.Chat) bool { return c.Name != "" && c.NameSource == "user" }
+
+// replaced ends c, whose place a reload gave to the chat newID. The name a
+// person gave c goes with the place, so it reaches the chat that runs, and c
+// is named as the one left behind. Its engine's own title follows; one that
+// cannot be set is logged, as the reload itself is done. The schedules still to
+// fire for c go to newID too; a move that fails is logged and returned as
+// unmoved, a sentence for the caller, never as the reload's failure.
+func replaced(ctx context.Context, reg *registry.Registry, c registry.Chat, newID string, hide bool) (unmoved string, _ error) {
+	if err := reg.MoveSchedules(ctx, c.ChatID, newID); err != nil {
+		unmoved = fmt.Sprintf("the schedules of chat %s did NOT move to chat %s: %v", c.ChatID, newID, err)
+		jsonlog.Error("tools", unmoved, "chat", c.ChatID, "successor", newID, "error", err.Error())
+	}
+	end := registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "replaced"}
+	name := c.Name
+	named := keepsName(c)
+	if named {
+		end.Name, end.NameSource = name+leftSuffix, "user"
+	}
+	c, err := reg.Record(ctx, end)
 	if err == nil && hide {
 		_, err = reg.Set(ctx, c.ChatID, registry.Patch{KilledAt: &c.EndedAt})
 	}
-	return err
+	if err != nil || !named {
+		return unmoved, err
+	}
+	target, err := reg.Get(ctx, newID)
+	if err != nil {
+		return unmoved, err
+	}
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Refresh, Engine: target.Engine, SessionID: target.SessionID, Name: name, NameSource: "user"}); err != nil {
+		return unmoved, err
+	}
+	if _, err := pushName(ctx, c, c.Name); err != nil {
+		jsonlog.Error("tools", "the chat a reload left behind keeps its old title in its engine", "chat", c.ChatID, "name", c.Name, "error", err.Error())
+	}
+	return unmoved, nil
 }
 
 // postChain stores bodies for c, each held until the turn of the one before

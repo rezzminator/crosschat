@@ -157,6 +157,10 @@ func TestMCPVerbsComeFromTheVerbTable(t *testing.T) {
 	if code != 4 || text != "crosschat: no chat matches \"nobody\"" || data != nil {
 		t.Errorf("resolve nobody over MCP = %d, %q, %v; want 4 and the error line", code, text, data)
 	}
+	code, text, data = mcpVerbs("1.2.3").Run(context.Background(), []string{"new", "--here"})
+	if code != 2 || text != "crosschat new: --here makes this process the chat's engine: it prints no --json and serves no MCP client" || data != nil {
+		t.Errorf("new --here over MCP = %d, %q, %v; want 2 and the refusal", code, text, data)
+	}
 }
 
 func TestLifecycleVerbsRefuseWhatTheyCannotRun(t *testing.T) {
@@ -172,6 +176,8 @@ func TestLifecycleVerbsRefuseWhatTheyCannotRun(t *testing.T) {
 		{[]string{"reload", "--chat", "x", "word"}, 2, "crosschat reload: takes no arguments before --; engine arguments follow --\n"},
 		{[]string{"new", "--here", "--terminal", "tmux"}, 1, "crosschat: new: --here runs the chat in this terminal: give no --terminal, --attach or --wait beside it\n"},
 		{[]string{"new", "--here", "--attach"}, 1, "crosschat: new: --here runs the chat in this terminal: give no --terminal, --attach or --wait beside it\n"},
+		{[]string{"new", "--here", "--wait", "1", "x"}, 1, "crosschat: new: --here runs the chat in this terminal: give no --terminal, --attach or --wait beside it\n"},
+		{[]string{"new", "--here", "--json"}, 2, "crosschat new: --here makes this process the chat's engine: it prints no --json and serves no MCP client\n"},
 		{[]string{"new", "--terminal", "none", "--first", "-c"}, 1, "crosschat: new: arguments of the first start alone need a terminal: a headless chat starts anew at each turn\n"},
 		{[]string{"new", "--progress", "x"}, 2, "crosschat new: --progress needs --wait\n"},
 		{[]string{"new", "--wait", "5"}, 1, "crosschat: new: wait needs a prompt to wait for, and settle needs wait\n"},

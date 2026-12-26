@@ -128,6 +128,8 @@ test("session events and the prompt hook become the lines of the protocol", asyn
   await hooks.event({ event: updated }); // same title as at creation: no line
   updated.properties.info.title = "Greeting";
   await hooks.event({ event: updated });
+  updated.properties.info.title = "Mine"; // a title over a real one is a person's
+  await hooks.event({ event: updated });
   await hooks.event({ event: { type: "session.deleted", properties: { info: { id: SID } } } });
   await hooks.dispose();
   await waitFor("watch closed", () => fakeLines().some((l) => l.closed));
@@ -136,10 +138,23 @@ test("session events and the prompt hook become the lines of the protocol", asyn
     { op: "prompt", session: SID, text: "say\nhi", model: "opencode/deepseek-v4.1-flash-free" },
     { op: "stop", session: SID, answer: "hi there" },
     { op: "title", session: SID, title: "Greeting" },
+    { op: "title", session: SID, title: "Mine", renamed: true },
     { op: "end", session: SID, reason: "deleted" },
   ]);
   assert.deepEqual(client.calls.messages, [{ path: { id: SID } }]);
   assert.deepEqual(fakeLines()[0].argv, ["watch", "--engine", "opencode", "--host-pid", String(process.pid)]);
+});
+
+test("a title set before the first prompt is a person's", async () => {
+  reset();
+  const hooks = await load({ client: fakeClient({ messages }) });
+  const updated = fixture("session.updated.json");
+  await hooks.event({ event: fixture("session.created.json") });
+  updated.properties.info.title = "Mine";
+  await hooks.event({ event: updated });
+  await hooks.dispose();
+  await waitFor("watch closed", () => fakeLines().some((l) => l.closed));
+  assert.deepEqual(watchLines().at(-1), { op: "title", session: SID, title: "Mine", renamed: true });
 });
 
 test("an inject line is answered by promptAsync and an ack, a refused one by a failed ack", async () => {

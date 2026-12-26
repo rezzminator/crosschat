@@ -156,7 +156,7 @@ func (tmuxBackend) Spawn(ctx context.Context, cmd Command, title, space string) 
 		return "", err
 	}
 	server, session := own(), spaceName(space)
-	format := []string{"-P", "-F", "#{socket_path}\t#{pane_id}"}
+	format := []string{"-P", "-F", "#{pane_id} #{socket_path}"}
 	newWindow := append(append([]string{"new-window", "-d", "-t", "=" + session + ":", "-n", title}, format...), tail...)
 	newSession := append(append([]string{"new-session", "-d", "-s", session, "-n", title}, format...), tail...)
 	var out string
@@ -169,7 +169,7 @@ func (tmuxBackend) Spawn(ctx context.Context, cmd Command, title, space string) 
 	if err != nil {
 		return "", errors.Join(err, removeScript(script))
 	}
-	socket, pane, ok := strings.Cut(out, "\t")
+	pane, socket, ok := strings.Cut(out, " ")
 	if !ok || socket == "" || pane == "" {
 		return "", errors.Join(fmt.Errorf("terminal: tmux printed %q for the new pane", out), removeScript(script))
 	}
@@ -353,6 +353,17 @@ func (b tmuxBackend) Place(ctx context.Context, ref Ref, space string) error {
 	return err
 }
 
+// windowRunes is the longest window name a tab shows whole.
+const windowRunes = 24
+
+// windowName is title as a tmux window shows it.
+func windowName(title string) string {
+	if runes := []rune(title); len(runes) > windowRunes {
+		return string(runes[:windowRunes])
+	}
+	return title
+}
+
 func (b tmuxBackend) Rename(ctx context.Context, ref Ref, title string) error {
 	server, pane, err := b.pane(ctx, ref)
 	if err != nil {
@@ -365,7 +376,7 @@ func (b tmuxBackend) Rename(ctx context.Context, ref Ref, title string) error {
 	if panes != "1" {
 		return ErrSharedWindow
 	}
-	_, err = run(ctx, server, "rename-window", "-t", pane, "--", title)
+	_, err = run(ctx, server, "rename-window", "-t", pane, "--", windowName(title))
 	return err
 }
 

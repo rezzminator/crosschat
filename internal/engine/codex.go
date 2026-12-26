@@ -75,23 +75,33 @@ func (Codex) SharedServer(host proc.Process) bool { return slices.Contains(host.
 // CodexName is the thread_name of the last line of the session index in
 // home whose id is session, read from the last 64 KiB; "" when it has none.
 func CodexName(home, session string) (string, error) {
+	names, err := codexNames(home, session)
+	if err != nil || len(names) == 0 {
+		return "", err
+	}
+	return names[0], nil
+}
+
+// codexNames are the names the index's tail gives the thread, newest first.
+func codexNames(home, session string) ([]string, error) {
 	lines, err := transcript.TailLines(filepath.Join(home, "session_index.jsonl"), codexIndexTail)
 	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
+		return nil, nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("read codex session index: %w", err)
+		return nil, fmt.Errorf("read codex session index: %w", err)
 	}
+	var names []string
 	for i := len(lines) - 1; i >= 0; i-- {
 		var line struct {
 			ID         string `json:"id"`
 			ThreadName string `json:"thread_name"`
 		}
 		if json.Unmarshal(lines[i], &line) == nil && line.ID == session {
-			return line.ThreadName, nil
+			names = append(names, line.ThreadName)
 		}
 	}
-	return "", nil
+	return names, nil
 }
 
 // Resumed is the thread of `codex … resume THREAD`: Codex fires no hook for
@@ -112,7 +122,8 @@ func (Codex) Resumed(host proc.Process) string {
 }
 
 // Refresh reads the thread's name from the session index (Codex does not say
-// who named it, so the source is engine) and, for a busy chat, whether its
+// who named it, so the source is engine, but a name written after the one the
+// chat goes by is a person's /rename) and, for a busy chat, whether its
 // rollout ends on an interrupted turn: an Escape fires no Stop hook, so the
 // rollout's turn_aborted is the only word that the turn is over.
 func (Codex) Refresh(ctx context.Context, c registry.Chat) (registry.Event, error) {
@@ -120,13 +131,17 @@ func (Codex) Refresh(ctx context.Context, c registry.Chat) (registry.Event, erro
 	if home == "" {
 		home = Codex{}.Home()
 	}
-	name, err := CodexName(home, c.SessionID)
+	names, err := codexNames(home, c.SessionID)
 	if err != nil {
 		return registry.Event{}, fmt.Errorf("codex refresh of chat %s: %w", c.ChatID, err)
 	}
 	var e registry.Event
-	if name != "" && !(name == c.Name && c.NameSource == "engine") {
-		e = registry.Event{Name: name, NameSource: "engine"}
+	switch {
+	case len(names) == 0 || names[0] == "":
+	case names[0] != c.Name && slices.Contains(names[1:], c.Name):
+		e = registry.Event{Name: names[0], NameSource: "user"}
+	case names[0] != c.Name || c.NameSource != "engine":
+		e = registry.Event{Name: names[0], NameSource: "engine"}
 	}
 	// An Escape ends a turn, a waiting one too, with no Stop hook; a prompt
 	// typed after it is recorded before its task_started reaches the rollout.

@@ -1,6 +1,7 @@
 package capture
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 
@@ -59,8 +60,11 @@ func claudeHook(input []byte, ancestors []proc.Process) (HookInput, error) {
 		e.Kind, e.Answer, e.Model, e.Effort = registry.Stop, in.LastAssistantMessage, in.Model, in.Effort.Level
 	case "StopFailure":
 		e.Kind, e.Error, e.Model = registry.Stop, in.Error, in.Model
-		if e.Error == "" {
-			e.Error = "the turn ended in an error"
+		switch {
+		case e.Error == "":
+			e.Error = cmp.Or(in.LastAssistantMessage, "the turn ended in an error")
+		case in.LastAssistantMessage != "": // the server's own words beside Claude's code for them
+			e.Error += ": " + in.LastAssistantMessage
 		}
 	case "SessionEnd":
 		if in.Reason == "clear" {

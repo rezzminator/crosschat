@@ -111,6 +111,15 @@ func (r *Registry) Hidden(ctx context.Context, hidden bool, limit int) ([]Chat, 
 	return r.query(ctx, "list ended chats", "SELECT "+chatColumns+" FROM chat WHERE state = 'ended' AND (killed_at > 0) = ? ORDER BY ended_at DESC, born_at DESC LIMIT ?", hidden, limit)
 }
 
+// KilledCount is how many chats a kill hid.
+func (r *Registry) KilledCount(ctx context.Context) (int, error) {
+	var count int
+	if err := r.db.QueryRowContext(ctx, "SELECT count(*) FROM chat WHERE killed_at > 0").Scan(&count); err != nil {
+		return 0, fmt.Errorf("count the killed chats: %w", err)
+	}
+	return count, nil
+}
+
 // Ended lists up to limit ended chats, the latest ended first.
 func (r *Registry) Ended(ctx context.Context, limit int) ([]Chat, error) {
 	return r.query(ctx, "list ended chats", "SELECT "+chatColumns+" FROM chat WHERE state = 'ended' ORDER BY ended_at DESC, born_at DESC LIMIT ?", limit)

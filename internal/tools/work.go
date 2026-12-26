@@ -276,6 +276,9 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 		if target, err = reg.Get(ctx, newID); err != nil {
 			return err
 		}
+		if keepsName(c) {
+			target.Name = c.Name
+		}
 	}
 	_, launcher, err := launcherOf(target.Engine)
 	if err != nil {
@@ -285,9 +288,8 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 	if err != nil {
 		return err
 	}
-	// The then text is the restarted process's first prompt: mail waiting at
-	// session start reaches it as context only, never as a turn. An engine
-	// that cannot resume with a prompt gets it as mail.
+	// The then text is the restarted process's first prompt, so its turn starts
+	// at once, waiting for no adapter to load. An engine that cannot resume with a prompt gets it as mail.
 	prompt := ""
 	if len(then) > 0 {
 		prompt = then[0]
@@ -303,7 +305,22 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 	}
 	// Respawn replaces the running process in place: stopping it first
 	// would close the pane.
+	// With newID the chat ends before its process does: what runs beside that process then reads a replaced
+	// chat, never one whose terminal merely went.
+	old := registry.Event{Engine: c.Engine, SessionID: c.SessionID}
+	if newID != "" {
+		end := old
+		end.Kind, end.Source = registry.End, "replaced"
+		if _, err := reg.Record(ctx, end); err != nil {
+			return err
+		}
+	}
 	if ref, err = b.Respawn(ctx, ref, prepare(tc, target, spec)); err != nil {
+		if newID != "" { // nothing was replaced: the chat runs on
+			old.Kind = registry.Start
+			_, revived := reg.Record(ctx, old)
+			err = errors.Join(err, revived)
+		}
 		return err
 	}
 	t := string(ref)
@@ -311,7 +328,7 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 		return err
 	}
 	if newID != "" {
-		if err := replaced(ctx, reg, c, hide); err != nil {
+		if _, err := replaced(ctx, reg, c, newID, hide); err != nil { // unmoved schedules are logged there
 			return err
 		}
 	}
