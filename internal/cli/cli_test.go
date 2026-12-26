@@ -138,8 +138,8 @@ func TestMCPVerbsComeFromTheVerbTable(t *testing.T) {
 			t.Errorf("verb %s served %v; want %v", v.name, ok, !unserved[v.name])
 		}
 	}
-	if _, ok := served["new"].Flags["attach"]; ok || !served["new"].Flags["engine"] {
-		t.Errorf("new's served flags = %v; want engine and no attach", served["new"].Flags)
+	if _, ok := served["new"].Flags["attach"]; !ok || !served["new"].Flags["engine"] {
+		t.Errorf("new's served flags = %v; want engine and attach", served["new"].Flags)
 	}
 	if got := served["reload"].Repeatable; !got["env"] || !got["then"] || len(got) != 2 {
 		t.Errorf("reload's repeatable flags = %v; want env and then", got)

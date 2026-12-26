@@ -116,8 +116,7 @@ func runNew(ctx context.Context, e env, c command) int {
 		}
 		ctx = progressTo(ctx, e)
 	}
-	attach := c.has("attach") && onTerminal(e)
-	args["attach"] = attach
+	args["attach"] = c.has("attach") // run by showAfter on a terminal, else handed back in the result
 	return withRegistry(ctx, e, func(reg *registry.Registry) int {
 		return showAfter(ctx, e, c, reg, nil, "new", args)
 	})

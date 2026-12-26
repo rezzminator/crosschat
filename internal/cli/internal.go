@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"strconv"
 	"strings"
@@ -121,23 +120,20 @@ func runMCP(ctx context.Context, e env, c command) int {
 var unserved = map[string]bool{"stream": true, "watch": true, "open": true, "switch": true, "hook": true, "mcp": true, "tool": true, "work": true}
 
 // mcpVerbs is every request/response verb, from the verb table, as the MCP
-// server serves it to a client that declares mcpserver.VerbsCapability;
-// new loses --attach (nothing to attach over MCP).
+// server serves it to a client that declares mcpserver.VerbsCapability.
 func mcpVerbs(version string) mcpserver.Verbs {
 	var list []mcpserver.Verb
 	for _, v := range verbs() {
 		if unserved[v.name] {
 			continue
 		}
-		flags := maps.Clone(v.flags)
-		delete(flags, "attach")
 		rep := map[string]bool{}
-		for f, takes := range flags {
+		for f, takes := range v.flags {
 			if takes && repeatable[f] {
 				rep[f] = true
 			}
 		}
-		list = append(list, mcpserver.Verb{Name: v.name, Usage: v.args, Flags: flags, Repeatable: rep})
+		list = append(list, mcpserver.Verb{Name: v.name, Usage: v.args, Flags: v.flags, Repeatable: rep})
 	}
 	return mcpserver.Verbs{List: list, Run: func(ctx context.Context, argv []string) (int, string, any) {
 		var out, errOut bytes.Buffer
