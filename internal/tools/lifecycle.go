@@ -491,7 +491,7 @@ func open(ctx context.Context, reg *registry.Registry, c registry.Chat, a openAr
 	if err != nil {
 		return Result{}, err
 	}
-	spec, err := launch.Decode(c.Launch)
+	spec, err := launchOf(ctx, reg, c)
 	if err != nil {
 		return Result{}, err
 	}
@@ -735,6 +735,9 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	}
 	raw := spec.Encode()
 	p := registry.Patch{Launch: &raw, Model: nonEmpty(a.Model), Effort: nonEmpty(a.Effort)}
+	if !a.New { // --new gives the folder to the successor; the chat it replaces keeps its own
+		p.Directory = nonEmpty(a.Directory)
+	}
 	if c.Hosting == registry.HostingPane && c.Running() {
 		b, ref, err := paneOf(c)
 		if err != nil {

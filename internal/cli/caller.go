@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -51,11 +52,17 @@ func detectCaller(ctx context.Context, reg *registry.Registry) (*registry.Chat, 
 	if chat != nil || err != nil {
 		return chat, err
 	}
-	if _, err := adopt.Scan(ctx, reg); err != nil {
-		return nil, fmt.Errorf("find the calling chat: %w", err)
+	// Another process that could not be read does not hide a caller the scan did record.
+	_, scanErr := scanRunning(ctx, reg)
+	chat, err = recordedCaller(ctx, reg)
+	if chat == nil && scanErr != nil {
+		return nil, fmt.Errorf("find the calling chat: %w", errors.Join(scanErr, err))
 	}
-	return recordedCaller(ctx, reg)
+	return chat, err
 }
+
+// scanRunning records the running chats no hook reported; a test replaces it.
+var scanRunning = adopt.Scan
 
 func recordedCaller(ctx context.Context, reg *registry.Registry) (*registry.Chat, error) {
 	if s := os.Getenv("CROSSCHAT_SESSION"); s != "" {

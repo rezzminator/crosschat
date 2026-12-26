@@ -91,6 +91,7 @@ func TestCodexRefreshReadsTheLastNameOfTheSessionIndex(t *testing.T) {
 		{"the last line of the thread wins", line("t1", "alpha") + line("t2", "other") + line("t1", "beta"), base, want("beta")},
 		{"same name from the engine: no change", line("t1", "beta"), named, registry.Event{}},
 		{"same name set by a user is taken as the engine's", line("t1", "beta"), renamedByUser, want("beta")},
+		{"an older unnamed line is no rename", line("t1", "") + line("t1", "beta"), base, want("beta")},
 		{"a torn last line is skipped", line("t1", "alpha") + `{"id":"t1","thread_na`, base, want("alpha")},
 		{"older than the 64 KiB tail: not seen", line("t1", "alpha") + filler, base, registry.Event{}},
 		{"newer than the 64 KiB tail: found", filler + line("t1", "gamma"), base, want("gamma")},
@@ -250,6 +251,16 @@ func TestCodexWakeRunsTheHostsQueueCommandInTheChatsHome(t *testing.T) {
 	err = Codex{}.Wake(context.Background(), chat, "x")
 	if err == nil || !strings.Contains(err.Error(), "signal: killed") || time.Since(start) > 5*time.Second {
 		t.Errorf("Wake(hang) = %v after %s; want a kill after the limit", err, time.Since(start))
+	}
+
+	mode("ok")
+	chat.HostPID = 0 // a chat of the shared app server
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := (Codex{}).Wake(context.Background(), chat, "shared"); err != nil {
+		t.Fatalf("Wake(no host) = %v; want delivered through the codex on PATH", err)
+	}
+	if got, want := read("args"), "queue\n--thread=t1\n--message=shared\n"; got != want {
+		t.Errorf("fake codex arguments = %q; want %q", got, want)
 	}
 
 	chat.HostPID = 501

@@ -105,6 +105,7 @@ token_unseen() {
   local seen
   seen=$(run_processes)
   [ -n "$seen" ] || { fail "sign-in: no process of this run to look at"; return; }
+  "${signin[@]}" token >/dev/null || { fail "sign-in: the access token cannot be read, so nothing is proven"; return; }
   if grep -qF -f <("${signin[@]}" token) <<<"$seen"; then fail "sign-in: the access token is in the argv or environment of a process"
   else pass "sign-in: the access token is in no argv or environment of $(wc -l <<<"$seen" | tr -d ' ') processes of the run"; fi
 }
@@ -272,6 +273,7 @@ stop_all() {
   fi
   # The login copies go whatever happens; the homes with their transcripts stay only when asked.
   rm -f "$root/codex/enginehome/auth.json" "$root/lifecycle/codex-home/auth.json"
+  if [ -n "$need_claude" ] && ! "${signin[@]}" token >/dev/null; then fail "sign-in: the access token cannot be read, so the files were not searched"; fi
   if [ -n "$need_claude" ] && grep -rqF -D skip -f <("${signin[@]}" token) "$root" 2>/dev/null; then fail "sign-in: the access token is in a file under $root"; fi
   [ -n "${LIVE_PROOF_KEEP:-}" ] || rm -rf "$scratch_home" "$claude_home" "$root/codex/enginehome" "$root/lifecycle/codex-home"
 }

@@ -247,6 +247,22 @@ func TestRecordEndsTheChatANewSessionReplaced(t *testing.T) {
 	}
 }
 
+// The Stop hook of a killed chat's dying process does not bring the chat back.
+func TestRecordKeepsAKilledChatKilledThroughALateStop(t *testing.T) {
+	r := openTemp(t)
+	var c Chat
+	for _, e := range []Event{{Kind: Start}, {Kind: End, Source: "killed"}, {Kind: Stop, Answer: "late"}} {
+		e.Engine, e.SessionID = "claude", "s"
+		var err error
+		if c, err = r.Record(context.Background(), e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if c.State != StateEnded || c.EndReason != "killed" {
+		t.Errorf("after a late Stop = %s %q; want ended killed", c.State, c.EndReason)
+	}
+}
+
 // A replaced chat's own process ends after its place was given away: that end keeps the reason, a
 // deliberate one still takes it.
 func TestRecordKeepsAReplacedChatsReasonThroughItsProcessEnd(t *testing.T) {

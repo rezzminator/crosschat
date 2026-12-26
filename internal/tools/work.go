@@ -78,17 +78,18 @@ func turns(ctx context.Context, reg *registry.Registry, chatID string) error {
 		if err != nil || len(msgs) == 0 {
 			return err
 		}
-		if err := turn(ctx, reg, c, msgs); err != nil {
-			return err
-		}
+		turnErr := turn(ctx, reg, c, msgs)
 		if closed {
-			// The turn's records revived the chat: it was closed, and stays so.
-			if c, err = reg.Get(ctx, chatID); err != nil {
-				return err
+			// The turn's records revived the chat: it was closed, and stays so, a failed turn's too.
+			if c, err = reg.Get(context.WithoutCancel(ctx), chatID); err != nil {
+				return errors.Join(turnErr, err)
 			}
 			if _, err := reg.Record(context.WithoutCancel(ctx), registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "ended"}); err != nil {
-				return err
+				return errors.Join(turnErr, err)
 			}
+		}
+		if turnErr != nil {
+			return turnErr
 		}
 	}
 }
@@ -318,19 +319,21 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 	if ref, err = b.Respawn(ctx, ref, prepare(tc, target, spec)); err != nil {
 		if newID != "" { // nothing was replaced: the chat runs on
 			old.Kind = registry.Start
-			_, revived := reg.Record(ctx, old)
+			// the caller's cancel may be what failed the respawn: the rollback still runs
+			_, revived := reg.Record(context.WithoutCancel(ctx), old)
 			err = errors.Join(err, revived)
 		}
 		return err
 	}
 	t := string(ref)
-	if _, err := reg.Set(ctx, target.ChatID, registry.Patch{Terminal: &t, HostGone: c.HostPID}); err != nil {
-		return err
-	}
-	if newID != "" {
-		if _, err := replaced(ctx, reg, c, newID, hide); err != nil { // unmoved schedules are logged there
-			return err
+	_, setErr := reg.Set(context.WithoutCancel(ctx), target.ChatID, registry.Patch{Terminal: &t, HostGone: c.HostPID})
+	if newID != "" { // the old process is gone whatever the record of the new pane said
+		if _, err := replaced(context.WithoutCancel(ctx), reg, c, newID, hide); err != nil { // unmoved schedules are logged there
+			return errors.Join(setErr, err)
 		}
+	}
+	if setErr != nil {
+		return setErr
 	}
 	var after int64
 	if prompt != "" && len(then) > 1 { // the next one follows the turn of a prompt already given

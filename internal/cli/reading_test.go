@@ -211,6 +211,19 @@ func TestOpenHereAsksForThisTerminal(t *testing.T) {
 	}
 }
 
+// A terminal that cannot become the chat still says which chat it was.
+func TestOpenSaysWhichChatWhenItsExecFails(t *testing.T) {
+	newReadingWorld(t)
+	savedExec, savedTerm := execHere, onTerminal
+	defer func() { execHere, onTerminal = savedExec, savedTerm }()
+	execHere = func([]string, string, []string) error { return errors.New("no such engine") }
+	onTerminal = func(env) bool { return true }
+	code, out, errOut := runCLI(t, "", "open", "closed", "--here")
+	if code != 1 || !strings.Contains(out, `"closed"`) || !strings.HasSuffix(errOut, "no such engine\n") {
+		t.Errorf("open over a failing exec = %d, stdout %q, stderr %q; want 1, the chat, the exec's error", code, out, errOut)
+	}
+}
+
 // new --here makes this process the engine, whatever stdout is: the chat is on record under this process, with a
 // named variable's value read here, and an engine that cannot run leaves no running chat.
 func TestNewHereBecomesTheEngine(t *testing.T) {

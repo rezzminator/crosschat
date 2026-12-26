@@ -310,6 +310,10 @@ func apply(c *Chat, e Event, ms int64) {
 		c.LastPrompt = cut(e.Prompt)
 		c.LastPromptAt = ms
 	case Stop:
+		// The hook of a killed chat's dying process arrives late: it stays killed.
+		if c.State == StateEnded && c.EndReason == "killed" {
+			break
+		}
 		revive(StateIdle)
 		c.LastAnswer = cut(e.Answer)
 		c.LastAnswerAt = ms

@@ -225,10 +225,14 @@ func showAfter(ctx context.Context, e env, c command, reg *registry.Registry, ca
 	}
 	switch {
 	case len(s.Run) > 0:
-		return fail(e, execHere(s.Run, s.Dir, overlay(os.Environ(), s.Env)))
+		err := execHere(s.Run, s.Dir, overlay(os.Environ(), s.Env))
+		io.Copy(stdout, &said) // the exec failed: say which chat was made
+		return fail(e, err)
 	case len(s.Attach) > 0:
 		// tmux refuses to attach inside another tmux while TMUX names it.
-		return fail(e, execHere(s.Attach, "", slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMUX=") })))
+		err := execHere(s.Attach, "", slices.DeleteFunc(os.Environ(), func(kv string) bool { return strings.HasPrefix(kv, "TMUX=") }))
+		io.Copy(stdout, &said)
+		return fail(e, err)
 	}
 	io.Copy(stdout, &said)
 	return exitDone
@@ -265,8 +269,8 @@ var execHere = func(argv []string, dir string, env []string) error {
 	return syscall.Exec(path, argv, env)
 }
 
-// onTerminal reports whether e's stdout is a terminal a person sees.
-func onTerminal(e env) bool {
+// onTerminal reports whether e's stdout is a terminal a person sees; a seam tests replace.
+var onTerminal = func(e env) bool {
 	f, ok := e.stdout.(*os.File)
 	if !ok {
 		return false

@@ -489,6 +489,12 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 	msgs, err := reg.Claim(ctx, r1.ChatID, registry.ByWake)
 	expect(t, "mail after reload", fmt.Sprint(len(msgs), " ", err), "0 <nil>")
 
+	moved := t.TempDir()
+	if _, err := run(t, reg, nil, "reload", `{"chat":"r1","directory":"`+moved+`","force":true}`); err != nil {
+		t.Fatal(err)
+	}
+	expect(t, "folder of the record after reload --directory", byName(t, reg, "r1").Directory, moved)
+
 	// --new: a fresh chat in the same pane; the old one ends replaced.
 	*workers = nil
 	res, err = run(t, reg, nil, "reload", `{"chat":"r1","new":true,"force":true}`)
@@ -514,6 +520,16 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 	}
 	expect(t, "old at the respawn", atRespawn, "ended replaced r1 <nil>")
 	expect(t, "old after a failed respawn", oldNow(), "idle  r1 <nil>")
+	// a caller that gives up mid-respawn leaves the old chat running all the same
+	cancelled, cancel := context.WithCancel(ctx)
+	term.respawn = func() error {
+		cancel()
+		return cancelled.Err()
+	}
+	if err := WorkReload(cancelled, reg, r1.ChatID, true, fresh, false, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("reload --new over a cancelled respawn = %v", err)
+	}
+	expect(t, "old after a cancelled respawn", oldNow(), "idle  r1 <nil>")
 	term.respawn = nil
 	term.took()
 	if err := WorkReload(ctx, reg, r1.ChatID, true, fresh, false, nil); err != nil {

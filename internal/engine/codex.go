@@ -138,7 +138,7 @@ func (Codex) Refresh(ctx context.Context, c registry.Chat) (registry.Event, erro
 	var e registry.Event
 	switch {
 	case len(names) == 0 || names[0] == "":
-	case names[0] != c.Name && slices.Contains(names[1:], c.Name):
+	case c.Name != "" && names[0] != c.Name && slices.Contains(names[1:], c.Name):
 		e = registry.Event{Name: names[0], NameSource: "user"}
 	case names[0] != c.Name || c.NameSource != "engine":
 		e = registry.Event{Name: names[0], NameSource: "engine"}
@@ -206,9 +206,13 @@ func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
 			return codexType(ctx, c, text)
 		}
 	}
-	exe, err := executableOf(c.HostPID)
-	if err != nil {
-		return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
+	// A chat of the shared app server names no host: the `codex` on PATH queues for it.
+	exe := "codex"
+	if c.HostPID != 0 {
+		var err error
+		if exe, err = executableOf(c.HostPID); err != nil {
+			return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
+		}
 	}
 	home := c.Home
 	if home == "" {
