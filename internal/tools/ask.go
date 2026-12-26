@@ -87,11 +87,11 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 	if err := worker.StartTurns(ctx, reg, to.ChatID); err != nil {
 		return Result{}, fmt.Errorf("ask: message %d queued, but its turn did not start: %w", id, err)
 	}
-	why, restart, unchecked := unreached(ctx, reg, to)
+	why, stuck, unchecked := unreached(ctx, reg, to)
 	if unchecked != nil { // the message is queued: the wait goes on and keeps its id
 		jsonlog.Error("ask", "cannot tell whether crosschat reaches the chat", "chat", to.ChatID, "error", unchecked.Error())
 	}
-	if restart {
+	if stuck {
 		deadline = time.Now() // no waiting brings it in
 	}
 	d := askData{MessageID: id, To: toAddress}
@@ -135,10 +135,19 @@ func askEnd(d askData, err error) (Result, error) {
 }
 
 // pollDeliveryUntil reads message id until it is delivered, chat chatID
-// ends (undelivered then) or deadline passes; a zero deadline never passes.
+// ends (undelivered then), deadline passes (a zero one never does), or it has
+// waited heldGrace on a first prompt that cannot be typed.
 func pollDeliveryUntil(ctx context.Context, reg *registry.Registry, chatID string, id int64, deadline time.Time) (registry.Message, error) {
+	var heldSince time.Time
 	for {
 		m, err := reg.Message(ctx, id)
+		if err == nil && m.DeliveredAt == 0 && m.ClaimedAt == 0 && m.FailedReason == firstPromptWaits {
+			if heldSince.IsZero() {
+				heldSince = time.Now()
+			} else if time.Since(heldSince) >= heldGrace {
+				return m, nil
+			}
+		}
 		if err != nil || m.DeliveredAt != 0 || (!deadline.IsZero() && !time.Now().Before(deadline)) {
 			return m, err
 		}

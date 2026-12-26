@@ -23,11 +23,13 @@ import (
 // turn to end, the reload worker's.
 const (
 	turnLimit   = 2 * time.Hour
-	finishLimit = 24 * time.Hour
 	reloadLimit = time.Hour
 	workerPoll  = 2 * time.Second
 	signalPoll  = 500 * time.Millisecond
 )
+
+// finishLimit bounds the finisher's and the joiner's wait; tests shorten it.
+var finishLimit = 24 * time.Hour
 
 // WorkTurn is `work turn`: this process takes the chat's runner slot and
 // runs one engine turn per batch of mail until none is left; a second

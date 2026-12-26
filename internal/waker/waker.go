@@ -149,7 +149,8 @@ func Pass(ctx context.Context, reg *registry.Registry, eng engine.Engine, host p
 				continue
 			}
 		}
-		errs = errors.Join(errs, deliver(ctx, reg, eng, c, inject, perform))
+		command := func(ctx context.Context, c registry.Chat, text string) error { return typeCommand(ctx, eng, c, text) }
+		errs = errors.Join(errs, Deliver(ctx, reg, eng, c, inject, command, perform))
 	}
 	return errs
 }
@@ -275,21 +276,15 @@ func typeCommand(ctx context.Context, eng engine.Engine, c registry.Chat, comman
 	if err != nil {
 		return fmt.Errorf("a command is typed into the chat's own terminal: %w", err)
 	}
-	free, err := engine.InputFree(ctx, eng, backend, ref)
-	if err != nil {
-		return err
-	}
-	if !free {
-		return engine.ErrInputHeld
-	}
-	return backend.Prompt(ctx, ref, command)
+	return engine.TypeInput(ctx, eng, backend, ref, command)
 }
 
-// deliver claims c's mail for the wake path and injects it as one text,
+// Deliver claims c's mail for the wake path and injects it as one text,
 // interrupting a running turn first when a row asks; success marks it
 // delivered, failure releases it with the error's text. An unconfirmed
 // injection may have landed, so it counts as delivered, the doubt noted.
-func deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c registry.Chat, inject Inject, perform Perform) error {
+// command types an engine's own command, which no inject takes.
+func Deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c registry.Chat, inject, command Inject, perform Perform) error {
 	msgs, err := reg.Claim(ctx, c.ChatID, registry.ByWake)
 	if err != nil || len(msgs) == 0 {
 		return err
@@ -312,7 +307,7 @@ func deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 	switch {
 	case err != nil:
 	case registry.IsCommand(msgs[0].Body): // Claim gives a command alone
-		err = typeCommand(ctx, eng, c, text)
+		err = command(ctx, c, text)
 	default:
 		err = inject(ctx, c, text)
 	}

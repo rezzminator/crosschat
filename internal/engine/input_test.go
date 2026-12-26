@@ -76,6 +76,15 @@ func TestInputFreeTellsADraftFromASuggestion(t *testing.T) {
 		{"codex, a trust dialog", Codex{}, func(string) string { return "Trust this folder?\n\n› 1. Yes\n  2. No" }, "", "", "[false false false]", ""},
 		{"claude, a blank screen", Claude{}, func(string) string { return "" }, "", "", "[false false false]", ""},
 		{"codex, empty", Codex{}, codexInputScreen, "", "", "[true true true]", ""},
+		{"codex, a promotion that takes Enter", Codex{}, func(string) string {
+			return "  Your 2026 Codex Recap · enter select · esc dismiss · type to continue\n\n› \n\n  model low · /work"
+		}, "", "", "[false false false]", ""},
+		{"codex, a promotion's words far above the input", Codex{}, func(string) string {
+			return "• esc dismiss" + strings.Repeat("\n", 25) + "› \n\n  model low · /work"
+		}, "", "", "[true true true]", ""},
+		{"codex, a promotion's words in its own answer", Codex{}, func(string) string {
+			return "• Run Update now,\n  then enter to select.\n\n› \n\n  model low · /work"
+		}, "", "", "[true true true]", ""},
 		{"codex, a suggestion", Codex{}, codexInputScreen, "", "Explain this codebase", "[false true false]", "/ BSpace"},
 		{"codex, a draft", Codex{}, codexInputScreen, "half a", "", "[false false false]", "/ BSpace"},
 		{"codex between rules, empty", Codex{}, codexRuledScreen, "", "", "[true true true]", ""},

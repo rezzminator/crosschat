@@ -20,7 +20,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 - adopt: the scan that records chats no hook reported, from this user's engine processes and the engines' own stores, by reading only · `internal/adopt/`, `internal/engine/adopt.go`
 - join: crosschat loaded into a chat open before it was installed; Claude Code in place, Codex and OpenCode by a restart only a person orders · `internal/tools/join.go`
 - claim: the atomic mark that hands one delivery path a message, so no two paths deliver it · `internal/registry/`
-- wake: the receiver's own adapter injecting its claimed mail — Claude Code's per-session socket written by its MCP child, `codex queue` run by its MCP child, OpenCode's `client.session.promptAsync` in its plugin; typed into the chat's terminal in two cases only, each once the input is free: an engine's own command (`/…`), and mail for a Codex chat whose last turn was interrupted · `internal/engine/`, `internal/waker/`
+- wake: the receiver's own adapter injecting its claimed mail — Claude Code's per-session socket written by its MCP child, `codex queue` run by its MCP child, OpenCode's `client.session.promptAsync` in its plugin; typed into the chat's terminal in three cases only, each once the input is free: an engine's own command (`/…`), mail for a Codex chat whose last turn was interrupted, and mail for a Codex chat with no prompt yet (typed by the join worker) · `internal/engine/`, `internal/waker/`, `internal/tools/join.go`
 - waker: the per-host claim-and-wake loop, inside `crosschat mcp` for Claude Code and Codex, inside `crosschat watch --engine opencode` for OpenCode; on Codex's shared app server it serves every chat of its home that has no waker of its own · `internal/waker/`
 - headless chat: a chat with no terminal; each batch of its mail is one engine turn run by a worker · `internal/tools/work.go`
 - worker: a detached `crosschat work {kind}` process: a headless chat's turn, a kill's finish, a reload, a join, the schedule runner · `internal/worker/`
@@ -30,7 +30,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 - tools: one implementation behind the MCP server, the CLI and OpenCode's native tools; `Specs` lists those every surface serves · `internal/tools/`
 - MCP server: `crosschat mcp --engine {claude|codex}` over stdio, OpenCode using none; without `--engine` it serves a program, with no waker and no calling chat · `internal/mcpserver/`
 - CLI: verbs, rendering and the internal entries `hook`, `mcp`, `watch --engine`, `tool`, `work` · `internal/cli/`
-- doctor: one `{ok|WARN|FAIL} {check}: {text}[ — fix: {fix}]` row per check, exit 1 on any WARN or FAIL · `internal/doctor/`, `plugins/crosschat/libexec/doctor`
+- doctor: one `{ok|WARN|FAIL} {check}: {text}[ — fix: {fix}]` row per check, exit 0 once it ran whatever it found, 2 when it could not run; takes `--since` · `internal/doctor/`, `plugins/crosschat/libexec/doctor`
 - testjail: isolated home, state and environment per test package · `internal/testjail/`
 - plugin: the installable directory — Claude Code and Codex manifests and hooks, the Codex MCP entry, the OpenCode plugin, chat commands, launcher, doctor script, release checksums · `plugins/crosschat/`
 - Codex skills: the chat commands as Codex takes them · `plugins/crosschat/skills/`, generated from `plugins/crosschat/commands/` by `make skills`
@@ -77,7 +77,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 ## Delivery
 
 - Write what an engine says of a chat only through the recording door.
-- Wake a chat in a terminal only from its own adapter, its MCP child or its OpenCode plugin — Claude Code holds a frame from an unrelated process behind a dialog.
+- Wake a chat in a terminal only from its own adapter, its MCP child or its OpenCode plugin — Claude Code holds a frame from an unrelated process behind a dialog; only a Codex chat with no prompt yet, which runs no adapter, is woken by the join worker.
 - Every delivery path, wake, hook drain and headless turn alike, claims before it injects, then marks the message delivered or releases it; one that may have landed (`terminal.ErrUnconfirmed`) counts as delivered, never resent.
 - Engine-specific Go goes into that engine's file in `internal/engine/`, behind `Engine` or an optional interface, or into its `internal/capture/{engine}.go` or `internal/transcript/{engine}.go`; reading a running process's session goes into `internal/engine/adopt.go`.
 - Capture drops every sub-agent event, by each engine's own sub-agent signal.

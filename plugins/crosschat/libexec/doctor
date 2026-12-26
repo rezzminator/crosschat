@@ -1,9 +1,9 @@
 #!/bin/sh
-# Runs the installed binary's doctor; never installs. No binary: one FAIL row, exit 2 (doctor could not run).
+# Runs the installed binary's doctor; never installs. No binary: one FAIL row, exit 0 as for any finding.
 p=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 [ -z "${CROSSCHAT_BIN:-}" ] || exec "$p/libexec/crosschat" doctor "$@"
 v=$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$p/.claude-plugin/plugin.json")
 b=${CROSSCHAT_HOME:-$HOME/.local/share/crosschat}/bin/$v/crosschat
 [ -x "$b" ] && exec "$b" doctor "$@"
 echo "FAIL binary: $b not installed — fix: run any crosschat command once; its launcher installs the release binary"
-exit 2
+exit 0

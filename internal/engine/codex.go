@@ -236,15 +236,8 @@ func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
 func codexType(ctx context.Context, c registry.Chat, text string) error {
 	ref := terminal.Ref(c.Terminal)
 	backend, err := terminal.For(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
-	free := false
 	if err == nil {
-		free, err = InputFree(ctx, Codex{}, backend, ref)
-	}
-	if err == nil && !free {
-		err = ErrInputHeld
-	}
-	if err == nil {
-		err = backend.Prompt(ctx, ref, text)
+		err = TypeInput(ctx, Codex{}, backend, ref, text)
 	}
 	if err != nil {
 		return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
@@ -519,9 +512,24 @@ func (Codex) Dialog(screen string) (string, bool) {
 	return dialogText(screen), true
 }
 
+// codexHeldWords are a question's own words and the key hints under a question
+// or a promotion that takes Enter.
+var codexHeldWords = []string{"Trust this folder?", "Do you trust the contents of this directory?", "Hooks need review", "Update now",
+	"esc dismiss", "type to continue", "enter select", "enter to select", "enter to confirm", "Press enter to continue"}
+
 // Input is Codex's composer, from its "›": between two rules, or in an older
-// Codex between two blank lines.
+// Codex between two blank lines. A screen whose last lines hold a dialog shows
+// none, whatever it draws where the composer goes; the words in a paragraph of
+// Codex's own answer are no dialog.
 func (Codex) Input(screen string) (string, bool) {
+	lines := strings.Split(strings.TrimRight(screen, "\n "), "\n")
+	answer := false
+	for i, line := range lines {
+		answer = strings.HasPrefix(line, "• ") || answer && strings.HasPrefix(line, " ") && strings.TrimSpace(line) != ""
+		if i >= len(lines)-dialogLines && !answer && saysAny(line, codexHeldWords...) {
+			return "", false
+		}
+	}
 	edge := func(line string) bool { return strings.TrimSpace(line) == "" || strings.HasPrefix(line, "───") }
 	text, shown := boxed(screen, "›", edge, edge)
 	// A dialog's chosen option wears the composer's mark and blank lines.

@@ -13,7 +13,7 @@
 
 > **Status: not yet released.** Version 0.1.0 is in development. No release, tag or published binary exists, so the install commands below do not work yet.
 
-crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer or window manager is needed, and no message is typed into a window; only two things are, into the chat's tmux or Herdr pane, each once its input is empty: an engine's own command (a message such as `/compact`), and a message to a Codex chat whose last turn was interrupted.
+crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer or window manager is needed, and no message is typed into a window; only three things are, into the chat's tmux or Herdr pane, each once its input is empty: an engine's own command (a message such as `/compact`), a message to a Codex chat whose last turn was interrupted, and one to a Codex chat that has had no prompt yet, which starts its first turn.
 
 There is no daemon, no listening port and no network use. Every crosschat process is a child of an engine process and exits with it.
 

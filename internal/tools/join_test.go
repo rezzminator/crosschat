@@ -37,6 +37,15 @@ func strangers(t *testing.T, reg *registry.Registry) map[string]registry.Chat {
 	return out
 }
 
+// prompted gives c the history of a chat that was open before crosschat.
+func prompted(t *testing.T, reg *registry.Registry, c registry.Chat) {
+	t.Helper()
+	if _, err := reg.Record(context.Background(), registry.Event{Kind: registry.Refresh, Engine: c.Engine, SessionID: c.SessionID,
+		Said: registry.Said{Prompt: "earlier", PromptAt: t0.UnixMilli()}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestJoinStartsWhatEachEngineNeeds(t *testing.T) {
 	reg, chats := fleet(t)
 	workers := withFakes(t, &fakeTerminal{})
@@ -104,6 +113,9 @@ func TestWorkJoinLoadsClaudeAndSaysWhatOthersNeed(t *testing.T) {
 			term := &fakeTerminal{screen: emptyInput}
 			withFakes(t, term)
 			c := strangers(t, reg)[row.engine]
+			if row.engine == "codex" {
+				prompted(t, reg, c)
+			}
 			joinAfter = row.after
 			none, at := "", time.Now().UnixMilli()
 			patch := registry.Patch{}
@@ -189,8 +201,17 @@ func TestASenderIsToldThatTheMessageWaits(t *testing.T) {
 	reg, _ := fleet(t)
 	withFakes(t, &fakeTerminal{screen: emptyInput})
 	old := strangers(t, reg)
+	prompted(t, reg, old["codex"])
 	defer func(a, w time.Duration) { joinAfter, deliveryWait = a, w }(joinAfter, deliveryWait)
 	deliveryWait = time.Millisecond
+	start, err := proc.Start(os.Getppid()) // another process than old-codex's: one Codex shows one thread
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Refresh, Engine: "codex", SessionID: "s-new", Name: "new-codex", NameSource: "user",
+		HostPID: os.Getppid(), HostStart: start, Terminal: "fake:20"}); err != nil {
+		t.Fatal(err)
+	}
 	restart := "not delivered, the message waits: this chat was open before crosschat was installed and loads it only at a start: `crosschat join " + old["codex"].ChatID + "` restarts it in place"
 	free := "not delivered, the message waits: this chat was open before crosschat was installed and loads it once it is idle and its input is empty"
 	for _, row := range []struct {
@@ -200,6 +221,7 @@ func TestASenderIsToldThatTheMessageWaits(t *testing.T) {
 		{"codex", "old-codex", restart, 0},
 		{"claude", "old-claude", free, 0},
 		{"a young process", "old-codex", "the receiver is running and has not picked it up yet", time.Hour},
+		{"codex with no prompt yet", "new-codex", "not delivered, the message waits: this Codex chat has had no prompt yet: it takes messages from its first prompt on", 0},
 	} {
 		joinAfter = row.after
 		res, err := run(t, reg, nil, "call", `{"to":"`+row.to+`","message":"hello"}`)

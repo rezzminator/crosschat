@@ -1,7 +1,9 @@
 // Package doctor is `crosschat doctor`: one row per health check, each
-// `{ok|WARN|FAIL} {check}: {text}[ — fix: {fix}]`, or the same rows as JSON.
+// `{ok|WARN|FAIL} {check}: {text}[ — fix: {fix}]`, or the same rows as JSON,
+// as the plugin doctor contract has them.
 //
 //   - Run, Row: this file.
+//   - log.go: the checks of the log folder.
 package doctor
 
 import (
@@ -14,6 +16,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/rezzminator/crosschat/internal/adopt"
 	"github.com/rezzminator/crosschat/internal/engine"
@@ -35,7 +38,13 @@ func (r Row) String() string {
 	if r.Fix != "" {
 		s += " — fix: " + r.Fix
 	}
-	return s
+	// A row is one line: an error's text may hold more than one.
+	return strings.Map(func(c rune) rune {
+		if unicode.IsControl(c) {
+			return ' '
+		}
+		return c
+	}, s)
 }
 
 // Limits of the checks.
@@ -50,23 +59,26 @@ const (
 var unclaimedOpsLimit int64 = 10_000
 
 // Run checks crosschat's health against the database at dbPath and writes
-// the rows to w. It returns 0 when every row is ok, 1 on any WARN or FAIL,
-// 2 when the checks could not run.
-func Run(ctx context.Context, w io.Writer, asJSON bool, version, dbPath string) int {
+// the rows to w; the log checks read what was logged since, zero meaning the
+// last 24 h. It returns 0 once the checks ran, whatever they found, and 2 when
+// they could not, the cause on errw.
+func Run(ctx context.Context, w, errw io.Writer, asJSON bool, version, dbPath string, since time.Time) int {
+	if since.IsZero() {
+		since = time.Now().Add(-quietLimit)
+	}
 	rows, ran := checks(ctx, version, dbPath)
 	code := 0
-	for _, r := range rows {
-		if r.Status != "ok" {
-			code = 1
-		}
-	}
-	if !ran {
+	if ran {
+		rows = append(rows, logChecks(since)...)
+	} else {
 		code = 2
+		last := rows[len(rows)-1]
+		fmt.Fprintf(errw, "doctor: %s: %s\n", last.Check, last.Text)
 	}
 	if asJSON {
 		out, err := json.MarshalIndent(rows, "", "  ")
 		if err != nil {
-			fmt.Fprintln(w, "FAIL doctor: "+err.Error())
+			fmt.Fprintln(errw, "doctor:", err)
 			return 2
 		}
 		fmt.Fprintln(w, string(out))
@@ -100,7 +112,7 @@ func checks(ctx context.Context, version, dbPath string) ([]Row, bool) {
 	unnamed, scanErr := adopt.Scan(ctx, reg)
 	running, err := reg.Running(ctx)
 	if err != nil {
-		return append(rows, Row{"FAIL", "running chats", err.Error(), ""}), false
+		return append(rows, Row{"FAIL", "running-chats", err.Error(), ""}), false
 	}
 	for _, name := range registry.Engines {
 		rows = append(rows, lastEvent(ctx, reg, name, running))
@@ -114,7 +126,7 @@ func checks(ctx context.Context, version, dbPath string) ([]Row, bool) {
 }
 
 func lastEvent(ctx context.Context, reg *registry.Registry, name string, running []registry.Chat) Row {
-	check := "last event " + name
+	check := "last-event." + name
 	n := 0
 	for _, c := range running {
 		if c.Engine == name {
@@ -146,15 +158,15 @@ func deadHosts(running []registry.Chat) Row {
 		}
 	}
 	if len(dead) > 0 {
-		return Row{"FAIL", "dead hosts", fmt.Sprintf("%d running chats have no live host after reaping: %s", len(dead), strings.Join(dead, ", ")), "report this: reaping should have ended them"}
+		return Row{"FAIL", "dead-hosts", fmt.Sprintf("%d running chats have no live host after reaping: %s", len(dead), strings.Join(dead, ", ")), "report this: reaping should have ended them"}
 	}
-	return Row{"ok", "dead hosts", fmt.Sprintf("none among %d running chats", len(running)), ""}
+	return Row{"ok", "dead-hosts", fmt.Sprintf("none among %d running chats", len(running)), ""}
 }
 
 // unnamedProcesses names the engine processes the scan saw and could not tie
 // to a chat, each with why.
 func unnamedProcesses(unnamed []error, scanErr error) Row {
-	const check = "unnamed processes"
+	const check = "unnamed-processes"
 	if len(unnamed) > 0 {
 		out := make([]string, len(unnamed))
 		for i, u := range unnamed {
@@ -171,7 +183,7 @@ func unnamedProcesses(unnamed []error, scanErr error) Row {
 // unjoined names the running chats no crosschat process serves. scanErr is
 // what kept some engine processes from being read.
 func unjoined(ctx context.Context, reg *registry.Registry, running []registry.Chat, scanErr error) Row {
-	const check = "unjoined chats"
+	const check = "unjoined-chats"
 	if scanErr != nil {
 		return Row{"WARN", check, "not every running engine process could be read: " + scanErr.Error(), ""}
 	}
@@ -181,7 +193,8 @@ func unjoined(ctx context.Context, reg *registry.Registry, running []registry.Ch
 		if err != nil {
 			return Row{"FAIL", check, err.Error(), ""}
 		}
-		if is {
+		// A Codex chat with no prompt yet and a pane takes one typed: it waits for nothing.
+		if is && !(c.Engine == "codex" && c.Unprompted() && c.Terminal != "") {
 			out = append(out, c.ChatID)
 		}
 	}
@@ -193,7 +206,7 @@ func unjoined(ctx context.Context, reg *registry.Registry, running []registry.Ch
 
 // missing lists the engine's own running sessions the registry lacks.
 func missing(ctx context.Context, reg *registry.Registry, name string) Row {
-	check := "missing " + name + " sessions"
+	check := "missing-sessions." + name
 	eng, err := engine.For(name)
 	if err != nil {
 		return Row{"FAIL", check, err.Error(), ""}
@@ -225,10 +238,10 @@ func missing(ctx context.Context, reg *registry.Registry, name string) Row {
 func unclaimed(ctx context.Context, reg *registry.Registry) Row {
 	msgs, err := reg.Unclaimed(ctx, unclaimedLimit)
 	if err != nil {
-		return Row{"FAIL", "unclaimed messages", err.Error(), ""}
+		return Row{"FAIL", "unclaimed-messages", err.Error(), ""}
 	}
 	if len(msgs) == 0 {
-		return Row{"ok", "unclaimed messages", "none older than 60 s", ""}
+		return Row{"ok", "unclaimed-messages", "none older than 60 s", ""}
 	}
 	parts := make([]string, len(msgs))
 	for i, m := range msgs {
@@ -238,40 +251,40 @@ func unclaimed(ctx context.Context, reg *registry.Registry) Row {
 		}
 		parts[i] = fmt.Sprintf("message %d to %s (%s)", m.ID, m.ToChat, reason)
 	}
-	return Row{"WARN", "unclaimed messages", fmt.Sprintf("%d older than 60 s: %s", len(msgs), strings.Join(parts, "; ")), "a receiver that is not running gets its mail when it resumes; for a running one, see the reason"}
+	return Row{"WARN", "unclaimed-messages", fmt.Sprintf("%d older than 60 s: %s", len(msgs), strings.Join(parts, "; ")), "a receiver that is not running gets its mail when it resumes; for a running one, see the reason"}
 }
 
 func codexQueue(ctx context.Context) Row {
 	path, err := exec.LookPath("codex")
 	if errors.Is(err, exec.ErrNotFound) {
-		return Row{"ok", "codex queue", "codex is not on PATH; not needed unless you use Codex", ""}
+		return Row{"ok", "codex-queue", "codex is not on PATH; not needed unless you use Codex", ""}
 	}
 	if err != nil {
-		return Row{"WARN", "codex queue", "could not look for codex: " + err.Error(), ""}
+		return Row{"WARN", "codex-queue", "could not look for codex: " + err.Error(), ""}
 	}
 	ctx, cancel := context.WithTimeout(ctx, queueTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, path, "queue", "--help").CombinedOutput()
 	if err != nil {
 		first, _, _ := strings.Cut(strings.TrimSpace(string(out)), "\n")
-		return Row{"WARN", "codex queue", fmt.Sprintf("%s queue --help failed: %v: %s", path, err, first), "update Codex; crosschat wakes Codex chats with codex queue"}
+		return Row{"WARN", "codex-queue", fmt.Sprintf("%s queue --help failed: %v: %s", path, err, first), "update Codex; crosschat wakes Codex chats with codex queue"}
 	}
-	return Row{"ok", "codex queue", path + " queue is available", ""}
+	return Row{"ok", "codex-queue", path + " queue is available", ""}
 }
 
 func unclaimedOps(ctx context.Context, reg *registry.Registry) Row {
 	ops, err := reg.UnclaimedOps(ctx, unclaimedOpsLimit)
 	if err != nil {
-		return Row{"FAIL", "unclaimed ops", err.Error(), ""}
+		return Row{"FAIL", "unclaimed-ops", err.Error(), ""}
 	}
 	if len(ops) == 0 {
-		return Row{"ok", "unclaimed ops", "none older than 10 s", ""}
+		return Row{"ok", "unclaimed-ops", "none older than 10 s", ""}
 	}
 	parts := make([]string, len(ops))
 	for i, o := range ops {
 		parts[i] = fmt.Sprintf("%s %d for chat %s", o.Kind, o.ID, o.ChatID)
 	}
-	return Row{"WARN", "unclaimed ops", fmt.Sprintf("%d older than 10 s: %s", len(ops), strings.Join(parts, "; ")), "the chat's own process takes its ops; a chat started without the crosschat plugin or hooks never does"}
+	return Row{"WARN", "unclaimed-ops", fmt.Sprintf("%d older than 10 s: %s", len(ops), strings.Join(parts, "; ")), "the chat's own process takes its ops; a chat started without the crosschat plugin or hooks never does"}
 }
 
 // busyHeadless names the headless chats that are busy though no live runner
@@ -284,15 +297,15 @@ func busyHeadless(running []registry.Chat) Row {
 		}
 	}
 	if len(stuck) == 0 {
-		return Row{"ok", "busy headless chats", "every busy headless chat has a live runner", ""}
+		return Row{"ok", "busy-headless-chats", "every busy headless chat has a live runner", ""}
 	}
-	return Row{"FAIL", "busy headless chats", fmt.Sprintf("%d busy with no live runner: %s", len(stuck), strings.Join(stuck, ", ")), "report this: reaping should have freed them; the next call to the chat starts its turn again"}
+	return Row{"FAIL", "busy-headless-chats", fmt.Sprintf("%d busy with no live runner: %s", len(stuck), strings.Join(stuck, ", ")), "report this: reaping should have freed them; the next call to the chat starts its turn again"}
 }
 
 func overdueSchedules(ctx context.Context, reg *registry.Registry) Row {
 	all, err := reg.Schedules(ctx, false)
 	if err != nil {
-		return Row{"FAIL", "overdue schedules", err.Error(), ""}
+		return Row{"FAIL", "overdue-schedules", err.Error(), ""}
 	}
 	var late []string
 	for _, s := range all {
@@ -301,9 +314,9 @@ func overdueSchedules(ctx context.Context, reg *registry.Registry) Row {
 		}
 	}
 	if len(late) == 0 {
-		return Row{"ok", "overdue schedules", "none over 60 s late", ""}
+		return Row{"ok", "overdue-schedules", "none over 60 s late", ""}
 	}
-	return Row{"WARN", "overdue schedules", fmt.Sprintf("%d over 60 s late: %s", len(late), strings.Join(late, ", ")), "schedules fire when a crosschat command next runs; run crosschat ls"}
+	return Row{"WARN", "overdue-schedules", fmt.Sprintf("%d over 60 s late: %s", len(late), strings.Join(late, ", ")), "schedules fire when a crosschat command next runs; run crosschat ls"}
 }
 
 func terminalBackend() Row {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/paths"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/testjail"
@@ -45,9 +47,21 @@ func fakeTmux(t *testing.T) string {
 	return dir
 }
 
-const newRows = "ok unclaimed ops: none older than 10 s\n" +
-	"ok busy headless chats: every busy headless chat has a live runner\n" +
-	"ok overdue schedules: none over 60 s late\n" +
+var logSince = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// logRows is the log checks' rows while nothing was ever logged.
+func logRows() string {
+	dir, err := paths.LogDir()
+	if err != nil {
+		return err.Error()
+	}
+	return "ok log-dir: " + dir + " no rows yet\nok errors: none since 2026-01-01T00:00:00Z\nok warnings: 0 warning rows since 2026-01-01T00:00:00Z\n" +
+		"ok lock: the log takes no lock\nok log-size: every level file under 80% of 20 MiB\n"
+}
+
+const newRows = "ok unclaimed-ops: none older than 10 s\n" +
+	"ok busy-headless-chats: every busy headless chat has a live runner\n" +
+	"ok overdue-schedules: none over 60 s late\n" +
 	"ok terminal: tmux is available\n"
 
 func TestRunReportsEachCheck(t *testing.T) {
@@ -61,20 +75,20 @@ func TestRunReportsEachCheck(t *testing.T) {
 		fakeTmux(t)
 		db := filepath.Join(t.TempDir(), "crosschat.db")
 		var out bytes.Buffer
-		code := Run(ctx, &out, false, "1.2.3", db)
+		code := Run(ctx, &out, io.Discard, false, "1.2.3", db, logSince)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
 			"ok database: " + db + ", schema 5\n" +
-			"ok last event claude: never seen (0 running chats)\n" +
-			"ok last event codex: never seen (0 running chats)\n" +
-			"ok last event opencode: never seen (0 running chats)\n" +
-			"ok dead hosts: none among 0 running chats\n" +
-			"ok unjoined chats: none among 0 running chats\n" +
-			"ok unnamed processes: none\n" +
-			"ok missing claude sessions: all 0 running sessions recorded\n" +
-			"ok missing codex sessions: not checked: codex keeps no list of running sessions crosschat can read\n" +
-			"ok missing opencode sessions: not checked: opencode keeps no list of running sessions crosschat can read\n" +
-			"ok unclaimed messages: none older than 60 s\n" + newRows +
-			"ok codex queue: codex is not on PATH; not needed unless you use Codex\n"
+			"ok last-event.claude: never seen (0 running chats)\n" +
+			"ok last-event.codex: never seen (0 running chats)\n" +
+			"ok last-event.opencode: never seen (0 running chats)\n" +
+			"ok dead-hosts: none among 0 running chats\n" +
+			"ok unjoined-chats: none among 0 running chats\n" +
+			"ok unnamed-processes: none\n" +
+			"ok missing-sessions.claude: all 0 running sessions recorded\n" +
+			"ok missing-sessions.codex: not checked: codex keeps no list of running sessions crosschat can read\n" +
+			"ok missing-sessions.opencode: not checked: opencode keeps no list of running sessions crosschat can read\n" +
+			"ok unclaimed-messages: none older than 60 s\n" + newRows +
+			"ok codex-queue: codex is not on PATH; not needed unless you use Codex\n" + logRows()
 		if code != 0 || out.String() != want {
 			t.Fatalf("Run = %d\n%s\nwant 0\n%s", code, out.String(), want)
 		}
@@ -103,41 +117,41 @@ func TestRunReportsEachCheck(t *testing.T) {
 		}
 		reg.Close()
 		var out bytes.Buffer
-		code := Run(ctx, &out, false, "1.2.3", db)
+		code := Run(ctx, &out, io.Discard, false, "1.2.3", db, logSince)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
 			"ok database: " + db + ", schema 5\n" +
-			"WARN last event claude: 2026-01-02 03:04:05 (1 running chats); nothing captured in 24 h — fix: check that the crosschat plugin's hooks are enabled in claude\n" +
-			"ok last event codex: never seen (0 running chats)\n" +
-			"ok last event opencode: never seen (0 running chats)\n" +
-			"ok dead hosts: none among 1 running chats\n" +
-			"WARN unjoined chats: 1 running chats have not loaded crosschat and take no messages yet: " + old.ChatID + " — fix: run crosschat join --all\n" +
-			"ok unnamed processes: none\n" +
-			"WARN missing claude sessions: 1 of 1 running sessions are not recorded: unrecorded — fix: enable the crosschat plugin in those sessions; each is recorded at its next event\n" +
-			"ok missing codex sessions: not checked: codex keeps no list of running sessions crosschat can read\n" +
-			"ok missing opencode sessions: not checked: opencode keeps no list of running sessions crosschat can read\n" +
-			"ok unclaimed messages: none older than 60 s\n" + newRows +
-			"WARN codex queue: " + codex + " queue --help failed: exit status 2: unknown subcommand queue — fix: update Codex; crosschat wakes Codex chats with codex queue\n"
-		if code != 1 || out.String() != want {
-			t.Fatalf("Run = %d\n%s\nwant 1\n%s", code, out.String(), want)
+			"WARN last-event.claude: 2026-01-02 03:04:05 (1 running chats); nothing captured in 24 h — fix: check that the crosschat plugin's hooks are enabled in claude\n" +
+			"ok last-event.codex: never seen (0 running chats)\n" +
+			"ok last-event.opencode: never seen (0 running chats)\n" +
+			"ok dead-hosts: none among 1 running chats\n" +
+			"WARN unjoined-chats: 1 running chats have not loaded crosschat and take no messages yet: " + old.ChatID + " — fix: run crosschat join --all\n" +
+			"ok unnamed-processes: none\n" +
+			"WARN missing-sessions.claude: 1 of 1 running sessions are not recorded: unrecorded — fix: enable the crosschat plugin in those sessions; each is recorded at its next event\n" +
+			"ok missing-sessions.codex: not checked: codex keeps no list of running sessions crosschat can read\n" +
+			"ok missing-sessions.opencode: not checked: opencode keeps no list of running sessions crosschat can read\n" +
+			"ok unclaimed-messages: none older than 60 s\n" + newRows +
+			"WARN codex-queue: " + codex + " queue --help failed: exit status 2: unknown subcommand queue — fix: update Codex; crosschat wakes Codex chats with codex queue\n" + logRows()
+		if code != 0 || out.String() != want {
+			t.Fatalf("Run = %d\n%s\nwant 0\n%s", code, out.String(), want)
 		}
 	})
 	t.Run("codex queue present, json", func(t *testing.T) {
 		codex := fakeCodex(t, 0)
 		var out bytes.Buffer
-		code := Run(ctx, &out, true, "1.2.3", filepath.Join(t.TempDir(), "crosschat.db"))
+		code := Run(ctx, &out, io.Discard, true, "1.2.3", filepath.Join(t.TempDir(), "crosschat.db"), logSince)
 		var rows []Row
-		if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 17 {
-			t.Fatalf("Run --json output = %s, %v; want 17 rows", out.String(), err)
+		if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 22 {
+			t.Fatalf("Run --json output = %s, %v; want 22 rows", out.String(), err)
 		}
-		if want := (Row{"ok", "codex queue", codex + " queue is available", ""}); code != 0 || rows[16] != want {
-			t.Fatalf("Run --json = %d, last row %+v; want 0, %+v", code, rows[len(rows)-1], want)
+		if want := (Row{"ok", "codex-queue", codex + " queue is available", ""}); code != 0 || rows[16] != want {
+			t.Fatalf("Run --json = %d, row 17 %+v; want 0, %+v", code, rows[16], want)
 		}
 	})
 	t.Run("database cannot open", func(t *testing.T) {
 		blocker := filepath.Join(t.TempDir(), "file")
 		os.WriteFile(blocker, nil, 0o600)
 		var out bytes.Buffer
-		if code := Run(ctx, &out, false, "1.2.3", filepath.Join(blocker, "crosschat.db")); code != 2 {
+		if code := Run(ctx, &out, io.Discard, false, "1.2.3", filepath.Join(blocker, "crosschat.db"), logSince); code != 2 {
 			t.Fatalf("Run with an unopenable database = %d\n%s\nwant 2", code, out.String())
 		}
 	})
@@ -167,7 +181,7 @@ func TestNewRowsWarn(t *testing.T) {
 		{ChatID: "c-stuck", Hosting: registry.HostingHeadless, State: registry.StateBusy},
 	}
 	busy[0].RunnerStart, _ = proc.Start(os.Getpid())
-	if got, want := busyHeadless(busy), (Row{"FAIL", "busy headless chats", "1 busy with no live runner: c-stuck", "report this: reaping should have freed them; the next call to the chat starts its turn again"}); got != want {
+	if got, want := busyHeadless(busy), (Row{"FAIL", "busy-headless-chats", "1 busy with no live runner: c-stuck", "report this: reaping should have freed them; the next call to the chat starts its turn again"}); got != want {
 		t.Errorf("busy headless chats = %+v; want %+v", got, want)
 	}
 
@@ -178,7 +192,7 @@ func TestNewRowsWarn(t *testing.T) {
 	if _, err := reg.AddSchedule(ctx, registry.Schedule{ToChat: chat.ChatID, Body: "soon", NextAt: time.Now().Add(-10 * time.Second).UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := overdueSchedules(ctx, reg), (Row{"WARN", "overdue schedules", "1 over 60 s late: schedule " + strconv.FormatInt(id, 10), "schedules fire when a crosschat command next runs; run crosschat ls"}); got != want {
+	if got, want := overdueSchedules(ctx, reg), (Row{"WARN", "overdue-schedules", "1 over 60 s late: schedule " + strconv.FormatInt(id, 10), "schedules fire when a crosschat command next runs; run crosschat ls"}); got != want {
 		t.Errorf("overdue schedules = %+v; want %+v", got, want)
 	}
 
@@ -194,7 +208,7 @@ func TestNewRowsWarn(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	if want := (Row{"WARN", "unclaimed ops", "1 older than 10 s: stop 1 for chat " + chat.ChatID, "the chat's own process takes its ops; a chat started without the crosschat plugin or hooks never does"}); got != want {
+	if want := (Row{"WARN", "unclaimed-ops", "1 older than 10 s: stop 1 for chat " + chat.ChatID, "the chat's own process takes its ops; a chat started without the crosschat plugin or hooks never does"}); got != want {
 		t.Errorf("unclaimed ops = %+v; want %+v", got, want)
 	}
 }
@@ -216,15 +230,15 @@ func TestRunNamesTheProcessesWhoseChatCannotBeTold(t *testing.T) {
 	}
 	t.Cleanup(func() { in.Close(); _ = cmd.Wait() })
 	var out bytes.Buffer
-	code := Run(context.Background(), &out, false, "1.2.3", filepath.Join(t.TempDir(), "crosschat.db"))
-	want := "WARN unnamed processes: 1 engine processes whose chat cannot be told: codex process " + strconv.Itoa(cmd.Process.Pid) +
+	code := Run(context.Background(), &out, io.Discard, false, "1.2.3", filepath.Join(t.TempDir(), "crosschat.db"), logSince)
+	want := "WARN unnamed-processes: 1 engine processes whose chat cannot be told: codex process " + strconv.Itoa(cmd.Process.Pid) +
 		": its session cannot be told yet: 0 threads began in " + dir + " since it started\n"
-	if code != 1 || !strings.Contains(out.String(), want) {
-		t.Fatalf("Run = %d\n%s\nwant 1 and the line %q", code, out.String(), want)
+	if code != 0 || !strings.Contains(out.String(), want) {
+		t.Fatalf("Run = %d\n%s\nwant 0 and the line %q", code, out.String(), want)
 	}
 	// A scan that could not look never reads as none.
 	broken := unnamedProcesses(nil, errors.New("no table"))
-	if want := (Row{"WARN", "unnamed processes", "not every running engine process could be read: no table", ""}); broken != want {
+	if want := (Row{"WARN", "unnamed-processes", "not every running engine process could be read: no table", ""}); broken != want {
 		t.Errorf("unnamed processes after a failed scan = %+v; want %+v", broken, want)
 	}
 }

@@ -39,6 +39,7 @@ type fakeTerminal struct {
 	spawned func(chatID string) // runs in the new pane's stead
 	blank   int                 // so many captures show no input before screen does
 	noLook  error               // Capture fails with it
+	refused int                 // so many prompts fail
 	noTitle error               // Rename fails with it
 	respawn func() error        // runs as the pane is respawned; its error fails the respawn
 }
@@ -111,6 +112,12 @@ func (f *fakeTerminal) Prompt(_ context.Context, ref terminal.Ref, text string) 
 	if f.typed != nil {
 		f.typed()
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.refused > 0 {
+		f.refused--
+		return errors.New("paste refused")
+	}
 	return nil
 }
 func (f *fakeTerminal) Show(_ context.Context, ref, caller terminal.Ref) ([]string, error) {
@@ -149,7 +156,9 @@ func withFakes(t *testing.T, f *fakeTerminal) *[]string {
 		if f == nil || !strings.HasPrefix(string(ref), "fake:") {
 			return nil, fmt.Errorf("%w: %q", terminal.ErrNoTerminal, string(ref))
 		}
+		f.mu.Lock() // an ask and its join worker look for the pane at once
 		f.owner = owner
+		f.mu.Unlock()
 		return f, nil
 	}
 	terminalPick = func(name string) (terminal.Backend, error) {

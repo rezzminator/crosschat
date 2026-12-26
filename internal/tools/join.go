@@ -16,6 +16,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
+	"github.com/rezzminator/crosschat/internal/waker"
 )
 
 // Waits of the join worker; tests shorten them.
@@ -25,6 +26,9 @@ var (
 	// joinAfter is how old an engine process must be before one with no adapter
 	// counts as never having loaded crosschat: a fresh one is still loading it.
 	joinAfter = 30 * time.Second
+	// heldGrace is how long an ask watches a first prompt that cannot be typed
+	// yet before it says so: a suggestion in the input takes two looks.
+	heldGrace = 5 * time.Second
 )
 
 // loadCommand makes a running Claude Code session load the plugins installed
@@ -171,6 +175,19 @@ func load(ctx context.Context, reg *registry.Registry, chatID string) (string, e
 			}
 			continue
 		}
+		if c.Engine == "codex" && c.Unprompted() {
+			done, err := typeFirst(ctx, reg, c)
+			if err != nil || done {
+				return "", err
+			}
+			if !time.Now().Before(deadline) {
+				return firstPromptWaits, nil
+			}
+			if err := sleep(ctx, joinPoll); err != nil {
+				return "", err
+			}
+			continue
+		}
 		if c.Engine != "claude" {
 			return needsRestart(chatID), nil
 		}
@@ -214,6 +231,45 @@ func load(ctx context.Context, reg *registry.Registry, chatID string) (string, e
 	}
 }
 
+// firstPromptWaits is why mail for a Codex chat with no prompt yet waits: Codex
+// runs no hook and no MCP server of crosschat's until the first one.
+const firstPromptWaits = "this Codex chat has had no prompt yet: it takes messages from its first prompt on"
+
+// typeFirst types c's waiting mail into its pane, which starts its first turn.
+// The mail is claimed first, so the hooks that turn runs never take it again.
+// done is false while the chat may still wait for it: it could not be typed
+// (the mail says why), or it was a command, which starts no turn.
+func typeFirst(ctx context.Context, reg *registry.Registry, c registry.Chat) (done bool, err error) {
+	b, ref, paneErr := paneOf(c)
+	if paneErr != nil || c.State != registry.StateIdle {
+		return false, reg.NotePending(ctx, c.ChatID, firstPromptWaits)
+	}
+	eng := engine.Codex{}
+	held, refused, commanded := false, false, false
+	typeIn := func(ctx context.Context, _ registry.Chat, text string) error {
+		err := engine.TypeInput(ctx, eng, b, ref, text)
+		held = errors.Is(err, engine.ErrInputHeld)
+		refused = err != nil && !held && !errors.Is(err, terminal.ErrUnconfirmed)
+		return err
+	}
+	command := func(ctx context.Context, c registry.Chat, text string) error {
+		commanded = true
+		return typeIn(ctx, c, text)
+	}
+	if err := waker.Deliver(ctx, reg, eng, c, typeIn, command, waker.PerformOf(eng)); err != nil {
+		if !refused {
+			return false, fmt.Errorf("type the first prompt of chat %s: %w", c.ChatID, err)
+		}
+		// Released with the error on it: tried again until its attempts are spent.
+		jsonlog.Error("join", "first prompt not typed", "chat", c.ChatID, "error", err.Error())
+		return false, nil
+	}
+	if !held {
+		return !commanded, nil
+	}
+	return false, reg.NotePending(ctx, c.ChatID, firstPromptWaits)
+}
+
 const loadsWhenFree = "this chat was open before crosschat was installed and loads it once it is idle and its input is empty"
 
 func needsRestart(chatID string) string {
@@ -227,15 +283,20 @@ func isYoung(c registry.Chat) (bool, error) {
 }
 
 // unreached says why no message can be delivered to c yet, "" when crosschat
-// is loaded in it or may still be loading; restart is whether only a restart,
-// which nobody but a person orders, brings it in.
-func unreached(ctx context.Context, reg *registry.Registry, c registry.Chat) (why string, restart bool, err error) {
+// is loaded in it or may still be loading; stuck is whether no waiting brings it
+// in: a restart, which nobody but a person orders, or a first prompt nothing can
+// type.
+func unreached(ctx context.Context, reg *registry.Registry, c registry.Chat) (why string, stuck bool, err error) {
 	unjoined, err := reg.Unjoined(ctx, c)
 	if err != nil || !unjoined {
 		return "", false, err
 	}
 	if young, err := isYoung(c); err != nil || young {
 		return "", false, err
+	}
+	if c.Engine == "codex" && c.Unprompted() {
+		_, _, paneErr := paneOf(c)
+		return firstPromptWaits, paneErr != nil, nil
 	}
 	if c.Engine != "claude" {
 		return needsRestart(c.ChatID), true, nil

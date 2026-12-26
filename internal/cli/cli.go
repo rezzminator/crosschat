@@ -16,6 +16,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/doctor"
@@ -62,7 +63,7 @@ func verbs() []verb {
 		{"history", "SESSION_ID_PREFIX|TRANSCRIPT_PATH [MESSAGES] [--project SLUG]", map[string]bool{"project": true}, -1, runHistory},
 		{"save", "FILE [--chat CHAT | --transcript PATH] [--json]", map[string]bool{"chat": true, "transcript": true, "json": false}, 1, runSave},
 		{"recover", "THREAD_ID|ROLLOUT_PATH", map[string]bool{}, 1, runRecover},
-		{"doctor", "[--json]", map[string]bool{"json": false}, 0, runDoctor},
+		{"doctor", "[--json] [--since TIME]", map[string]bool{"json": false, "since": true}, 0, runDoctor},
 		{"version", "", map[string]bool{}, 0, func(_ context.Context, e env, _ command) int {
 			fmt.Fprintln(e.stdout, "crosschat", e.version)
 			return 0
@@ -239,10 +240,19 @@ func runName(ctx context.Context, e env, c command) int {
 }
 
 func runDoctor(ctx context.Context, e env, c command) int {
+	var since time.Time // zero: doctor's own default
+	if v, ok := c.flags["since"]; ok {
+		t, err := time.Parse(time.RFC3339, v)
+		if err != nil {
+			fmt.Fprintf(e.stderr, "doctor: --since %s is not RFC3339 UTC\n", v)
+			return 2
+		}
+		since = t
+	}
 	path, err := paths.Database()
 	if err != nil {
-		fmt.Fprintln(e.stdout, "FAIL database:", err)
+		fmt.Fprintln(e.stderr, "doctor: database:", err)
 		return 2
 	}
-	return doctor.Run(ctx, e.stdout, c.has("json"), e.version, path)
+	return doctor.Run(ctx, e.stdout, e.stderr, c.has("json"), e.version, path, since)
 }

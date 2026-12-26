@@ -75,6 +75,9 @@ const (
 // Running reports whether the chat has not ended.
 func (c Chat) Running() bool { return c.State != StateEnded }
 
+// Unprompted reports whether no prompt of the chat is known, from a hook or its transcript.
+func (c Chat) Unprompted() bool { return c.PromptCount == 0 && c.LastPromptAt == 0 }
+
 // DisplayName is the stored name, else the folder's last element, "-" and the
 // chat id's last 4 characters: its first ones are the time of birth, which chats of one minute share.
 func (c Chat) DisplayName() string {

@@ -111,6 +111,19 @@ func InputFree(ctx context.Context, eng Engine, b terminal.Backend, ref terminal
 	return true, nil
 }
 
+// TypeInput types text into the pane of an idle chat of eng as one prompt,
+// once its input is free: ErrInputHeld until then.
+func TypeInput(ctx context.Context, eng Engine, b terminal.Backend, ref terminal.Ref, text string) error {
+	free, err := InputFree(ctx, eng, b, ref)
+	if err != nil {
+		return err
+	}
+	if !free {
+		return ErrInputHeld
+	}
+	return b.Prompt(ctx, ref, text)
+}
+
 // probed reports whether now is text with the typed "/" in it: the "/" alone
 // where text was a suggestion, else one "/" added to a draft.
 func probed(text, now string) bool {
