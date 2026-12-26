@@ -108,3 +108,34 @@ func TestTmuxStartsALaunchLineOfAnyLength(t *testing.T) {
 		t.Errorf("Spawn on no server = %.100v, %d scripts left; want an error and none", err, left())
 	}
 }
+
+// A held program that dies at once leaves its pane, dead, for the caller to read; any other is gone with it.
+func TestTmuxHoldsTheScreenOfAProgramThatDiesAtOnce(t *testing.T) {
+	server(t)
+	spawn(t, []string{"sleep", "60"}, "") // keeps the server
+	ctx := context.Background()
+	for _, hold := range []bool{true, false} {
+		ref, err := (tmuxBackend{}).Spawn(ctx, Command{Argv: []string{"/bin/sh", "-c", "exit 3"}, Hold: hold}, "dies", "own")
+		if err != nil {
+			t.Fatal(err)
+		}
+		socket, pane, _ := splitRef(ref)
+		var panes string
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if panes, err = run(ctx, serverOf(socket), "list-panes", "-a", "-F", "#{pane_id}=#{pane_dead}"); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(panes, pane+"=0") {
+				break
+			}
+		}
+		if got := strings.Contains(panes, pane+"=1"); got != hold {
+			t.Errorf("hold %v: the panes are %q; want %s kept = %v", hold, panes, pane, hold)
+		}
+		if hold {
+			if _, err := run(ctx, serverOf(socket), "kill-session", "-t", "=own"); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}

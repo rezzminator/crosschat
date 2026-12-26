@@ -107,8 +107,8 @@ func TestHookDrainsPendingMailIntoTheHookOutput(t *testing.T) {
 		{"session-start-startup.json", "", ""},
 		{"user-prompt-submit.json", "hi", `{"hookSpecificOutput":{"additionalContext":` + quote(letter) + `,"hookEventName":"UserPromptSubmit"}}` + "\n"},
 		{"stop.json", "hi", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
-		{"session-start-startup.json", "hi", `{"hookSpecificOutput":{"additionalContext":` + quote(letter) + `,"hookEventName":"SessionStart"}}` + "\n"},
-		{"stop.json", "", ""},
+		{"session-start-startup.json", "hi", ""}, // left for the waker, whose injection starts a turn
+		{"stop.json", "", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
 	} {
 		if tc.mail != "" {
 			c, found, err := reg.BySession(ctx, "claude", sid)

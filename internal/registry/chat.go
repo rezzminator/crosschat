@@ -76,7 +76,7 @@ const (
 func (c Chat) Running() bool { return c.State != StateEnded }
 
 // DisplayName is the stored name, else the folder's last element, "-" and the
-// chat id's first 2 hex characters.
+// chat id's last 4 characters: its first ones are the time of birth, which chats of one minute share.
 func (c Chat) DisplayName() string {
 	if c.Name != "" {
 		return c.Name
@@ -85,11 +85,7 @@ func (c Chat) DisplayName() string {
 	if c.Directory == "" || folder == "/" || folder == "." {
 		folder = "chat"
 	}
-	prefix := c.ChatID
-	if len(prefix) > 2 {
-		prefix = prefix[:2]
-	}
-	return folder + "-" + prefix
+	return folder + "-" + c.ChatID[max(0, len(c.ChatID)-4):]
 }
 
 // LastActivity is the time of the chat's latest prompt, answer or birth.

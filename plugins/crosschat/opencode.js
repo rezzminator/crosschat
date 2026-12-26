@@ -231,6 +231,7 @@ export const CrosschatPlugin = async ({ client }) => {
   let off = false;
   const children = new Set(); // sub-agent sessions: never chats
   const titles = new Map(); // last title seen per session
+  const unprompted = new Set(); // sessions created here that hold no prompt yet
   const status = new Map(); // session -> busy | retry | idle
   let chat = process.env.CROSSCHAT_CHAT || ""; // the pending chat crosschat minted for this process, bound once
   const bound = (line) => {
@@ -368,6 +369,7 @@ export const CrosschatPlugin = async ({ client }) => {
           if (info.parentID) children.add(info.id);
           else {
             titles.set(info.id, info.title);
+            unprompted.add(info.id);
             send(bound({ op: "start", session: info.id, directory: info.directory, title: info.title }));
           }
           break;
@@ -388,7 +390,11 @@ export const CrosschatPlugin = async ({ client }) => {
         case "session.updated":
           if (!info?.id || typeof info.title !== "string" || info.parentID || children.has(info.id) || titles.get(info.id) === info.title) break;
           // a session this process never saw created is recorded by its first prompt; its title is kept for the next change
-          if (titles.has(info.id) || !info.title.startsWith(PLACEHOLDER_TITLE)) send({ op: "title", session: info.id, title: info.title });
+          if (titles.has(info.id) || !info.title.startsWith(PLACEHOLDER_TITLE)) {
+            // OpenCode titles a session once, from its first prompt while the placeholder stands: any other change is a person's
+            const renamed = unprompted.has(info.id) || (titles.has(info.id) && !titles.get(info.id).startsWith(PLACEHOLDER_TITLE));
+            send({ op: "title", session: info.id, title: info.title, ...(renamed && { renamed }) });
+          }
           titles.set(info.id, info.title);
           break;
         case "session.deleted": {
@@ -396,6 +402,7 @@ export const CrosschatPlugin = async ({ client }) => {
           if (!id) break;
           if (!children.delete(id)) send({ op: "end", session: id, reason: "deleted" });
           titles.delete(id);
+          unprompted.delete(id);
           status.delete(id);
           break;
         }
@@ -403,6 +410,7 @@ export const CrosschatPlugin = async ({ client }) => {
     },
     "chat.message": async (input, output) => {
       if (children.has(input.sessionID)) return;
+      unprompted.delete(input.sessionID);
       const m = input.model;
       send(bound({ op: "prompt", session: input.sessionID, text: textOf(output?.parts, "\n"), model: m ? `${m.providerID}/${m.modelID}` : "" }));
     },

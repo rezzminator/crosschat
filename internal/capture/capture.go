@@ -1,7 +1,7 @@
 // Package capture turns engine lifecycle input into registry events: hook
 // stdin for engines with a hook command, plugin lines for OpenCode. At a
-// session start, a prompt and a turn's end it drains the chat's pending mail
-// into the hook's output, the safety net behind the waker.
+// prompt and a turn's end it drains the chat's pending mail into the hook's
+// output, the safety net behind the waker.
 //
 //   - Hook: `crosschat hook {engine}`; HookOutput, the output forms.
 //   - Line, RegisterLine: one plugin line of `crosschat watch`.
@@ -78,7 +78,10 @@ func Hook(ctx context.Context, reg *registry.Registry, engine string, stdin io.R
 	if err != nil {
 		return fmt.Errorf("hook %s: %w", engine, err)
 	}
-	if k := in.Event.Kind; k != registry.Start && k != registry.Prompt && k != registry.Stop {
+	// Mail waiting at a session start is left to the waker, whose injection
+	// starts a turn: as this hook's output it would read as delivered, and
+	// nothing would answer it until a person typed.
+	if k := in.Event.Kind; k != registry.Prompt && k != registry.Stop {
 		return nil
 	}
 	return drain(ctx, reg, chat, in, stdout)
@@ -139,8 +142,8 @@ func drain(ctx context.Context, reg *registry.Registry, chat registry.Chat, in H
 	return nil
 }
 
-// HookOutput is the hook output carrying text: added context at a start or
-// a prompt; at a turn's end a decision not to stop, the text its reason, so
+// HookOutput is the hook output carrying text: added context at a
+// prompt; at a turn's end a decision not to stop, the text its reason, so
 // the session goes on to handle it.
 func HookOutput(kind registry.Kind, hookEvent, text string) ([]byte, error) {
 	if kind == registry.Stop {

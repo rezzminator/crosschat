@@ -59,6 +59,7 @@ func TestFactsOfEachEngine(t *testing.T) {
 			t.Fatal(err)
 		}
 		got, err := FactsOf(registry.Chat{Engine: row.engine, SessionID: "s", TranscriptPath: path})
+		got.Newest = Entry{}
 		if err != nil || !reflect.DeepEqual(got, row.want) {
 			t.Errorf("%s: FactsOf(%s) =\n %+v, %v\nwant\n %+v", row.name, path, got, err, row.want)
 		}
@@ -84,7 +85,8 @@ func TestFactsOfEachEngine(t *testing.T) {
 		}
 		return f
 	}
-	ask := Facts{Prompt: "Please sketch the harbour lighthouse plan", PromptAt: 1000, Model: "p/m", Directory: "/work/pier", ContextTokens: 15, Turn: TurnEnded}
+	ask := Facts{Prompt: "Please sketch the harbour lighthouse plan", PromptAt: 1000, Model: "p/m", Directory: "/work/pier", ContextTokens: 15, Turn: TurnEnded,
+		Newest: Entry{Role: "tool", Tool: "write", Text: `{"path":"plan.md"}`, At: time.UnixMilli(2000).UTC()}}
 	const head = `{"role":"assistant","providerID":"p","modelID":"m","path":{"cwd":"/work/pier"},"tokens":{"input":1,"output":2,"reasoning":3,"cache":{"read":4,"write":5}},"time":{"created":5,"completed":`
 	open := ask
 	open.Turn = TurnOpen
@@ -101,6 +103,23 @@ func TestFactsOfEachEngine(t *testing.T) {
 	} {
 		if got := facts(row.data); got != row.want {
 			t.Errorf("opencode %s = %+v; want %+v", row.name, got, row.want)
+		}
+	}
+}
+
+// A turn its person stopped ends in an answer that says so.
+func TestAnInterruptedTurnIsTheNewestEntry(t *testing.T) {
+	for engine, line := range map[string]string{
+		"claude": `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]}}`,
+		"codex":  `{"type":"event_msg","payload":{"type":"turn_aborted"}}`,
+	} {
+		path := filepath.Join(t.TempDir(), "s.jsonl")
+		if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := FactsOf(registry.Chat{Engine: engine, SessionID: "s", TranscriptPath: path, Directory: "/work"})
+		if want := (Entry{Role: RoleAssistant, Text: "[turn aborted: interrupted]"}); got.Newest != want {
+			t.Errorf("%s: newest entry %+v, %v; want %+v", engine, got.Newest, err, want)
 		}
 	}
 }

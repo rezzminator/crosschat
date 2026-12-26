@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Message is one row of the mailbox.
@@ -193,13 +194,18 @@ func (r *Registry) claimable(ctx context.Context, chatID, by string) ([]any, err
 	return ids, rows.Err()
 }
 
-// Delivered marks claimed messages delivered, all of them or none: one
-// statement.
+// Delivered marks claimed messages delivered now, all of them or none.
 func (r *Registry) Delivered(ctx context.Context, ids ...int64) error {
+	return r.DeliveredAt(ctx, clock(), ids...)
+}
+
+// DeliveredAt marks claimed messages delivered at a moment already past, all
+// of them or none: one statement.
+func (r *Registry) DeliveredAt(ctx context.Context, at time.Time, ids ...int64) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	args := []any{clock().UnixMilli()}
+	args := []any{at.UnixMilli()}
 	for _, id := range ids {
 		args = append(args, id)
 	}

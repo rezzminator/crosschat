@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -55,7 +56,19 @@ func shellProcess(t *testing.T, path string, env []string, argv ...string) proc.
 	if err != nil {
 		t.Fatal(err)
 	}
-	return proc.Process{PID: cmd.Process.Pid, Start: start}
+	p := proc.Process{PID: cmd.Process.Pid, Start: start}
+	// the kernel shows a program's arguments only just after exec returns
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		all, err := proc.List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if slices.ContainsFunc(all, func(o proc.Process) bool { return o.PID == p.PID && len(o.Args) > 0 }) {
+			return p
+		}
+	}
+	t.Fatalf("process %d never showed its arguments", p.PID)
+	return p
 }
 
 // childOf is the process p started.
@@ -191,6 +204,29 @@ func TestScanRecordsAChatNoHookReportedAndFollowsIt(t *testing.T) {
 	}
 }
 
+// Claude names a chat's transcript at its start and writes the file with the
+// first prompt.
+func TestScanTakesAChatWhoseTranscriptIsNotWrittenYetAsSilent(t *testing.T) {
+	reg, home := openTemp(t), t.TempDir()
+	p := engineProcess(t, []string{"CLAUDE_CONFIG_DIR=" + home}, "claude")
+	claudeSession(t, home, p, "s1", "idle")
+	log := filepath.Join(home, "projects", "pier", "s1.jsonl")
+	if _, err := reg.Record(context.Background(), registry.Event{
+		Kind: registry.Start, Source: "startup", Engine: "claude", SessionID: "s1", Home: home,
+		TranscriptPath: log, HostPID: p.PID, HostStart: p.Start,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	claudeSession(t, home, p, "s1", "busy")
+	if all := scanned(t, reg); len(all) != 1 || all[0].State != "busy" || all[0].TranscriptPath != log || all[0].LastPrompt != "" {
+		t.Fatalf("before the file exists = %+v; want one busy chat that said nothing", all)
+	}
+	write(t, log, `{"type":"user","timestamp":"2026-01-02T03:00:00Z","message":{"content":"Paint the pier"}}`+"\n")
+	if all := scanned(t, reg); len(all) != 1 || all[0].LastPrompt != "Paint the pier" {
+		t.Errorf("once it is written = %+v; want its prompt", all)
+	}
+}
+
 func TestScanLeavesOtherProcessesAlone(t *testing.T) {
 	for _, row := range []struct {
 		name string
@@ -210,6 +246,22 @@ func TestScanLeavesOtherProcessesAlone(t *testing.T) {
 		if got := scanned(t, reg); len(got) != 0 {
 			t.Errorf("%s: recorded %+v; want nothing", row.name, got)
 		}
+	}
+}
+
+func TestScanTakesAProcessThatEndsUnderItForNoChat(t *testing.T) {
+	reg, home := openTemp(t), t.TempDir()
+	p := engineProcess(t, []string{"CLAUDE_CONFIG_DIR=" + home}, "claude")
+	claudeSession(t, home, p, "s1", "idle")
+	t.Cleanup(func() { environment = proc.Env })
+	environment = func(pid int) (map[string]string, error) {
+		if pid == p.PID { // the kernel still lists it, its environment is gone
+			return nil, proc.ErrNoProcess
+		}
+		return proc.Env(pid)
+	}
+	if got := scanned(t, reg); len(got) != 0 {
+		t.Errorf("recorded %+v; want nothing", got)
 	}
 }
 

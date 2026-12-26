@@ -471,6 +471,44 @@ func TestDeliverTypesACommandIntoTheChatsOwnInput(t *testing.T) {
 	}
 }
 
+func TestAnAnswerGivenDuringTheInjectionComesAfterTheDelivery(t *testing.T) {
+	ctx := context.Background()
+	host := self(t)
+	reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+	c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := reg.Send(ctx, c, nil, "tester", "hi", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inject := func(context.Context, registry.Chat, string) error {
+		began := time.Now().UnixMilli()
+		waitFor(t, "the clock to move on", func() bool { return time.Now().UnixMilli() > began })
+		for _, e := range []registry.Event{{Kind: registry.Prompt, Prompt: "hi"}, {Kind: registry.Stop, Answer: "yes"}} {
+			e.Engine, e.SessionID, e.HostPID, e.HostStart = "claude", "s", host.PID, host.Start
+			if _, err := reg.Record(ctx, e); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, inject, noPerform, false); err != nil {
+		t.Fatal(err)
+	}
+	m, err := reg.Message(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c, err = reg.Get(ctx, c.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	if m.DeliveredAt == 0 || c.LastAnswer != "yes" || c.LastAnswerAt <= m.DeliveredAt {
+		t.Fatalf("delivered at %d, answer %q at %d; want the answer later than its question", m.DeliveredAt, c.LastAnswer, c.LastAnswerAt)
+	}
+}
+
 // sharerEngine is a fakeEngine whose host is a server its chats share.
 type sharerEngine struct{ fakeEngine }
 

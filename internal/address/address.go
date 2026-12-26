@@ -56,7 +56,8 @@ func (e *ErrAmbiguous) Error() string {
 // chat. Else the first rule that matches anything wins: the exact terminal a
 // running chat shows in; name#hex; an exact engine session id anywhere in a
 // chat's chain; a chat id prefix of 8 or more characters; a name, among
-// running chats first, else among ended ones; the whole id of a session an
+// running chats first, else among ended ones, else the name ls shows for a
+// running chat nobody named; the whole id of a session an
 // engine's store holds and no chat has.
 func Resolve(ctx context.Context, reg *registry.Registry, text string) (registry.Chat, error) {
 	text = strings.TrimSpace(text)
@@ -210,6 +211,18 @@ func byName(ctx context.Context, reg *registry.Registry, text string) ([]registr
 	running, ended := split(chats)
 	if len(running) > 0 {
 		return running, nil
+	}
+	if len(ended) > 0 {
+		return ended, nil
+	}
+	// The name ls shows for a chat nobody named.
+	if running, err = reg.Running(ctx); err != nil {
+		return nil, err
+	}
+	for _, c := range running {
+		if c.Name == "" && c.DisplayName() == text {
+			ended = append(ended, c)
+		}
 	}
 	return ended, nil
 }

@@ -91,6 +91,7 @@ func TestResolveAndOfRoundTrip(t *testing.T) {
 		{"a whole chat id", solo.ChatID, solo.ChatID},
 		{"a running name beats an ended one", "reborn", chats["live"].ChatID},
 		{"an ended name alone", "gone", chats["gone"].ChatID},
+		{"the name shown for an unnamed chat", chats["nameless"].DisplayName(), chats["nameless"].ChatID},
 	} {
 		got, err := Resolve(ctx, reg, row.text)
 		if err != nil || got.ChatID != row.want {

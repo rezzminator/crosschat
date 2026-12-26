@@ -19,18 +19,18 @@ import (
 func lifecycleVerbs() []verb {
 	js := map[string]bool{"json": false}
 	return []verb{
-		{"new", "[--engine claude|codex|opencode] [--name N] [--directory D] [--model M] [--effort E] [--home H] [--terminal auto|tmux|herdr|none] [--space S] [--prompt-file F] [--attach] [--wait S [--settle S] [--progress]] [--env K=V]... [--bin PATH] [--json] [PROMPT] [-- ENGINE_ARGS...]",
-			map[string]bool{"engine": true, "name": true, "directory": true, "model": true, "effort": true, "home": true, "terminal": true, "space": true, "prompt-file": true, "attach": false, "wait": true, "settle": true, "progress": false, "env": true, "bin": true, "json": false}, -1, runNew},
-		{"open", "CHAT [--here] [--terminal auto|tmux|herdr] [--json]", map[string]bool{"here": false, "terminal": true, "json": false}, 1, runOpen("open")},
-		{"switch", "CHAT [--terminal auto|tmux|herdr] [--json]", map[string]bool{"terminal": true, "json": false}, 1, runOpen("switch")},
+		{"new", "[--engine claude|codex|opencode] [--name N] [--directory D] [--model M] [--effort E] [--home H] [--terminal auto|tmux|herdr|none] [--here] [--space S] [--prompt-file F] [--attach] [--wait S [--settle S] [--progress]] [--env K=V]... [--bin PATH] [--json] [PROMPT] [-- ENGINE_ARGS...]",
+			map[string]bool{"here": false, "engine": true, "name": true, "directory": true, "model": true, "effort": true, "home": true, "terminal": true, "space": true, "prompt-file": true, "attach": false, "wait": true, "settle": true, "progress": false, "env": true, "bin": true, "json": false}, -1, runNew},
+		{"open", "CHAT [--here] [--terminal auto|tmux|herdr] [--hold] [--detached] [--json]", map[string]bool{"here": false, "detached": false, "terminal": true, "hold": false, "json": false}, 1, runOpen("open")},
+		{"switch", "CHAT [--terminal auto|tmux|herdr] [--hold] [--json]", map[string]bool{"terminal": true, "hold": false, "json": false}, 1, runOpen("switch")},
 		{"capture", "CHAT [--tail N] [--json]", map[string]bool{"tail": true, "json": false}, 1, runCapture},
 		{"keys", "[--delay MS] [--literal] [--capture] [--json] CHAT KEY...", map[string]bool{"delay": true, "literal": false, "capture": false, "json": false}, -1, runKeys},
 		{"kill", "CHAT [--now] [--json]", map[string]bool{"now": false, "json": false}, 1, runKill},
 		{"unkill", "CHAT [--json]", js, 1, chatTool("unkill")},
 		{"end", "CHAT [--json]", js, 1, chatTool("end")},
 		{"exit", "[--json]", js, 0, runExit},
-		{"reload", "[--chat CHAT] [--model M] [--effort E] [--home H] [--directory D] [--env K=V]... [--bin PATH] [--new [--hide]] [--then PROMPT]... [--force] [--json] [-- ENGINE_ARGS...]",
-			map[string]bool{"chat": true, "model": true, "effort": true, "home": true, "directory": true, "env": true, "bin": true, "new": false, "hide": false, "then": true, "force": false, "json": false}, -1, runReload},
+		{"reload", "[--chat CHAT] [--model M] [--effort E] [--home H] [--directory D] [--env K=V]... [--bin PATH] [--new [--hide]] [--then PROMPT]... [--force] [--typed] [--json] [-- ENGINE_ARGS...]",
+			map[string]bool{"chat": true, "model": true, "effort": true, "home": true, "directory": true, "env": true, "bin": true, "new": false, "hide": false, "then": true, "force": false, "typed": false, "json": false}, -1, runReload},
 		{"branch", "[--chat CHAT] [--name N] [--directory D] [--terminal auto|tmux|herdr|none] [--space S] [--home H] [--bin PATH] [--env K=V]... [--json] [PROMPT] [-- ENGINE_ARGS...]",
 			map[string]bool{"chat": true, "name": true, "directory": true, "terminal": true, "space": true, "home": true, "bin": true, "env": true, "json": false}, -1, runBranch},
 		{"join", "CHAT|--all [--json]", map[string]bool{"all": false, "json": false}, -1, runJoin},
@@ -117,6 +117,7 @@ func runNew(ctx context.Context, e env, c command) int {
 		ctx = progressTo(ctx, e)
 	}
 	args["attach"] = c.has("attach") // run by showAfter on a terminal, else handed back in the result
+	args["here"] = c.has("here")
 	return withRegistry(ctx, e, func(reg *registry.Registry) int {
 		return showAfter(ctx, e, c, reg, nil, "new", args)
 	})
@@ -124,9 +125,12 @@ func runNew(ctx context.Context, e env, c command) int {
 
 func runOpen(name string) func(context.Context, env, command) int {
 	return func(ctx context.Context, e env, c command) int {
-		args := map[string]any{"chat": c.positional[0], "here": onTerminal(e) || c.has("here"), "in_place": c.has("here")}
+		args := map[string]any{"chat": c.positional[0], "here": onTerminal(e) || c.has("here"), "in_place": c.has("here"), "hold": c.has("hold"), "detached": c.has("detached")}
 		copyFlags(c, args, "terminal")
 		return withRegistry(ctx, e, func(reg *registry.Registry) int {
+			if c.has("detached") {
+				return printTool(ctx, e, c, reg, nil, name, args)
+			}
 			return showAfter(ctx, e, c, reg, nil, name, args)
 		})
 	}
@@ -272,7 +276,7 @@ func runReload(ctx context.Context, e env, c command) int {
 	if len(beforeRest(c)) != 0 {
 		return usageError(e, "reload", "takes no arguments before --; engine arguments follow --")
 	}
-	args := map[string]any{"new": c.has("new"), "hide": c.has("hide"), "force": c.has("force"), "then": c.multi["then"]}
+	args := map[string]any{"new": c.has("new"), "hide": c.has("hide"), "force": c.has("force"), "typed": c.has("typed"), "then": c.multi["then"]}
 	copyFlags(c, args, "model", "effort", "home", "directory", "bin")
 	env, err := envFlags(c)
 	if err != nil {

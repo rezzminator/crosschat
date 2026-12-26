@@ -330,6 +330,7 @@ func attachClient(t *testing.T, srv []string, session string) {
 	const pty = "import os, pty, sys\npid, fd = pty.fork()\nif pid == 0:\n    os.execvp(sys.argv[1], sys.argv[1:])\nos.waitpid(pid, 0)\n"
 	args := append(append([]string{"-c", pty, tmuxBin}, srv...), "attach", "-t", session)
 	cmd := exec.Command("python3", args...)
+	cmd.Env = append(os.Environ(), "TERM=xterm-256color") // tmux attaches no client to a terminal it cannot name
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("python3 is required to attach a client: %v", err)
 	}

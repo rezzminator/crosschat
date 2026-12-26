@@ -130,6 +130,7 @@ type resolveData struct {
 	State     string `json:"state"`
 	Hosting   string `json:"hosting"`
 	Terminal  string `json:"terminal"`
+	Name      string `json:"name"`
 }
 
 // resolve is `resolve`: the ids and state an address stands for, one
@@ -139,6 +140,6 @@ func resolve(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args
 	if err != nil {
 		return Result{}, err
 	}
-	d := resolveData{c.ChatID, c.Engine, c.SessionID, c.State, c.Hosting, c.Terminal}
+	d := resolveData{c.ChatID, c.Engine, c.SessionID, c.State, c.Hosting, c.Terminal, c.DisplayName()}
 	return Result{Text: strings.Join([]string{d.ChatID, d.Engine, d.SessionID, d.State, d.Hosting, dash(d.Terminal)}, "\t"), Data: d}, nil
 }

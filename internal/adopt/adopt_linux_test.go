@@ -14,6 +14,9 @@ import (
 )
 
 func TestScanNamesAProcessWhoseEnvironmentItMayNotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
 	testjail.HostTable(t)
 	// The kernel hides the environment of a program its user may not read.
 	raw, err := os.ReadFile("/bin/sh")

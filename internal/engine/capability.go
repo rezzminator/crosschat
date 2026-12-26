@@ -2,11 +2,6 @@ package engine
 
 import (
 	"context"
-	"fmt"
-	"os"
-	"os/exec"
-	"strings"
-	"time"
 
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/paths"
@@ -92,26 +87,4 @@ func ask(ctx context.Context, chatID, kind, arg string) error {
 	}
 	defer reg.Close()
 	return reg.Ask(ctx, chatID, kind, arg)
-}
-
-// runQuiet runs an engine command that is no turn (a rename of a stored
-// session) with the chat's launch environment and CROSSCHAT_OFF=1, so its
-// hooks record nothing; it waits up to a minute.
-func runQuiet(ctx context.Context, s launch.Spec, c registry.Chat, argv []string) error {
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir = s.Dir
-	if cmd.Dir == "" {
-		cmd.Dir = c.Directory
-	}
-	cmd.Env = os.Environ()
-	for k, v := range s.Env {
-		cmd.Env = append(cmd.Env, k+"="+v)
-	}
-	cmd.Env = append(cmd.Env, "CROSSCHAT_OFF=1")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("%s %s: %w: %s", c.Engine, strings.Join(argv[1:], " "), err, strings.TrimSpace(string(out)))
-	}
-	return nil
 }

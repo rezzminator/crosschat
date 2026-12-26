@@ -23,6 +23,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
+	"github.com/rezzminator/crosschat/internal/transcript"
 )
 
 // Claude is Claude Code: one session per process, each running process
@@ -563,8 +564,8 @@ func (Claude) Stop(ctx context.Context, c registry.Chat) error {
 
 // Rename writes the name into the session's own record: a running pane chat
 // runs /rename through the module; while no process holds the session (an
-// ended chat or an idle headless one), `claude -p --resume {session}
-// /rename NAME` (no model call).
+// ended chat or an idle headless one), the transcript takes the line /rename
+// writes there.
 func (Claude) Rename(ctx context.Context, c registry.Chat, name string) error {
 	if c.Pending() {
 		return &ErrNoRoute{Engine: "claude", What: "rename", Why: "the chat has no session yet; its first session takes the name"}
@@ -576,11 +577,14 @@ func (Claude) Rename(ctx context.Context, c registry.Chat, name string) error {
 	if held {
 		return &ErrNoRoute{Engine: "claude", What: "rename a running session", Why: "only the running process can, and it has no outside route"}
 	}
-	s, err := launch.Decode(c.Launch)
-	if err != nil {
-		return err
+	if c.Home == "" {
+		c.Home = Claude{}.Home()
 	}
-	return runQuiet(ctx, s, c, []string{s.BinOr("claude"), "-p", "--output-format", "json", "--resume", c.SessionID, "/rename " + name})
+	err := transcript.TitleClaude(c, name)
+	if errors.Is(err, transcript.ErrNotFound) {
+		return &ErrNoRoute{Engine: "claude", What: "rename", Why: "the session has no transcript"}
+	}
+	return err
 }
 
 // Dialog is Claude Code's folder-trust question, numbered or not, or a

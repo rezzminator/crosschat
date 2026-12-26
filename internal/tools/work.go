@@ -276,6 +276,9 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 		if target, err = reg.Get(ctx, newID); err != nil {
 			return err
 		}
+		if keepsName(c) {
+			target.Name = c.Name
+		}
 	}
 	_, launcher, err := launcherOf(target.Engine)
 	if err != nil {
@@ -285,9 +288,8 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 	if err != nil {
 		return err
 	}
-	// The then text is the restarted process's first prompt: mail waiting at
-	// session start reaches it as context only, never as a turn. An engine
-	// that cannot resume with a prompt gets it as mail.
+	// The then text is the restarted process's first prompt, so its turn starts
+	// at once, waiting for no adapter to load. An engine that cannot resume with a prompt gets it as mail.
 	prompt := ""
 	if len(then) > 0 {
 		prompt = then[0]
@@ -311,7 +313,7 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 		return err
 	}
 	if newID != "" {
-		if err := replaced(ctx, reg, c, hide); err != nil {
+		if err := replaced(ctx, reg, c, newID, hide); err != nil {
 			return err
 		}
 	}

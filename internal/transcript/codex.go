@@ -144,10 +144,16 @@ func codexEntries(line []byte) []Entry {
 			Input     string          `json:"input"`
 		} `json:"payload"`
 	}
-	if json.Unmarshal(bytes.TrimSpace(line), &rec) != nil || rec.Type != "response_item" {
+	if json.Unmarshal(bytes.TrimSpace(line), &rec) != nil {
 		return nil
 	}
 	p, at := rec.Payload, parseTime(rec.Timestamp)
+	if rec.Type == "event_msg" && p.Type == "turn_aborted" {
+		return aborted(at)
+	}
+	if rec.Type != "response_item" {
+		return nil
+	}
 	switch p.Type {
 	case "function_call":
 		if p.Name != "" {

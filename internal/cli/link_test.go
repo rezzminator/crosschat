@@ -206,7 +206,8 @@ func TestLsAddsEachLinksRowsAndNamesTheUnreachable(t *testing.T) {
       "machine": "down",
       "error": "link down unreachable: ssh: Connection refused"
     }
-  ]
+  ],
+  "killed_count": 0
 }
 `
 	if code != 0 || out != wantJSON {

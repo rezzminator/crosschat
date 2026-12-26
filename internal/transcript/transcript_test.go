@@ -169,6 +169,9 @@ func TestFind(t *testing.T) {
 }
 
 func TestFindReportsUnreadableFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
 	home := t.TempDir()
 	dir := filepath.Join(home, "projects", "p")
 	os.MkdirAll(dir, 0o755)

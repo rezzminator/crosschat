@@ -276,8 +276,8 @@ func TestRecordRefusesMalformedEventsAndCutsLongText(t *testing.T) {
 	if c, err = r.Record(ctx, Event{Kind: Stop, Engine: "claude", SessionID: "x", Answer: exact}); err != nil || c.LastAnswer != exact {
 		t.Fatalf("answer of exactly MaxText bytes stored as %d bytes, %v; want it whole", len(c.LastAnswer), err)
 	}
-	if c.Origin != "adopted" || c.DisplayName() != "chat-"+c.ChatID[:2] {
-		t.Fatalf("chat first seen at a prompt: origin %q, display %q; want adopted, chat-%s", c.Origin, c.DisplayName(), c.ChatID[:2])
+	if c.Origin != "adopted" || c.DisplayName() != "chat-"+c.ChatID[len(c.ChatID)-4:] {
+		t.Fatalf("chat first seen at a prompt: origin %q, display %q; want adopted, chat-%s", c.Origin, c.DisplayName(), c.ChatID[len(c.ChatID)-4:])
 	}
 }
 

@@ -96,9 +96,16 @@ func adopterOf(args []string) (string, engine.Adopter) {
 	return "", nil
 }
 
+// environment is how one reads a process's environment: a test ends the
+// process between the listing and that read.
+var environment = proc.Env
+
 // one records the chat of process p, when it is ours and has none loaded.
 func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adopter, p proc.Process, state string) error {
-	env, err := proc.Env(p.PID)
+	env, err := environment(p.PID)
+	if errors.Is(err, proc.ErrNoProcess) {
+		return nil // it ended after the listing
+	}
 	if errors.Is(err, fs.ErrPermission) {
 		return fmt.Errorf("%w: %w", errHidden, err)
 	}
@@ -199,6 +206,10 @@ func place(ctx context.Context, reg *registry.Registry, e *registry.Event, geten
 	return registry.Chat{Engine: e.Engine, SessionID: e.SessionID, Home: e.Home, TranscriptPath: e.TranscriptPath}, false, nil
 }
 
+// tick is how far a file's time may lag the clock: the kernel stamps a write
+// with its last timer tick.
+const tick = 10 * time.Millisecond
+
 // say adds what the chat's transcript says to e, unless the file has not
 // changed since the chat was last written. A chat with no transcript yet has
 // said nothing.
@@ -222,11 +233,14 @@ func say(e *registry.Event, c registry.Chat) error {
 			return err
 		}
 		e.TranscriptPath = c.TranscriptPath
-	} else if info, err := os.Stat(c.TranscriptPath); err == nil && e.Kind == registry.Refresh && e.Engine != "opencode" && info.ModTime().UnixMilli() < c.UpdatedAt {
+	} else if info, err := os.Stat(c.TranscriptPath); err == nil && e.Kind == registry.Refresh && e.Engine != "opencode" && info.ModTime().Add(tick).UnixMilli() < c.UpdatedAt {
 		return nil
 	}
 	e.At = time.Now() // before the read: what is written after it is read next time
 	f, err := r.Facts(c)
+	if errors.Is(err, transcript.ErrNotFound) { // the path is known before the file is written
+		return nil
+	}
 	if err != nil {
 		return err
 	}

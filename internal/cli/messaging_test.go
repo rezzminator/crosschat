@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 	"github.com/rezzminator/crosschat/internal/tools"
 )
 
@@ -44,6 +45,7 @@ func TestExitCodes(t *testing.T) {
 		{errors.New("broke"), 1},
 		{fmt.Errorf("ask: %w", errUsage), 2},
 		{fmt.Errorf("ask: %w", tools.ErrNotRunning), 3},
+		{fmt.Errorf("capture: %w", terminal.ErrOwnerEnded), 3},
 		{fmt.Errorf("ask: %w", registry.ErrNoChat), 4},
 		{fmt.Errorf("ask: %w", tools.ErrAskTimeout), 5},
 		{fmt.Errorf("ask: %w", tools.ErrAskUndelivered), 6},

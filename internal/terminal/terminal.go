@@ -36,11 +36,18 @@ type Command struct {
 	Argv []string
 	Env  map[string]string
 	Dir  string
+	// Hold keeps the last screen of a program that exits at once, for the caller to read; whoever asks ends it.
+	// Only a tmux session made for the program holds one.
+	Hold bool
 }
 
 // ErrNoTerminal is returned for a Ref no backend drives, a pane that is gone
 // and a pane the chat's process does not run in.
 var ErrNoTerminal = errors.New("no terminal")
+
+// ErrOwnerEnded is an ErrNoTerminal whose cause is that the chat's process
+// ended.
+var ErrOwnerEnded = fmt.Errorf("%w: the chat's process has ended", ErrNoTerminal)
 
 // ErrSharedWindow is returned by Rename for a window that holds other panes.
 var ErrSharedWindow = errors.New("the window holds other panes")
@@ -162,13 +169,13 @@ func Of(ctx context.Context, p proc.Process, getenv func(string) string) (Ref, e
 }
 
 // lineageOf is p and its ancestors, the processes whose pane is p's pane; nil
-// for the zero process, ErrNoTerminal for one that ended.
+// for the zero process, ErrOwnerEnded for one that ended.
 func lineageOf(p proc.Process) (map[int]bool, error) {
 	if p.PID == 0 {
 		return nil, nil
 	}
 	if !proc.Alive(p.PID, p.Start) {
-		return nil, fmt.Errorf("%w: the chat's process %d has ended", ErrNoTerminal, p.PID)
+		return nil, fmt.Errorf("%w: process %d", ErrOwnerEnded, p.PID)
 	}
 	up, err := proc.Ancestors(p.PID)
 	if err != nil {

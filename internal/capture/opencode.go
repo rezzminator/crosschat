@@ -17,6 +17,7 @@ type opencodeLineInput struct {
 	Session   string `json:"session"`
 	Directory string `json:"directory"`
 	Title     string `json:"title"`
+	Renamed   bool   `json:"renamed"` // title: a person's, set over a title that was no placeholder
 	Text      string `json:"text"`
 	Model     string `json:"model"`
 	Answer    string `json:"answer"`
@@ -49,7 +50,9 @@ func opencodeLine(line []byte, host proc.Process) (registry.Event, bool, error) 
 		e.Kind, e.Answer = registry.Stop, in.Answer
 	case "title":
 		e.Kind = registry.Refresh
-		e.Name, e.NameSource = engine.OpenCodeTitle(in.Title)
+		if e.Name, e.NameSource = engine.OpenCodeTitle(in.Title); in.Renamed && e.Name != "" {
+			e.NameSource = "user"
+		}
 	case "waiting":
 		e.Kind, e.State, e.WaitingFor = registry.Refresh, registry.StateBusy, ""
 		if in.For != "" {

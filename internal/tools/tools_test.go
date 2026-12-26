@@ -69,7 +69,7 @@ func TestLsListsRunningChatsAndFilters(t *testing.T) {
 	reg, chats := fleet(t)
 	row := func(n string) lsRow {
 		c := chats[n]
-		return lsRow{n, c.ChatID, c.SessionID, c.Engine, n, c.State, c.Directory, c.LastActivity(), c.Model, "", "pane", "", "", c.LastPrompt, 0, c.EndReason}
+		return lsRow{n, c.ChatID, c.SessionID, c.Engine, n, c.State, c.Directory, c.LastActivity(), c.Model, "", "pane", "", "", c.LastPrompt, 0, c.EndReason, false, c.Origin}
 	}
 	for _, tc := range []struct {
 		args string
@@ -97,7 +97,7 @@ func TestLsListsRunningChatsAndFilters(t *testing.T) {
 			t.Fatalf("ls %s: %v", tc.args, err)
 		}
 		gotJSON, _ := json.Marshal(got.Data)
-		wantJSON, _ := json.Marshal(map[string]any{"chats": tc.want})
+		wantJSON, _ := json.Marshal(map[string]any{"chats": tc.want, "killed_count": 0})
 		if string(gotJSON) != string(wantJSON) {
 			t.Errorf("ls %s data =\n %s\nwant\n %s", tc.args, gotJSON, wantJSON)
 		}

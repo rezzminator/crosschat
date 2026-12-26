@@ -308,6 +308,7 @@ func deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 		}
 	}
 	text, err := envelope.Messages(ctx, reg, msgs)
+	sent := time.Now()
 	switch {
 	case err != nil:
 	case registry.IsCommand(msgs[0].Body): // Claim gives a command alone
@@ -334,7 +335,13 @@ func deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 	for i, m := range msgs {
 		ids[i] = m.ID
 	}
-	if err := reg.Delivered(ctx, ids...); err != nil {
+	// An idle chat can answer before the injection returns, and a wait looks
+	// for an answer later than the delivery: its mail counts from the send. A
+	// busy one's counts from now, past the answer of the turn it was in.
+	if c.State != registry.StateIdle {
+		sent = time.Now()
+	}
+	if err := reg.DeliveredAt(ctx, sent, ids...); err != nil {
 		return err
 	}
 	for _, m := range msgs {

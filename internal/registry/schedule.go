@@ -89,7 +89,7 @@ func (r *Registry) RemoveSchedule(ctx context.Context, id int64) error {
 
 // FireDue turns every schedule due at now into a message, in one transaction:
 // a once schedule is marked fired and dropped 30 days later, a repeating one
-// moves to its first time after now. It returns the chats that got mail, once each.
+// moves to its first time after now, and a waking one lifts its chat's kill. It returns the chats that got mail, once each.
 func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error) {
 	ms := now.UnixMilli()
 	var chats []string
@@ -113,6 +113,12 @@ func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error)
 			}
 			if _, err := post(ctx, tx, Mail{To: Chat{ChatID: s.ToChat}, From: from, FromLabel: "schedule #" + strconv.FormatInt(s.ID, 10), Body: s.Body, ScheduleID: s.ID, Wake: s.Wake}, ms); err != nil {
 				return fmt.Errorf("fire schedule %d: %w", s.ID, err)
+			}
+			if s.Wake {
+				// Waking a killed chat brings it back, as opening it does.
+				if _, err := tx.ExecContext(ctx, "UPDATE chat SET killed_at = 0 WHERE chat_id = ?", s.ToChat); err != nil {
+					return fmt.Errorf("fire schedule %d: lift the kill of its chat: %w", s.ID, err)
+				}
 			}
 			next := -ms
 			if s.EveryMS > 0 {
