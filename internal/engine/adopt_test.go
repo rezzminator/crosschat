@@ -281,6 +281,7 @@ func TestCodexAdoptKeepsTheFolderAndEffortOfItsFlags(t *testing.T) {
 	}{
 		{[]string{"codex", "-C", "/work/dock", "resume", thread}, "/work/dock", "", nil},
 		{[]string{"codex", "--cd=../dock", "resume", thread}, "/work/dock", "", nil},
+		{[]string{"codex", "-C", "/work/dock/", "resume", thread}, "/work/dock", "", nil},
 		{[]string{"codex", "--config=model_reasoning_effort=high", "resume", thread}, "/work/pier", "high", nil},
 		{[]string{"codex", `-cmodel_reasoning_effort="low"`, "--config=k=v", "resume", thread}, "/work/pier", "low", []string{"--config=k=v"}},
 	} {

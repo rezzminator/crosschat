@@ -304,8 +304,8 @@ func in(cwd, path string) string {
 	switch {
 	case path == "":
 		return cwd
-	case filepath.IsAbs(path):
-		return path
+	case filepath.IsAbs(path): // folders are compared as text
+		return filepath.Clean(path)
 	}
 	return filepath.Join(cwd, path)
 }
