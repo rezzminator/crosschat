@@ -3,6 +3,7 @@
 // and the engines' own stores, and types or starts nothing.
 //
 //   - Scan: this file.
+//   - claim.go: claim, the chat whose recorded process is a launcher above its engine.
 //   - stored.go: Stored, a session closed before crosschat saw it; Homes, where engines keep theirs.
 package adopt
 
@@ -131,6 +132,9 @@ func one(ctx context.Context, reg *registry.Registry, name string, a engine.Adop
 	theirs, err := paths.StateDirOf(getenv)
 	if err != nil || theirs != state || env["HOME"] != os.Getenv("HOME") || env["CROSSCHAT_OFF"] == "1" {
 		return nil // it answers to another registry, or to none
+	}
+	if err := claim(ctx, reg, name, a, p, env); err != nil {
+		return err
 	}
 	adapter, err := reg.Adapter(ctx, name, p)
 	if err != nil {
