@@ -19,7 +19,7 @@ There is no daemon, no listening port and no network use. Every crosschat proces
 
 ## Tools
 
-The same six tools reach the model in every engine, and the `crosschat` command line runs them too.
+The same 15 tools reach the model in every engine, and the `crosschat` command line runs them too.
 
 | Tool | What it does |
 |---|---|
@@ -29,6 +29,15 @@ The same six tools reach the model in every engine, and the `crosschat` command 
 | `call` | Sends a message to another chat. With `wait`, returns its answer. |
 | `whoami` | Shows the calling chat's own row and address. |
 | `name` | Names a chat so others can address it. |
+| `resolve` | Turns a chat address into its ids, state and terminal. |
+| `new` | Starts a chat in a folder, in a new terminal window or headless. |
+| `open` | Shows a chat in a terminal window; an ended chat resumes there. |
+| `kill` | Stops another chat once its current turn ends. |
+| `unkill` | Cancels a pending kill, or lists a killed chat again. |
+| `exit` | Stops the calling chat once its turn ends. |
+| `capture` | Shows a chat's terminal screen as text. |
+| `keys` | Types keys into a chat's terminal. |
+| `save` | Appends a chat's conversation to a file. |
 
 ```sh
 crosschat ls
