@@ -35,6 +35,8 @@ type fakeHerdr struct {
 	seq    int
 	// answer replaces the server's own answer to a method: a raw line, "" to never answer.
 	answer map[string]string
+	// slow holds back the server's answer to a method.
+	slow map[string]time.Duration
 }
 
 type fakePane struct {
@@ -51,7 +53,7 @@ func startHerdr(t *testing.T) *fakeHerdr {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeHerdr{t: t, socket: filepath.Join(dir, "herdr.sock"), answer: map[string]string{}}
+	f := &fakeHerdr{t: t, socket: filepath.Join(dir, "herdr.sock"), answer: map[string]string{}, slow: map[string]time.Duration{}}
 	l, err := net.Listen("unix", f.socket)
 	if err != nil {
 		t.Fatal(err)
@@ -114,6 +116,7 @@ func (f *fakeHerdr) serve(line []byte) string {
 		params, _ := json.Marshal(req.Params)
 		f.calls = append(f.calls, req.Method+" "+string(params))
 	}
+	time.Sleep(f.slow[req.Method])
 	if out, ok := f.answer[req.Method]; ok {
 		return out
 	}
@@ -310,9 +313,9 @@ func (f *fakeHerdr) backend(ref Ref, owner proc.Process) Backend {
 
 // quick shortens every bound, so a server that never answers is given up on at once.
 func quick(t *testing.T) {
-	ask, act, read, grace := herdrAsk, herdrAct, herdrRead, respawnGrace
-	herdrAsk, herdrAct, herdrRead, respawnGrace = 150*time.Millisecond, 150*time.Millisecond, 150*time.Millisecond, 150*time.Millisecond
-	t.Cleanup(func() { herdrAsk, herdrAct, herdrRead, respawnGrace = ask, act, read, grace })
+	ask, act, birth, read, grace := herdrAsk, herdrAct, herdrMake, herdrRead, respawnGrace
+	herdrAsk, herdrAct, herdrMake, herdrRead, respawnGrace = 150*time.Millisecond, 150*time.Millisecond, 150*time.Millisecond, 150*time.Millisecond, 150*time.Millisecond
+	t.Cleanup(func() { herdrAsk, herdrAct, herdrMake, herdrRead, respawnGrace = ask, act, birth, read, grace })
 }
 
 func expect(t *testing.T, what string, got, want any) {
@@ -459,13 +462,52 @@ func TestHerdrSpawnsShowsDrivesPlacesAndCloses(t *testing.T) {
 		{"empty command", Command{Dir: "/tmp"}, "terminal: empty command"},
 		{"missing folder", Command{Argv: []string{"cat"}, Dir: "/no/such/folder"}, "terminal: the folder: stat /no/such/folder: no such file or directory"},
 		{"a file as folder", Command{Argv: []string{"cat"}, Dir: out}, "terminal: " + out + " is not a folder"},
-		{"missing command", Command{Argv: []string{"/no/such/command"}, Dir: "/tmp"}, "herdr layout.apply at " + f.socket + ": refused (layout_apply_failed)"},
+		{"missing command", Command{Argv: []string{"/no/such/command"}, Dir: "/tmp"}, "terminal: the command: stat /no/such/command: no such file or directory"},
 	} {
 		before := len(f.spaces)
 		if ref, err := b.Spawn(ctx, row.cmd, "x", "fresh"); ref != "" || err == nil || err.Error() != row.want {
 			t.Errorf("Spawn with %s = %q, %v; want %s", row.name, ref, err, row.want)
 		}
 		expect(t, "workspaces after "+row.name, len(f.spaces), before)
+	}
+}
+
+// A loaded Herdr makes a tab seconds after it was asked; a start given up on
+// leaves no chat, though Herdr still makes the tab when it gets to it.
+func TestHerdrStartWaitsForASlowServerAndUndoesOneThatNeverAnswers(t *testing.T) {
+	f := startHerdr(t)
+	quick(t)
+	herdrAsk, herdrMake = 5*time.Second, 5*time.Second
+	f.slow["workspace.create"], f.slow["layout.apply"] = 2*herdrAct, 2*herdrAct
+	ref := f.spawn("s", "sleep", "600")
+	if f.find(ref) == nil || len(f.panes) != 1 {
+		t.Errorf("a slow start = %s with %d panes; want the one chat", ref, len(f.panes))
+	}
+
+	b, err := Pick("herdr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	herdrMake = 150 * time.Millisecond
+	f.set("layout.apply", "")
+	ran := filepath.Join(dir, "ran")
+	if ref, err := b.Spawn(context.Background(), Command{Argv: []string{"sh", "-c", "echo ran > " + ran}, Dir: dir}, "x", "s"); ref != "" || !silent(err) {
+		t.Fatalf("Spawn never answered = %q, %v; want the silence", ref, err)
+	}
+	var asked map[string]any
+	calls := f.took()
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(calls[len(calls)-1], "layout.apply ")), &asked); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, code := f.act("layout.apply", asked); code != "" {
+		t.Fatalf("the late tab: %s", code)
+	}
+	<-f.panes[len(f.panes)-1].done
+	if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a tab made after its start failed ran the chat (%v)", err)
 	}
 }
 
@@ -484,7 +526,7 @@ func TestHerdrRespawnKeepsThePlaceAndNeverRunsBoth(t *testing.T) {
 	f := startHerdr(t)
 	ctx := context.Background()
 	quick(t)
-	herdrAct = 5 * time.Second
+	herdrAct, herdrMake = 5*time.Second, 5*time.Second
 	ref := f.spawn("s", "sh", "-c", "trap '' HUP TERM; exec sleep 60")
 	was, owner := f.find(ref), f.owner(ref)
 	b := f.backend(ref, owner)
@@ -521,7 +563,7 @@ func TestHerdrRespawnKeepsThePlaceAndNeverRunsBoth(t *testing.T) {
 		{"the close is never confirmed", "pane.close", ""},
 	} {
 		f.set(row.method, row.answer)
-		herdrAct = 150 * time.Millisecond
+		herdrAct, herdrMake = 150*time.Millisecond, 150*time.Millisecond
 		if got, err := b.Respawn(ctx, next, cmd); got != "" || err == nil {
 			t.Errorf("Respawn when %s = %q, %v; want an error", row.name, got, err)
 		}
@@ -530,7 +572,7 @@ func TestHerdrRespawnKeepsThePlaceAndNeverRunsBoth(t *testing.T) {
 			t.Fatalf("the chat's process is gone after a Respawn when %s", row.name)
 		}
 	}
-	herdrAct = 5 * time.Second
+	herdrAct, herdrMake = 5*time.Second, 5*time.Second
 	if got, err := b.Respawn(ctx, next, Command{}); got != "" || err == nil {
 		t.Errorf("Respawn with an empty command = %q, %v; want an error", got, err)
 	}

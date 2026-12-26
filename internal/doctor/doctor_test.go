@@ -57,6 +57,7 @@ func TestRunReportsEachCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Run("healthy and empty", func(t *testing.T) {
+		testjail.HostTable(t)
 		fakeTmux(t)
 		db := filepath.Join(t.TempDir(), "crosschat.db")
 		var out bytes.Buffer

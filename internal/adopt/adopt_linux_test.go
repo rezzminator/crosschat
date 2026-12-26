@@ -10,9 +10,11 @@ import (
 	"testing"
 
 	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
 func TestScanNamesAProcessWhoseEnvironmentItMayNotRead(t *testing.T) {
+	testjail.HostTable(t)
 	// The kernel hides the environment of a program its user may not read.
 	raw, err := os.ReadFile("/bin/sh")
 	if err != nil {

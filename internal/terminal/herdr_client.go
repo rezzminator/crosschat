@@ -32,6 +32,7 @@ var (
 	herdrDial = 500 * time.Millisecond
 	herdrAsk  = 2 * time.Second  // a question
 	herdrAct  = 5 * time.Second  // a call that changes something
+	herdrMake = 2 * time.Minute  // a new workspace or tab: a loaded Herdr takes its time, and giving up early fails a start
 	herdrRead = 21 * time.Second // Herdr's own limit on reading scrollback
 )
 

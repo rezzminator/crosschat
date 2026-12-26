@@ -196,7 +196,7 @@ func (b herdrBackend) workspace(ctx context.Context, label, dir string) (id, sta
 			ID string `json:"tab_id"`
 		} `json:"tab"`
 	}
-	if err := b.herdr.call(ctx, herdrAct, "workspace.create", map[string]any{"label": label, "cwd": dir, "focus": false}, &made); err != nil {
+	if err := b.herdr.call(ctx, herdrMake, "workspace.create", map[string]any{"label": label, "cwd": dir, "focus": false}, &made); err != nil {
 		return "", "", err
 	}
 	// A concurrent spawn may have created the same one: both keep the first.
@@ -227,7 +227,19 @@ func (b herdrBackend) birth(ctx context.Context, target map[string]any, cmd Comm
 	} else if !info.IsDir() {
 		return herdrPane{}, fmt.Errorf("terminal: %s is not a folder", cmd.Dir)
 	}
-	root := map[string]any{"type": "pane", "command": cmd.Argv, "cwd": cmd.Dir}
+	// Herdr refuses a missing command, but the one it is given here is sh.
+	if strings.Contains(cmd.Argv[0], "/") {
+		if _, err := os.Stat(cmd.Argv[0]); err != nil {
+			return herdrPane{}, fmt.Errorf("terminal: the command: %w", err)
+		}
+	}
+	// The script is the birth's ticket: a request Herdr never answered may still
+	// be carried out, and a tab made after its script was taken away ends at once.
+	script, err := launchScript(Command{Argv: cmd.Argv})
+	if err != nil {
+		return herdrPane{}, err
+	}
+	root := map[string]any{"type": "pane", "command": []string{"/bin/sh", script}, "cwd": cmd.Dir}
 	if len(cmd.Env) > 0 {
 		root["env"] = cmd.Env
 	}
@@ -245,8 +257,8 @@ func (b herdrBackend) birth(ctx context.Context, target map[string]any, cmd Comm
 			} `json:"root"`
 		} `json:"layout"`
 	}
-	if err := b.herdr.call(ctx, herdrAct, "layout.apply", params, &out); err != nil {
-		return herdrPane{}, err
+	if err := b.herdr.call(ctx, herdrMake, "layout.apply", params, &out); err != nil {
+		return herdrPane{}, errors.Join(err, removeScript(script))
 	}
 	p, err := b.herdr.pane(ctx, out.Layout.Root.PaneID)
 	if refusedAs(err, "pane_not_found") {
