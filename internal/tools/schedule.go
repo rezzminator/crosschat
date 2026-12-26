@@ -15,11 +15,12 @@ import (
 
 // scheduleRow is one schedule as ls shows it.
 type scheduleRow struct {
-	ID    int64  `json:"schedule_id"`
-	To    string `json:"to"`
-	Next  string `json:"next"`
-	Every string `json:"every,omitempty"`
-	Body  string `json:"body"`
+	ID     int64  `json:"schedule_id"`
+	To     string `json:"to"`
+	ToChat string `json:"to_chat"` // the chat's stable id; To can go dead
+	Next   string `json:"next"`
+	Every  string `json:"every,omitempty"`
+	Body   string `json:"body"`
 	// The last time it fired, and why that message is not delivered.
 	LastAt    string `json:"last_at,omitempty"`
 	LastError string `json:"last_error,omitempty"`
@@ -120,7 +121,7 @@ func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.C
 	if err != nil {
 		return Result{}, err
 	}
-	row := scheduleRow{ID: id, To: addr, Next: when(s.NextAt), Body: prompt, Wake: wake}
+	row := scheduleRow{ID: id, To: addr, ToChat: to.ChatID, Next: when(s.NextAt), Body: prompt, Wake: wake}
 	text := fmt.Sprintf("schedule %d: %q gets the message at %s", id, addr, row.Next)
 	if s.EveryMS > 0 {
 		row.Every = schedule.Format(time.Duration(s.EveryMS) * time.Millisecond)
@@ -145,7 +146,7 @@ func scheduleList(ctx context.Context, reg *registry.Registry, fired bool) (Resu
 		if err != nil {
 			return Result{}, err
 		}
-		row := scheduleRow{ID: s.ID, To: addr, Next: "-", Body: s.Body, Wake: s.Wake}
+		row := scheduleRow{ID: s.ID, To: addr, ToChat: s.ToChat, Next: "-", Body: s.Body, Wake: s.Wake}
 		if s.NextAt > 0 {
 			row.Next = when(s.NextAt)
 		}

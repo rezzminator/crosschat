@@ -351,8 +351,30 @@ func TestScheduleSetListRemove(t *testing.T) {
 	if err != nil || !ok || row.To != "alpha" || row.Every != "2h0m0s" || row.Body != "check in" {
 		t.Fatalf("schedule set = %+v, %v; want alpha every 2h0m0s", res.Data, err)
 	}
-	if _, err := run(t, reg, nil, "schedule", `{"action":"set","in":"1h","prompt":"later","chat":"beta"}`); err != nil {
+	// Each row names its target by stable id beside the address, which can go dead.
+	toChat := func(data any) string {
+		t.Helper()
+		raw, err := json.Marshal(data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var named struct {
+			ToChat string `json:"to_chat"`
+		}
+		if err := json.Unmarshal(raw, &named); err != nil {
+			t.Fatal(err)
+		}
+		return named.ToChat
+	}
+	if got := toChat(res.Data); got != alpha.ChatID {
+		t.Errorf("schedule set to_chat = %q; want %q", got, alpha.ChatID)
+	}
+	named, err := run(t, reg, nil, "schedule", `{"action":"set","in":"1h","prompt":"later","chat":"beta"}`)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if got := toChat(named.Data); got != chats["beta"].ChatID {
+		t.Errorf("schedule set of a named chat to_chat = %q; want %q", got, chats["beta"].ChatID)
 	}
 	all, err := reg.Schedules(ctx, false)
 	if err != nil || len(all) != 2 || all[1].EveryMS != 7200000 || all[1].ToChat != alpha.ChatID || all[1].FromChat != alpha.ChatID || all[0].EveryMS != 0 || all[0].ToChat != chats["beta"].ChatID {
@@ -361,6 +383,11 @@ func TestScheduleSetListRemove(t *testing.T) {
 	listed, err := run(t, reg, nil, "schedule", `{"action":"ls"}`)
 	if rows := listed.Data.([]scheduleRow); err != nil || len(rows) != 2 || rows[1].ID != all[1].ID || rows[0].To != "beta" {
 		t.Fatalf("schedule ls = %+v, %v", listed.Data, err)
+	}
+	for i, want := range []string{chats["beta"].ChatID, alpha.ChatID} {
+		if got := toChat(listed.Data.([]scheduleRow)[i]); got != want {
+			t.Errorf("schedule ls row %d to_chat = %q; want %q", i, got, want)
+		}
 	}
 
 	// A due schedule becomes mail the next verb that sends or reads mail.
