@@ -71,7 +71,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 
 ## Publication
 
-- **No push, tag or release without the owner's explicit ask in that turn**; a finished task or a green check is never that ask.
+- **Every commit on `develop` or a work branch is pushed at once, unasked; no tag or release without the owner's explicit ask in that turn**; a finished task or a green check is never that ask.
 - **`main` is release-only:** it moves only by merging the `develop` → `main` pull request with a merge commit after `ci` passes; `publish` tags the release, never a hand-pushed tag.
 - **Nothing identifying ships:** no private brand, personal data or machine-absolute path (`/Users/…`, `/home/…`) in any tracked file; fixtures carry invented paths · guard `scripts/leak-check.sh`
 
