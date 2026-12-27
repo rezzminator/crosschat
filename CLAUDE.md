@@ -25,7 +25,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 - headless chat: a chat with no terminal; each batch of its mail is one engine turn run by a worker · `internal/tools/work.go`
 - worker: a detached `crosschat work {kind}` process: a headless chat's turn, a kill's finish, a reload, a join, the schedule runner · `internal/worker/`
 - terminal: the tmux and Herdr backends that open, respawn, show, place, type into and close a chat's pane, each act on a stored ref first proving the chat's process runs there; its ref is `tmux:{socket}:{pane id}` or `herdr:{socket}:{terminal id}` · `internal/terminal/`
-- hook drain: the claim at session start, prompt and turn end, handed over in the hook's output; catches what the wake missed and mail for a chat that was not running · `internal/capture/`
+- hook drain: the claim at a prompt and at a turn's end whose answer the engine is sure to read, handed over in the hook's output; catches what the wake missed · `internal/capture/`
 - envelope: a delivered message's text, the body plus one line naming the sender and how to reply; an engine's own command goes bare · `internal/envelope/`
 - tools: one implementation behind the MCP server, the CLI and OpenCode's native tools; `Specs` lists those every surface serves · `internal/tools/`
 - MCP server: `crosschat mcp --engine {claude|codex}` over stdio, OpenCode using none; without `--engine` it serves a program, with no waker and no calling chat · `internal/mcpserver/`

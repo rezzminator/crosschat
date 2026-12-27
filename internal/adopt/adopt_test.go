@@ -2,7 +2,9 @@ package adopt
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -75,6 +77,9 @@ func scriptProcess(t *testing.T, path, script string, env []string, argv ...stri
 		}
 		if slices.ContainsFunc(all, func(o proc.Process) bool { return o.PID == p.PID && len(o.Args) > 0 }) {
 			shown, err := proc.Env(p.PID)
+			if errors.Is(err, fs.ErrPermission) {
+				return p // as much as a scan will ever see of it
+			}
 			if err != nil {
 				t.Fatal(err)
 			}

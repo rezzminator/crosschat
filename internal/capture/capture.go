@@ -26,12 +26,14 @@ import (
 )
 
 // HookInput is one mapped hook call: the event to record, the engine's name
-// for the hook (it labels added context), and whether to record at all
-// (false for a sub-agent's event and for an end that only precedes a clear).
+// for the hook (it labels added context), whether to record at all (false for
+// a sub-agent's event and for an end that only precedes a clear), and whether
+// the engine may drop the hook's answer, which then carries no mail.
 type HookInput struct {
 	Event     registry.Event
 	HookEvent string
 	Record    bool
+	Unheard   bool
 }
 
 // hookMapper maps one hook's stdin, with the hook process's ancestors, to a
@@ -81,7 +83,8 @@ func Hook(ctx context.Context, reg *registry.Registry, engine string, stdin io.R
 	// Mail waiting at a session start is left to the waker, whose injection
 	// starts a turn: as this hook's output it would read as delivered, and
 	// nothing would answer it until a person typed.
-	if k := in.Event.Kind; k != registry.Prompt && k != registry.Stop {
+	// So is mail the engine might never read in this hook's output.
+	if k := in.Event.Kind; in.Unheard || k != registry.Prompt && k != registry.Stop {
 		return nil
 	}
 	return drain(ctx, reg, chat, in, stdout)

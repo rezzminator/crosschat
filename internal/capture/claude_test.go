@@ -64,7 +64,10 @@ func TestClaudeHookMapsEachRecordedFixture(t *testing.T) {
 		{"stop.json", HookInput{HookEvent: "Stop", Record: true, Event: with(func(e *registry.Event) {
 			e.Kind, e.SessionID, e.Answer, e.Model, e.Effort, e.Name, e.NameSource = registry.Stop, sid, "pong", "claude-haiku-5-5", "medium", "auto-name", "auto"
 		})}},
-		{"stop-failure.json", HookInput{HookEvent: "StopFailure", Record: true, Event: with(func(e *registry.Event) {
+		{"stop-blocked.json", HookInput{HookEvent: "Stop", Record: true, Unheard: true, Event: with(func(e *registry.Event) {
+			e.Kind, e.SessionID, e.Answer, e.Model, e.Effort, e.Name, e.NameSource = registry.Stop, sid, "pong", "claude-haiku-5-5", "medium", "auto-name", "auto"
+		})}},
+		{"stop-failure.json", HookInput{HookEvent: "StopFailure", Record: true, Unheard: true, Event: with(func(e *registry.Event) {
 			e.Kind, e.SessionID, e.Error, e.Model, e.Name, e.NameSource = registry.Stop, sid, "rate_limit", "claude-haiku-5-5", "auto-name", "auto"
 		})}},
 		// The sessions file names another session: its name is not this session's.
@@ -106,7 +109,10 @@ func TestHookDrainsPendingMailIntoTheHookOutput(t *testing.T) {
 		file, mail, want string
 	}{
 		{"session-start-startup.json", "", ""},
-		{"user-prompt-submit.json", "hi", `{"hookSpecificOutput":{"additionalContext":` + quote(letter) + `,"hookEventName":"UserPromptSubmit"}}` + "\n"},
+		{"stop-failure.json", "hi", ""}, // Claude Code reads no answer of this hook: left for the waker
+		{"stop.json", "", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
+		{"stop-blocked.json", "hi", ""}, // Claude Code can drop this answer: left for the waker
+		{"user-prompt-submit.json", "", `{"hookSpecificOutput":{"additionalContext":` + quote(letter) + `,"hookEventName":"UserPromptSubmit"}}` + "\n"},
 		{"stop.json", "hi", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
 		{"session-start-startup.json", "hi", ""}, // left for the waker, whose injection starts a turn
 		{"stop.json", "", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},

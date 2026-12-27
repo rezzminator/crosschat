@@ -24,6 +24,7 @@ type claudeHookInput struct {
 	SessionTitle         string `json:"session_title"`
 	Prompt               string `json:"prompt"`
 	LastAssistantMessage string `json:"last_assistant_message"`
+	StopHookActive       bool   `json:"stop_hook_active"`
 	Effort               struct {
 		Level string `json:"level"`
 	} `json:"effort"`
@@ -36,6 +37,11 @@ type claudeHookInput struct {
 // sub-agent's call (agent_id set) and the SessionEnd a /clear sends before
 // its SessionStart record nothing. The host's sessions file, when readable,
 // adds the socket and, for this session, the engine's name.
+//
+// Claude Code (2.1.358) ignores what a StopFailure hook answers, and drops the
+// ninth block in a row of its Stop hooks, any plugin's: both are Unheard, the
+// second from the first turn a block started (stop_hook_active), since no hook
+// is told the count.
 func claudeHook(input []byte, ancestors []proc.Process) (HookInput, error) {
 	var in claudeHookInput
 	if err := json.Unmarshal(input, &in); err != nil {
@@ -87,5 +93,6 @@ func claudeHook(input []byte, ancestors []proc.Process) (HookInput, error) {
 			e.Name, e.NameSource = name, source
 		}
 	}
-	return HookInput{Event: e, HookEvent: in.HookEventName, Record: true}, nil
+	unheard := in.HookEventName == "StopFailure" || in.StopHookActive
+	return HookInput{Event: e, HookEvent: in.HookEventName, Record: true, Unheard: unheard}, nil
 }
