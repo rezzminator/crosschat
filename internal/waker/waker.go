@@ -107,7 +107,7 @@ func own() (proc.Process, error) {
 }
 
 // Pass is one tick of Run: fire due schedules (starting headless runners),
-// Reap, perform the ops of the chats on host, then for each running pane
+// ReapHosts, perform the ops of the chats on host, then for each running pane
 // chat on host an optional refresh (with the terminal this process runs in)
 // and the delivery of its claimed mail. A headless chat's mail is its turn
 // runner's.
@@ -118,7 +118,7 @@ func Pass(ctx context.Context, reg *registry.Registry, eng engine.Engine, host p
 	} else if len(fired) > 0 {
 		errs = worker.StartTurns(ctx, reg, fired...)
 	}
-	if err := reg.Reap(ctx); err != nil {
+	if err := reg.ReapHosts(ctx); err != nil {
 		return errors.Join(errs, err)
 	}
 	shared := false
@@ -239,7 +239,7 @@ func interrupt(ctx context.Context, reg *registry.Registry, eng engine.Engine, c
 	if err != nil {
 		// The in-process route's failure is kept even when Escape then works.
 		jsonlog.Info("waker", "interrupt falls back to Escape", "engine", c.Engine, "chat", c.ChatID, "error", err.Error())
-		backend, terr := engine.TerminalFor(terminal.Ref(c.Terminal), proc.Process{PID: c.HostPID, Start: c.HostStart})
+		backend, terr := registry.TerminalFor(terminal.Ref(c.Terminal), proc.Process{PID: c.HostPID, Start: c.HostStart})
 		if terr == nil {
 			terr = backend.Keys(ctx, terminal.Ref(c.Terminal), []string{"Escape"}, false, 0)
 		}
@@ -288,7 +288,7 @@ func typeCommand(ctx context.Context, eng engine.Engine, c registry.Chat, comman
 		}
 	}
 	ref := terminal.Ref(c.Terminal)
-	backend, err := engine.TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	backend, err := registry.TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
 	if err != nil {
 		return fmt.Errorf("a command is typed into the chat's own terminal: %w", err)
 	}

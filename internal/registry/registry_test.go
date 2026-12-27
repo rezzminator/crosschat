@@ -3,6 +3,7 @@ package registry
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/proc"
+	"github.com/rezzminator/crosschat/internal/terminal"
 	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
@@ -353,6 +355,99 @@ func TestReapClosesChatsWhoseHostIsGone(t *testing.T) {
 		if err != nil || c.State+" "+c.EndReason != want {
 			t.Errorf("chat of %s after Reap = %q, %v; want %q", session, c.State+" "+c.EndReason, err, want)
 		}
+	}
+}
+
+// asked is a terminal backend that answers Alive alone.
+type asked struct {
+	terminal.Backend
+	alive bool
+	err   error
+}
+
+func (a asked) Alive(context.Context, terminal.Ref) (bool, error) { return a.alive, a.err }
+
+// A chat whose engine ended before it reported a session has no process to say so: its terminal does.
+func TestReapEndsAChatWhoseTerminalWentBeforeAnyProcessReported(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	self, err := proc.Start(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, asks, hung := TerminalFor, 0, 0
+	t.Cleanup(func() { TerminalFor = real })
+	TerminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
+		asks++
+		switch ref {
+		case "fake:standing":
+			return asked{alive: true}, nil
+		case "fake:gone":
+			return asked{}, nil
+		case "fake:silent":
+			return asked{err: errors.New("no answer")}, nil
+		case "hung:a:1", "hung:a:2":
+			hung++
+			return asked{err: errors.New("no answer")}, nil
+		}
+		return real(ref, owner)
+	}
+	dir := t.TempDir()
+	rows := []struct {
+		name, hosting, terminal string
+		hosted, reported        bool
+		want                    string
+	}{
+		{name: "tmux socket missing", terminal: "tmux:" + filepath.Join(dir, "cc-1") + ":%0", want: "ended lost"},
+		{name: "Herdr server gone", terminal: "herdr:" + filepath.Join(dir, "herdr.sock") + ":term_1", want: "ended lost"},
+		{name: "pane gone", terminal: "fake:gone", want: "ended lost"},
+		{name: "pane gone, session known, host replaced", terminal: "fake:gone", reported: true, want: "ended lost"},
+		{name: "starting, or held at a login or trust screen", terminal: "fake:standing", want: "idle "},
+		{name: "terminal that cannot be asked", terminal: "fake:silent", want: "idle "},
+		{name: "server that does not answer", terminal: "hung:a:1", want: "idle "},
+		{name: "its second chat, not asked again", terminal: "hung:a:2", want: "idle "},
+		{name: "terminal nothing drives", terminal: "odd:1", want: "idle "},
+		{name: "terminal not recorded yet", want: "idle "},
+		{name: "live process, terminal gone", terminal: "fake:gone", hosted: true, want: "idle "},
+		{name: "headless", hosting: HostingHeadless, terminal: "fake:gone", want: "idle "},
+	}
+	ids := make([]string, len(rows))
+	for i, row := range rows {
+		c, err := r.Mint(ctx, Chat{Engine: "claude", Hosting: row.hosting, Terminal: row.terminal})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids[i] = c.ChatID
+		if row.reported {
+			if _, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "s1", ChatID: c.ChatID}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if row.hosted {
+			if _, err := r.Set(ctx, c.ChatID, Patch{Host: &proc.Process{PID: os.Getpid(), Start: self}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// The wakers' reap, each second in every chat, asks no terminal.
+	if err := r.ReapHosts(ctx); err != nil || asks != 0 {
+		t.Fatalf("ReapHosts = %v after %d looks at a terminal; want none", err, asks)
+	}
+	if err := r.Reap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i, row := range rows {
+		c, err := r.Get(ctx, ids[i])
+		if err != nil || c.State+" "+c.EndReason != row.want || (c.EndedAt != 0) != (row.want == "ended lost") {
+			t.Errorf("%s: after Reap %q ended at %d, %v; want %q", row.name, c.State+" "+c.EndReason, c.EndedAt, err, row.want)
+		}
+	}
+	if hung != 1 {
+		t.Errorf("a server that does not answer was asked %d times in one Reap; want 1", hung)
+	}
+	// An engine that reports after all runs on as that chat.
+	if c, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "late", ChatID: ids[2]}); err != nil || c.ChatID != ids[2] || c.State != StateIdle {
+		t.Errorf("a late first session = chat %s %s, %v; want %s idle", c.ChatID, c.State, err, ids[2])
 	}
 }
 

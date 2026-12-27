@@ -242,7 +242,7 @@ func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
 // codexType types text into the chat's pane as one prompt, once its input is free: ErrInputHeld until then.
 func codexType(ctx context.Context, c registry.Chat, text string) error {
 	ref := terminal.Ref(c.Terminal)
-	backend, err := TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	backend, err := registry.TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
 	if err == nil {
 		err = TypeInput(ctx, Codex{}, backend, ref, text)
 	}

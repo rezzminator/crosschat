@@ -318,7 +318,17 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 			return err
 		}
 	}
-	if ref, err = b.Respawn(ctx, ref, prepare(tc, target, spec)); err != nil {
+	// The old process dies before the new one reports, and the old pane goes before its successor is recorded:
+	// neither is recorded meanwhile, or a reader would find one gone and end the chat.
+	none := ""
+	_, err = reg.Set(ctx, target.ChatID, registry.Patch{Terminal: &none, Host: &proc.Process{}})
+	if err == nil {
+		ref, err = b.Respawn(ctx, ref, prepare(tc, target, spec))
+	}
+	if err != nil {
+		_, restored := reg.Set(context.WithoutCancel(ctx), target.ChatID, registry.Patch{Terminal: &target.Terminal,
+			Host: &proc.Process{PID: target.HostPID, Start: target.HostStart}})
+		err = errors.Join(err, restored)
 		if newID != "" { // nothing was replaced: the chat runs on
 			old.Kind = registry.Start
 			// the caller's cancel may be what failed the respawn: the rollback still runs
@@ -327,11 +337,13 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 		}
 		return err
 	}
+	// The process restarted: the caller's cancel stops nothing from here on, what fails is reported, and the then
+	// messages are still queued.
+	ctx = context.WithoutCancel(ctx)
 	t := string(ref)
-	_, setErr := reg.Set(context.WithoutCancel(ctx), target.ChatID, registry.Patch{Terminal: &t, HostGone: c.HostPID})
-	// The process restarted: what fails from here on is reported, and the then messages are still queued.
+	_, setErr := reg.Set(ctx, target.ChatID, registry.Patch{Terminal: &t, HostGone: c.HostPID})
 	if newID != "" { // the old process is gone whatever the record of the new pane said
-		_, err := replaced(context.WithoutCancel(ctx), reg, c, newID, hide) // unmoved schedules are logged there
+		_, err := replaced(ctx, reg, c, newID, hide) // unmoved schedules are logged there
 		setErr = errors.Join(setErr, err)
 	}
 	var after int64

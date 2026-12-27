@@ -2,7 +2,7 @@
 // with a recorded start time (against pid reuse), its start time, and its
 // chain of ancestors.
 //
-//   - Alive, Start, Ancestors, Process: this file.
+//   - Alive, Start, Ancestors, Forked, Process: this file.
 //   - scan.go: List, every process of this user; Env, the environment one was started with.
 //   - signal.go: Signal, the checked signal door; WaitGone.
 //   - proc_darwin.go: the facts from sysctl (kern.proc.*, kern.procargs2); Dir, WrittenFiles, StartedAt.
@@ -10,7 +10,10 @@
 //   - proc_exe_darwin.go, proc_exe_linux.go: Executable, the path of the program a pid runs.
 package proc
 
-import "errors"
+import (
+	"errors"
+	"slices"
+)
 
 // Process is one process: its pid, start time and arguments.
 type Process struct {
@@ -64,6 +67,14 @@ func Ancestors(pid int) ([]Process, error) {
 		parent = up.ppid
 	}
 	return chain, nil
+}
+
+// Forked reports whether p still shows its parent's arguments: a fork that has not run its own program yet (a
+// shell's subshell, an engine about to run a tool), so no process of that program in its own right. A process
+// that cannot be read is not reported as one.
+func Forked(p Process) bool {
+	up, err := Ancestors(p.PID)
+	return err == nil && len(up) > 0 && slices.Equal(up[0].Args, p.Args)
 }
 
 type facts struct {

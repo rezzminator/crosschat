@@ -11,7 +11,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 - registry: the SQLite database of every chat, its session chain and its mailbox; an older schema migrates forward on open, a newer one is an error naming both numbers · `internal/registry/`
 - state: `${CROSSCHAT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/crosschat}`, holding `crosschat.db` · `internal/paths/`
 - recording door: `registry.Record`, the one writer of what an engine says of a chat; capture, adopt and the waker's refresh each map their input to one event and record it there; the columns crosschat itself owns (hosting, terminal, launch, space, a kill) go through `registry.Mint` and `registry.Set` · `internal/registry/`
-- reap: closes a running chat whose host is gone as `lost` and frees a stale claim; every reader runs it first · `internal/registry/`
+- reap: closes a running chat whose host is gone as `lost`, or whose terminal went before any process reported, and frees a stale claim; every reader runs it first, wakers only its process half · `internal/registry/`
 - host: the engine process a chat runs in, known by pid and start time; Codex's shared app server, which runs the hooks and MCP children of many chats, is no chat's host · `internal/proc/`
 - address: text resolving to exactly one chat — `self`, exact terminal ref of a running chat, `name#{hex}`, engine session id, chat-id prefix or name; ambiguous, unknown and unreadable registry are three distinct errors · `internal/address/`
 - link: another machine's crosschat, reached over `ssh` by the address `{link}:{chat}`; links are kept in `${XDG_CONFIG_HOME:-$HOME/.config}/crosschat/links.json` · `internal/link/`

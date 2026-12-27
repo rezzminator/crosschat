@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -231,10 +232,17 @@ func TestRunNamesTheProcessesWhoseChatCannotBeTold(t *testing.T) {
 	t.Cleanup(func() { in.Close(); _ = cmd.Wait() })
 	var out bytes.Buffer
 	code := Run(context.Background(), &out, io.Discard, false, "1.2.3", filepath.Join(t.TempDir(), "crosschat.db"), logSince)
-	want := "WARN unnamed-processes: 1 engine processes whose chat cannot be told: codex process " + strconv.Itoa(cmd.Process.Pid) +
-		": its session cannot be told yet: 0 threads began in " + dir + " since it started\n"
-	if code != 0 || !strings.Contains(out.String(), want) {
-		t.Fatalf("Run = %d\n%s\nwant 0 and the line %q", code, out.String(), want)
+	// The row lists every engine process on the machine, so only this test's own entry is told in advance.
+	want := "codex process " + strconv.Itoa(cmd.Process.Pid) + ": its session cannot be told yet: 0 threads began in " + dir + " since it started"
+	var listed []string
+	for _, line := range strings.Split(out.String(), "\n") {
+		if row, ok := strings.CutPrefix(line, "WARN unnamed-processes: "); ok {
+			_, entries, _ := strings.Cut(row, " engine processes whose chat cannot be told: ")
+			listed = strings.Split(entries, "; ")
+		}
+	}
+	if code != 0 || !slices.Contains(listed, want) {
+		t.Fatalf("Run = %d\n%s\nwant 0 and the unnamed-processes entry %q", code, out.String(), want)
 	}
 	// A scan that could not look never reads as none.
 	broken := unnamedProcesses(nil, errors.New("no table"))

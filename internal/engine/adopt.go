@@ -370,7 +370,7 @@ func alone(self int, dir string, candidate func([]string) bool, rival func(Runni
 		return err
 	}
 	for _, q := range procs {
-		if q.PID == self || !candidate(q.Args) {
+		if q.PID == self || !candidate(q.Args) || proc.Forked(q) {
 			continue
 		}
 		other := Running{Process: q}

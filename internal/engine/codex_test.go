@@ -251,8 +251,8 @@ func TestCodexWakeTypesTheFirstPrompt(t *testing.T) {
 	dir := t.TempDir()
 	fake := fakeCodex(t, dir)
 	executableOf = func(int) (string, error) { return fake, nil }
-	door := TerminalFor
-	t.Cleanup(func() { executableOf, TerminalFor = proc.Executable, door })
+	door := registry.TerminalFor
+	t.Cleanup(func() { executableOf, registry.TerminalFor = proc.Executable, door })
 	chat := registry.Chat{ChatID: "c1", SessionID: registry.PendingSession("c1"), Home: filepath.Join(dir, "home"), HostPID: 500, Terminal: "fake:1", State: registry.StateIdle}
 	for _, row := range []struct {
 		name   string
@@ -283,7 +283,7 @@ func TestCodexWakeTypesTheFirstPrompt(t *testing.T) {
 				t.Fatal(err)
 			}
 			pane := &promptScreen{inputScreen: inputScreen{screen: row.screen, draft: row.draft}}
-			TerminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
+			registry.TerminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
 				if ref != "fake:1" {
 					return terminal.For(ref, owner)
 				}

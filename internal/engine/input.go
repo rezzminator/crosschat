@@ -12,9 +12,6 @@ import (
 	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
-// TerminalFor is the terminal door every pane is reached through; tests replace it.
-var TerminalFor = terminal.For
-
 // Composer is an engine whose screen shows what its input holds: a draft, or
 // the suggestion it draws in an empty one. shown is false when the screen
 // shows no input (a dialog, a pager).

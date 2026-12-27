@@ -164,7 +164,7 @@ func TestAskOfACodexWhoseAdapterRunsTypesTheFirstPromptOnce(t *testing.T) {
 			heldGrace, adopt.Fresh = 20*time.Millisecond, 0
 			term := &fakeTerminal{screen: row.screen}
 			withFakes(t, term)
-			engine.TerminalFor = func(terminal.Ref, proc.Process) (terminal.Backend, error) { return term, nil }
+			registry.TerminalFor = func(terminal.Ref, proc.Process) (terminal.Backend, error) { return term, nil }
 			env := []string{"CODEX_HOME=" + t.TempDir(), "TMUX=/tmp/invented/default,1,0", "TMUX_PANE=%7"}
 			dock := ""
 			if row.created {

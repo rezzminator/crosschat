@@ -70,7 +70,7 @@ func scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err err
 	var errs error
 	for _, p := range procs {
 		name, a := adopterOf(p.Args)
-		if a == nil {
+		if a == nil || proc.Forked(p) {
 			continue
 		}
 		err := one(ctx, reg, name, a, p, state)

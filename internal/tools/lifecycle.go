@@ -127,13 +127,14 @@ func spawn(ctx context.Context, reg *registry.Registry, backend terminal.Backend
 	ref, err := backend.Spawn(ctx, cmd, c.DisplayName(), c.Space)
 	if err != nil {
 		if c.Pending() {
-			_, endErr := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "failed"})
+			// the caller's cancel may be what failed the spawn: the chat ends all the same
+			_, endErr := reg.Record(context.WithoutCancel(ctx), registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "failed"})
 			err = errors.Join(err, endErr)
 		}
 		return c, fmt.Errorf("start chat %s in %s: %w", c.ChatID, backend.Name(), err)
 	}
 	pane, t := registry.HostingPane, string(ref)
-	return reg.Set(ctx, c.ChatID, registry.Patch{Hosting: &pane, Terminal: &t, HostGone: c.HostPID})
+	return reg.Set(context.WithoutCancel(ctx), c.ChatID, registry.Patch{Hosting: &pane, Terminal: &t, HostGone: c.HostPID})
 }
 
 // begun is c once it runs: a chat an open launched counts as ended until its
@@ -225,7 +226,7 @@ func paneOf(c registry.Chat) (terminal.Backend, terminal.Ref, error) {
 	if ref == "" {
 		return nil, "", fmt.Errorf("chat %s runs in a terminal crosschat does not know: %w", c.ChatID, terminal.ErrNoTerminal)
 	}
-	b, err := engine.TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	b, err := registry.TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
 	if err != nil {
 		return nil, "", fmt.Errorf("chat %s: %w", c.ChatID, err)
 	}

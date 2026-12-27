@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -152,8 +151,8 @@ func (f *fakeTerminal) Alive(context.Context, terminal.Ref) (bool, error) {
 func withFakes(t *testing.T, f *fakeTerminal) *[]string {
 	t.Helper()
 	var workers []string
-	oldFor, oldPick, oldHere, oldStart := engine.TerminalFor, terminalPick, terminalHere, startWorker
-	engine.TerminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
+	oldFor, oldPick, oldHere, oldStart := registry.TerminalFor, terminalPick, terminalHere, startWorker
+	registry.TerminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
 		if f == nil || !strings.HasPrefix(string(ref), "fake:") {
 			return nil, fmt.Errorf("%w: %q", terminal.ErrNoTerminal, string(ref))
 		}
@@ -174,7 +173,7 @@ func withFakes(t *testing.T, f *fakeTerminal) *[]string {
 		return nil
 	}
 	t.Cleanup(func() {
-		engine.TerminalFor, terminalPick, terminalHere, startWorker = oldFor, oldPick, oldHere, oldStart
+		registry.TerminalFor, terminalPick, terminalHere, startWorker = oldFor, oldPick, oldHere, oldStart
 	})
 	return &workers
 }
@@ -902,6 +901,155 @@ func TestAVerbBehindAnOpenThatDiedSaysSo(t *testing.T) {
 	term.dead = true
 	if _, err := run(t, reg, nil, "end", `{"chat":"q2"}`); !errors.Is(err, ErrNotRunning) {
 		t.Errorf("end = %v; want ErrNotRunning", err)
+	}
+}
+
+// A chat whose terminal went before its engine began a session is ended by the next look at it, and end and kill
+// say so; one whose terminal stands, or cannot be asked, is still a running chat to them.
+func TestAChatThatDiedBeforeItsSessionIsEnded(t *testing.T) {
+	const pending = `kill pending: "w1" (%s) stops when its turn ends; unkill cancels it`
+	for _, row := range []struct {
+		name, tool   string
+		dead         bool
+		unsure       error
+		text, reason string // reason "" for a chat still running
+		killed       bool
+	}{
+		{name: "ls", tool: "ls", dead: true, text: "no chats", reason: "lost"},
+		{name: "end", tool: "end", dead: true, text: `ended "w1" (%s): its terminal went before it began a session`, reason: "lost"},
+		{name: "kill", tool: "kill", dead: true, text: `"w1" (%s) had ended; ls lists it no more, unkill brings it back`, reason: "lost", killed: true},
+		{name: "end of a chat held at a screen", tool: "end", text: `ended "w1" (%s)`, reason: "ended"},
+		{name: "kill of a chat held at a screen", tool: "kill", text: pending},
+		{name: "kill behind a terminal that does not answer", tool: "kill", dead: true, unsure: errors.New("no answer"), text: pending},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			reg, err := registry.Open(context.Background(), filepath.Join(t.TempDir(), "crosschat.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reg.Close()
+			term := &fakeTerminal{}
+			withFakes(t, term)
+			if _, err := run(t, reg, nil, "new", `{"name":"w1","directory":"/work/q","bin":"/opt/claude"}`); err != nil {
+				t.Fatal(err)
+			}
+			id := byName(t, reg, "w1").ChatID
+			term.dead, term.unsure = row.dead, row.unsure
+			args := `{"chat":"w1"}`
+			if row.tool == "ls" {
+				args = `{}`
+			}
+			res, err := run(t, reg, nil, row.tool, args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expect(t, "text", res.Text, strings.ReplaceAll(row.text, "%s", id))
+			c, err := reg.Get(context.Background(), id)
+			if err != nil || c.EndReason != row.reason || c.Running() != (row.reason == "") || (c.KilledAt != 0) != row.killed {
+				t.Errorf("chat = %s %q killed at %d, %v; want reason %q, killed %v", c.State, c.EndReason, c.KilledAt, err, row.reason, row.killed)
+			}
+		})
+	}
+}
+
+// A pane being replaced is gone for a moment, and so is its process: the chat, waiting at its first screen or
+// known by its process, is not ended by a look right then.
+func TestReloadKeepsTheChatAReaderLooksAtMidway(t *testing.T) {
+	gone := proc.Process{PID: 1 << 30, Start: "1"} // no process holds it
+	for _, row := range []struct {
+		name     string
+		hosted   bool
+		fails    error
+		terminal string
+		host     int
+	}{
+		{name: "replaced", terminal: "fake:1r"},
+		{name: "not replaced", fails: errors.New("no room"), terminal: "fake:1"},
+		{name: "process known, replaced", hosted: true, terminal: "fake:1r"},
+		{name: "process known, not replaced", hosted: true, fails: errors.New("no room"), terminal: "fake:1", host: gone.PID},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			reg, _ := fleet(t)
+			ctx := context.Background()
+			term := &fakeTerminal{}
+			withFakes(t, term)
+			if _, err := run(t, reg, nil, "new", `{"name":"w1","directory":"/work/q","bin":"/opt/claude"}`); err != nil {
+				t.Fatal(err)
+			}
+			if row.hosted {
+				if _, err := reg.Set(ctx, byName(t, reg, "w1").ChatID, registry.Patch{Host: &gone}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			looked := false
+			term.respawn = func() error {
+				looked, term.dead = true, true
+				err := reg.Reap(ctx)
+				term.dead = false
+				return errors.Join(err, row.fails)
+			}
+			if err := WorkReload(ctx, reg, byName(t, reg, "w1").ChatID, true, "", false, nil); !errors.Is(err, row.fails) {
+				t.Fatal(err)
+			}
+			if c := byName(t, reg, "w1"); !looked || c.State != "idle" || c.Terminal != row.terminal || c.HostPID != row.host {
+				t.Errorf("w1 after the reload = %s in %q on %d, looked %v; want idle in %q on %d",
+					c.State, c.Terminal, c.HostPID, looked, row.terminal, row.host)
+			}
+		})
+	}
+}
+
+// A caller that gives up once the pane is replaced loses no then message.
+func TestReloadCancelledAfterTheRespawnKeepsEveryThen(t *testing.T) {
+	reg, _ := fleet(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	term := &fakeTerminal{}
+	withFakes(t, term)
+	if _, err := run(t, reg, nil, "new", `{"name":"w1","directory":"/work/q","bin":"/opt/claude"}`); err != nil {
+		t.Fatal(err)
+	}
+	id := byName(t, reg, "w1").ChatID
+	term.respawn = func() error {
+		cancel()
+		return nil
+	}
+	if err := WorkReload(ctx, reg, id, true, "", false, []string{"one", "two", "three"}); err != nil {
+		t.Fatal(err)
+	}
+	var bodies []string
+	for n := int64(1); ; n++ {
+		m, err := reg.Message(context.Background(), n)
+		if err != nil {
+			break
+		}
+		bodies = append(bodies, m.Body)
+	}
+	expect(t, "mail", strings.Join(bodies, ","), "one,two,three")
+}
+
+// cancelling is a terminal whose spawn is cut short by the caller.
+type cancelling struct {
+	*fakeTerminal
+	cancel context.CancelFunc
+}
+
+func (c cancelling) Spawn(ctx context.Context, _ terminal.Command, _, _ string) (terminal.Ref, error) {
+	c.cancel()
+	return "", ctx.Err()
+}
+
+func TestAStartItsCallerCancelsLeavesNoRunningChat(t *testing.T) {
+	reg, _ := fleet(t)
+	withFakes(t, &fakeTerminal{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	terminalPick = func(string) (terminal.Backend, error) { return cancelling{&fakeTerminal{}, cancel}, nil }
+	if _, err := Run(ctx, reg, nil, "new", json.RawMessage(`{"name":"w1","directory":"/work/q","bin":"/opt/claude"}`)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("new = %v; want the cancel", err)
+	}
+	if c := byName(t, reg, "w1"); c.State != "ended" || c.EndReason != "failed" {
+		t.Errorf("w1 = %s %q; want ended failed", c.State, c.EndReason)
 	}
 }
 

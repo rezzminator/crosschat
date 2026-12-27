@@ -88,7 +88,7 @@ func (Codex) FirstPrompt(ctx context.Context, c registry.Chat, text string) erro
 		return &FirstPromptHeld{}
 	}
 	ref := terminal.Ref(c.Terminal)
-	backend, err := TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
+	backend, err := registry.TerminalFor(ref, proc.Process{PID: c.HostPID, Start: c.HostStart})
 	if err != nil {
 		return &FirstPromptHeld{Why: err.Error()}
 	}

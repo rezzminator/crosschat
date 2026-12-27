@@ -53,7 +53,10 @@ func (r *Registry) Ask(ctx context.Context, chatID, kind, arg string) error {
 			return fmt.Errorf("op %s for chat %s: %w", kind, chatID, err)
 		}
 	}
-	res, err := r.db.ExecContext(ctx, "INSERT INTO op(chat_id, kind, arg, created_at) VALUES (?, ?, ?, ?)", chatID, kind, arg, clock().UnixMilli())
+	// The op's own statements run past the caller's cancel: one cut short would leave the op unwithdrawn, for a
+	// later waker to perform. The wait below sees the cancel.
+	quiet := context.WithoutCancel(ctx)
+	res, err := r.db.ExecContext(quiet, "INSERT INTO op(chat_id, kind, arg, created_at) VALUES (?, ?, ?, ?)", chatID, kind, arg, clock().UnixMilli())
 	if err != nil {
 		return fmt.Errorf("op %s for chat %s: %w", kind, chatID, err)
 	}
@@ -66,7 +69,7 @@ func (r *Registry) Ask(ctx context.Context, chatID, kind, arg string) error {
 		var done int64
 		var claimed int64
 		var opErr string
-		if err := r.db.QueryRowContext(ctx, "SELECT done_at, claimed_at, error FROM op WHERE op_id = ?", id).Scan(&done, &claimed, &opErr); err != nil {
+		if err := r.db.QueryRowContext(quiet, "SELECT done_at, claimed_at, error FROM op WHERE op_id = ?", id).Scan(&done, &claimed, &opErr); err != nil {
 			return fmt.Errorf("op %s for chat %s: %w", kind, chatID, err)
 		}
 		if done > 0 {
@@ -77,7 +80,7 @@ func (r *Registry) Ask(ctx context.Context, chatID, kind, arg string) error {
 		}
 		if claimed > 0 && pid > 0 && !proc.Alive(pid, start) {
 			// done_at = 0: an answer the waker stored meanwhile stands
-			if _, err := r.db.ExecContext(ctx, "UPDATE op SET done_at = ? WHERE op_id = ? AND done_at = 0", clock().UnixMilli(), id); err != nil {
+			if _, err := r.db.ExecContext(quiet, "UPDATE op SET done_at = ? WHERE op_id = ? AND done_at = 0", clock().UnixMilli(), id); err != nil {
 				return fmt.Errorf("op %s for chat %s: %w", kind, chatID, err)
 			}
 			continue

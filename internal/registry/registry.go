@@ -5,7 +5,7 @@
 //   - schema.go: the schema (version 3) and its migrations.
 //   - chat.go: Chat, its columns and DisplayName.
 //   - record.go: Event, Kind and Record, the one door every chat write goes through.
-//   - reap.go: Reap, closing chats whose host process is gone, freeing dead headless runners, releasing expired claims.
+//   - reap.go: Reap, closing chats whose host process, or terminal when no process is known, is gone, freeing dead headless runners, releasing expired claims.
 //   - lookup.go: reads by chat id, session id, name, host and state.
 //   - mailbox.go: Message, Mail, Post, Send, Claim, Delivered, Release, Unclaimed and the Message reader.
 //   - control.go: Mint, Set, ClaimKill, ClaimRunner, ReleaseRunner, Runnable: crosschat's own columns.

@@ -428,7 +428,7 @@ func (inputEngine) Input(screen string) (string, bool) { return screen, true }
 
 func TestDeliverTypesACommandIntoTheChatsOwnInput(t *testing.T) {
 	ctx := context.Background()
-	defer func(f func(terminal.Ref, proc.Process) (terminal.Backend, error)) { engine.TerminalFor = f }(engine.TerminalFor)
+	defer func(f func(terminal.Ref, proc.Process) (terminal.Backend, error)) { registry.TerminalFor = f }(registry.TerminalFor)
 	host := self(t)
 	for _, row := range []struct {
 		name, terminal, screen string
@@ -454,7 +454,7 @@ func TestDeliverTypesACommandIntoTheChatsOwnInput(t *testing.T) {
 				t.Fatal(err)
 			}
 			var typed []string
-			engine.TerminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
+			registry.TerminalFor = func(ref terminal.Ref, owner proc.Process) (terminal.Backend, error) {
 				if ref == "" || owner.PID != host.PID || owner.Start != host.Start {
 					return terminal.For(ref, owner)
 				}

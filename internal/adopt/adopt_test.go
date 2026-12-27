@@ -42,8 +42,17 @@ func engineProcess(t *testing.T, env []string, argv ...string) proc.Process {
 // shellProcess is engineProcess run by the shell at path.
 func shellProcess(t *testing.T, path string, env []string, argv ...string) proc.Process {
 	t.Helper()
+	return scriptProcess(t, path, "sleep 600 & read x; kill $!", env, argv...)
+}
+
+// forkedScript keeps a child that runs no program of its own, so it shows its parent's arguments.
+const forkedScript = "exec 3<&0; (read y <&3) & read x"
+
+// scriptProcess is shellProcess running script.
+func scriptProcess(t *testing.T, path, script string, env []string, argv ...string) proc.Process {
+	t.Helper()
 	// `sh -c` ignores the words after its script but $0
-	cmd := &exec.Cmd{Path: path, Args: append([]string{argv[0], "-c", "sleep 600 & read x; kill $!"}, argv[1:]...), Env: append(os.Environ(), env...), Dir: t.TempDir()}
+	cmd := &exec.Cmd{Path: path, Args: append([]string{argv[0], "-c", script}, argv[1:]...), Env: append(os.Environ(), env...), Dir: t.TempDir()}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -57,17 +66,24 @@ func shellProcess(t *testing.T, path string, env []string, argv ...string) proc.
 		t.Fatal(err)
 	}
 	p := proc.Process{PID: cmd.Process.Pid, Start: start}
-	// the kernel shows a program's arguments only just after exec returns
+	// the kernel shows a program's arguments only just after exec returns, and its
+	// environment only after those: a scan reads both
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
 		all, err := proc.List()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if slices.ContainsFunc(all, func(o proc.Process) bool { return o.PID == p.PID && len(o.Args) > 0 }) {
-			return p
+			shown, err := proc.Env(p.PID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(shown) > 0 {
+				return p
+			}
 		}
 	}
-	t.Fatalf("process %d never showed its arguments", p.PID)
+	t.Fatalf("process %d never showed its arguments and environment", p.PID)
 	return p
 }
 
@@ -270,6 +286,7 @@ func TestScanTiesACodexWithNoPromptYetToItsProcess(t *testing.T) {
 		created bool   // crosschat started it
 		hosted  bool   // and knows its process, not its pane, as new --here leaves it
 		loaded  bool   // its adapter runs
+		forked  bool   // one of its forks has yet to run its own program
 		doubt   string // why no chat is told, "" for one
 	}{
 		{name: "created", created: true},
@@ -278,6 +295,7 @@ func TestScanTiesACodexWithNoPromptYetToItsProcess(t *testing.T) {
 		{name: "created in this terminal, adapter loaded", created: true, hosted: true, loaded: true},
 		{name: "typed by hand"},
 		{name: "typed by hand, adapter loaded", loaded: true},
+		{name: "about to run a tool", forked: true},
 		{name: "a picker", args: []string{"resume"}, doubt: "it shows no chat of its own yet"},
 		{name: "started with a prompt", args: []string{"draw a pier"}, doubt: "it shows no chat of its own yet"},
 	} {
@@ -292,7 +310,14 @@ func TestScanTiesACodexWithNoPromptYetToItsProcess(t *testing.T) {
 				}
 				env = append(env, "CROSSCHAT_CHAT="+minted.ChatID)
 			}
-			p := engineProcess(t, env, append([]string{"codex", "--no-daemon"}, row.args...)...)
+			argv := append([]string{"codex", "--no-daemon"}, row.args...)
+			var p proc.Process
+			if row.forked {
+				p = scriptProcess(t, "/bin/sh", forkedScript, env, argv...)
+				childOf(t, p)
+			} else {
+				p = engineProcess(t, env, argv...)
+			}
 			if row.hosted {
 				if _, err := reg.Set(ctx, minted.ChatID, registry.Patch{Host: &p}); err != nil {
 					t.Fatal(err)

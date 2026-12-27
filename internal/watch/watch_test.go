@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/testjail"
 )
@@ -178,7 +179,11 @@ func TestWatchTargets(t *testing.T) {
 	if err1 != nil || len(g1) != 1 {
 		t.Fatalf("g-1 = %v, %v", g1, err1)
 	}
-	if _, err := reg.Set(context.Background(), g1[0].ChatID, registry.Patch{Terminal: &ref}); err != nil {
+	host := proc.Process{PID: os.Getpid()}
+	if host.Start, err1 = proc.Start(host.PID); err1 != nil {
+		t.Fatal(err1)
+	}
+	if _, err := reg.Set(context.Background(), g1[0].ChatID, registry.Patch{Terminal: &ref, Host: &host}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Run(context.Background(), reg, &lines{}, &lines{}, []string{"ghost"}, Options{Poll: time.Millisecond}); !errors.As(err, new(*address.ErrNotFound)) {

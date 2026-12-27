@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/testjail"
 )
@@ -123,8 +124,12 @@ func TestResolveAndOfRoundTrip(t *testing.T) {
 	// A terminal names the running chat it shows; self and me the calling one,
 	// even beside a chat of that name, whose own address stays usable.
 	pane := "tmux:/run/tmux.sock:%4"
+	host := proc.Process{PID: os.Getpid()}
+	if host.Start, err = proc.Start(host.PID); err != nil {
+		t.Fatal(err)
+	}
 	for _, session := range []string{"solo-1", "gone"} {
-		if _, err := reg.Set(ctx, chats[session].ChatID, registry.Patch{Terminal: &pane}); err != nil {
+		if _, err := reg.Set(ctx, chats[session].ChatID, registry.Patch{Terminal: &pane, Host: &host}); err != nil {
 			t.Fatal(err)
 		}
 	}

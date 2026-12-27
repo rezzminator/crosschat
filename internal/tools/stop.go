@@ -138,6 +138,9 @@ func end(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args jso
 	if c, err = begun(ctx, reg, c); err != nil {
 		return Result{}, err
 	}
+	if !c.Running() && c.Pending() && c.EndReason == "lost" { // finding it, just now or at an earlier look, ended it
+		return stopResult(ctx, reg, c, "stopped", "ended %q (%s): its terminal went before it began a session")
+	}
 	if !c.Running() {
 		return Result{}, fmt.Errorf("end: chat %s: %w", c.ChatID, ErrNotRunning)
 	}
@@ -235,7 +238,7 @@ func stopChat(ctx context.Context, reg *registry.Registry, c registry.Chat, reas
 
 // closePane closes the pane a stopped chat ran in, when it outlived the process.
 func closePane(ctx context.Context, ref terminal.Ref) error {
-	b, err := engine.TerminalFor(ref, proc.Process{})
+	b, err := registry.TerminalFor(ref, proc.Process{})
 	if err != nil {
 		return err
 	}
