@@ -1,5 +1,5 @@
 {
-  "name": "professor",
+  "name": "crosschat",
   "description": "Records every chat of Claude Code, Codex and OpenCode and lets chats message each other across engines.",
   "owner": {
     "name": "rezzminator",

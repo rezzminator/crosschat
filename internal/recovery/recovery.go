@@ -23,6 +23,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+
+	"github.com/rezzminator/crosschat/internal/paths"
 )
 
 var threadID = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
@@ -70,7 +72,7 @@ func Run(ctx context.Context, home, target string) (Result, error) {
 		"brief.md":             brief(out, thread, rollout, turns, carried),
 	}
 	for name, text := range files {
-		if err := writeFile(filepath.Join(out, name), text); err != nil {
+		if err := paths.WriteFile(filepath.Join(out, name), []byte(text), 0o600); err != nil {
 			return Result{}, err
 		}
 	}
@@ -232,28 +234,4 @@ func brief(out, thread, rollout string, turns, carried []turn) string {
 		fmt.Fprintf(&b, "### %s · %s\n\n%s\n\n", t.role, t.stamp, t.body)
 	}
 	return b.String()
-}
-
-// writeFile replaces path whole: written beside it, then renamed over it.
-func writeFile(path, text string) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".recover-*")
-	if err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.WriteString(text); err != nil {
-		tmp.Close()
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		tmp.Close()
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	return nil
 }

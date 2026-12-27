@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 
+	"github.com/rezzminator/crosschat/internal/autoupdate"
 	"github.com/rezzminator/crosschat/internal/envelope"
 	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/proc"
@@ -71,6 +72,9 @@ func Hook(ctx context.Context, reg *registry.Registry, engine string, stdin io.R
 	in, err := mapper(input, ancestors)
 	if err != nil {
 		return fmt.Errorf("hook %s: %w", engine, err)
+	}
+	if engine == "claude" && in.Event.Kind == registry.Start {
+		autoupdate.AutoUpdate(os.Getenv)
 	}
 	if !in.Record {
 		return nil

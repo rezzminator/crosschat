@@ -1,4 +1,4 @@
-// crosschat's Claude Code function-hook module, loaded only with CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1.
+// crosschat's Claude Code function-hook module, which Claude Code 2.1.287 or later loads at a chat's start.
 // It performs the ops crosschat's own MCP child sends this session in band (interrupt, rename, retune, stop),
 // each through Claude Code's own nouns, and answers each in the file the op names. Every other delivery passes
 // on untouched, so with no op pending it changes nothing but the one marker file it writes at session start.

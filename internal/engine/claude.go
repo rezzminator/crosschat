@@ -472,7 +472,7 @@ func (Claude) Perform(ctx context.Context, c registry.Chat, kind, arg string) er
 		socket = os.Getenv("CLAUDE_CODE_MESSAGING_SOCKET")
 	}
 	if !claudeModuleLoaded(state, socket, c.HostStart) {
-		return &ErrNoRoute{Engine: "claude", What: "perform " + kind, Why: "the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"}
+		return &ErrNoRoute{Engine: "claude", What: "perform " + kind, Why: claudeModuleOff}
 	}
 	dir := filepath.Join(state, "claude-module")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -530,6 +530,9 @@ func claudeModuleOn(c registry.Chat) bool {
 	return err == nil && claudeModuleLoaded(state, c.Wake, c.HostStart)
 }
 
+// claudeModuleOff is why an op has no route in a chat without the plugin's module.
+const claudeModuleOff = "the function-hook module is not loaded in this chat (Claude Code 2.1.287 or later loads it at a chat's start)"
+
 // claudeAsk runs an op in a running pane chat's own process; any failure
 // (no module, no waker, the op refused) is no route, so the caller falls
 // back.
@@ -538,7 +541,7 @@ func claudeAsk(ctx context.Context, c registry.Chat, kind, arg string) error {
 		return &ErrNoRoute{Engine: "claude", What: kind + " chat " + c.ChatID, Why: "it has no running screen"}
 	}
 	if !claudeModuleOn(c) {
-		return &ErrNoRoute{Engine: "claude", What: kind + " chat " + c.ChatID, Why: "the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"}
+		return &ErrNoRoute{Engine: "claude", What: kind + " chat " + c.ChatID, Why: claudeModuleOff}
 	}
 	if err := ask(ctx, c.ChatID, kind, arg); err != nil {
 		return &ErrNoRoute{Engine: "claude", What: kind + " chat " + c.ChatID, Why: err.Error()}

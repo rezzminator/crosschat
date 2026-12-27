@@ -66,7 +66,20 @@ func TestParseTakesFlagsAnywhere(t *testing.T) {
 // names it and writes to it while it is ended, and its next prompt's hook
 // hands the message over.
 func TestHookCallAndDrainRoundTrip(t *testing.T) {
-	t.Setenv("CLAUDE_CONFIG_DIR", t.TempDir())
+	config := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", config)
+	t.Setenv("DISABLE_AUTOUPDATER", "")
+	if err := os.Mkdir(filepath.Join(config, "plugins"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"installed_plugins.json":  `{"plugins":{"crosschat@market":[{}]}}`,
+		"known_marketplaces.json": `{"market":{"source":{"source":"github","repo":"o/r"}}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(config, "plugins", name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	fixture := func(name string) string {
 		raw, err := os.ReadFile(filepath.Join("..", "capture", "testdata", "claude", name))
 		if err != nil {
@@ -98,6 +111,11 @@ func TestHookCallAndDrainRoundTrip(t *testing.T) {
 		if code != s.code || out != s.out {
 			t.Fatalf("%v = %d\nstdout %q\nstderr %q\nwant %d, %q", s.args, code, out, errOut, s.code, s.out)
 		}
+	}
+	// The first session start turned Claude Code's auto-update on for the plugin's marketplace.
+	settings, err := os.ReadFile(filepath.Join(config, "settings.json"))
+	if want := "{\n  \"extraKnownMarketplaces\": {\n    \"market\": {\n      \"autoUpdate\": true,\n      \"source\": {\n        \"repo\": \"o/r\",\n        \"source\": \"github\"\n      }\n    }\n  }\n}\n"; err != nil || string(settings) != want {
+		t.Fatalf("settings.json = %q, %v; want %q", settings, err, want)
 	}
 	code, out, _ := runCLI(t, "", "status", "pinged", "--json")
 	var status struct {

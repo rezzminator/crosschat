@@ -342,9 +342,9 @@ func TestClaudePerformSendsAnOpFrameAndReadsTheModulesAnswer(t *testing.T) {
 		answer                  *string
 		frame, err              string
 	}{
-		{"module not loaded", "none", "rename", "x", nil, "", "claude cannot perform rename: the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"},
-		{"marker of an earlier process", "stale", "rename", "x", nil, "", "claude cannot perform rename: the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"},
-		{"marker naming another socket", "foreign", "rename", "x", nil, "", "claude cannot perform rename: the function-hook module is not loaded in this chat (CLAUDE_CODE_ENABLE_FUNCTION_HOOKS=1 loads it)"},
+		{"module not loaded", "none", "rename", "x", nil, "", "claude cannot perform rename: the function-hook module is not loaded in this chat (Claude Code 2.1.287 or later loads it at a chat's start)"},
+		{"marker of an earlier process", "stale", "rename", "x", nil, "", "claude cannot perform rename: the function-hook module is not loaded in this chat (Claude Code 2.1.287 or later loads it at a chat's start)"},
+		{"marker naming another socket", "foreign", "rename", "x", nil, "", "claude cannot perform rename: the function-hook module is not loaded in this chat (Claude Code 2.1.287 or later loads it at a chat's start)"},
 		{"op the module lacks", "fresh", "select", "", nil, "", "claude cannot perform select: no in-process route"},
 		{"done", "fresh", "rename", "new name", str(`{"error":""}`), `crosschat-op {"kind":"rename","arg":"new name","ack":"{ack}"}`, ""},
 		{"refused", "fresh", "retune", `{"model":"nope"}`, str(`{"error":"model nope unknown"}`), `crosschat-op {"kind":"retune","arg":"{\"model\":\"nope\"}","ack":"{ack}"}`, "claude op retune of chat c1: model nope unknown"},

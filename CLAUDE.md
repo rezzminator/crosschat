@@ -17,6 +17,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 - link: another machine's crosschat, reached over `ssh` by the address `{link}:{chat}`; links are kept in `${XDG_CONFIG_HOME:-$HOME/.config}/crosschat/links.json` · `internal/link/`
 - engine: the `Engine` interface, one file per engine (`claude`, `codex`, `opencode`), looked up only through `engine.For`; what only some engines can do is an optional interface beside it · `internal/engine/`, `internal/engine/capability.go`
 - capture: hook stdin, and the OpenCode plugin's lines to `watch`, mapped to recording-door events · `internal/capture/`
+- autoupdate: turns on Claude Code's marketplace auto-update, once per config directory, at a Claude chat's start · `internal/autoupdate/`
 - adopt: the scan that records chats no hook reported, from this user's engine processes and the engines' own stores, by reading only · `internal/adopt/`, `internal/engine/adopt.go`
 - join: crosschat loaded into a chat open before it was installed; Claude Code in place, Codex and OpenCode by a restart only a person orders · `internal/tools/join.go`
 - claim: the atomic mark that hands one delivery path a message, so no two paths deliver it · `internal/registry/`

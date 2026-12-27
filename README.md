@@ -11,11 +11,9 @@
 
 </div>
 
-> **Status: not yet released.** Version 0.1.0 is in development. No release, tag or published binary exists, so the install commands below do not work yet.
-
 crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer or window manager is needed, and no message is typed into a window; only three things are, into the chat's tmux or Herdr pane, each once its input is empty: an engine's own command (a message such as `/compact`), a message to a Codex chat whose last turn was interrupted, and one to a Codex chat that has had no prompt yet, which starts its first turn.
 
-There is no daemon, no listening port and no network use. Every crosschat process is a child of an engine process and exits with it.
+There is no daemon and no listening port; the network is used only to download the binary once and, between linked machines, over your own ssh. Every crosschat process is a child of an engine process and exits with it.
 
 ## Tools
 
@@ -58,31 +56,38 @@ A chat that was open before crosschat was installed is listed at once, with its 
 
 ## Install
 
-Each engine installs it through its own plugin system. The commands below work once a release exists.
+```sh
+claude plugin install crosschat --marketplace rezzminator/professor
+```
 
-- **Claude Code:**
+Or inside Claude Code: `/plugin install crosschat --marketplace rezzminator/professor`. Then start a new chat, or type `/reload-plugins`. It keeps itself up to date.
 
-  ```sh
-  claude plugin marketplace add rezzminator/crosschat
-  claude plugin install crosschat@professor
-  ```
+- Needs Claude Code 2.1.292 or later, macOS or Linux on amd64 or arm64, and `curl`.
+- Update by hand: `claude plugin update crosschat@professor`. Remove: `claude plugin uninstall crosschat@professor`.
+- Sends nothing.
 
-- **Codex:**
+crosschat is listed in Professor's marketplace from the first Professor release after 0.104.0; before it, the command answers that the plugin is not found.
 
-  ```sh
-  codex plugin marketplace add rezzminator/crosschat
-  codex plugin add crosschat@professor
-  ```
+### Codex and OpenCode
 
-  Codex asks you to review and trust the plugin's hooks once.
+Codex:
 
-- **OpenCode:** clone the repository, then install the plugin directory:
+```sh
+codex plugin marketplace add rezzminator/professor
+codex plugin add crosschat@professor
+```
 
-  ```sh
-  git clone https://github.com/rezzminator/crosschat
-  cd crosschat
-  opencode plugin --global "file://$PWD/plugins/crosschat"
-  ```
+`marketplace 'professor' is already added from a different source`: run `codex plugin marketplace remove professor`, then the two commands again; your installed plugins stay.
+
+Codex asks you to review and trust the plugin's hooks once.
+
+OpenCode: clone the repository, then install the plugin directory:
+
+```sh
+git clone https://github.com/rezzminator/crosschat
+cd crosschat
+opencode plugin --global "file://$PWD/plugins/crosschat"
+```
 
 The plugin's launcher downloads the `crosschat` binary for your platform on first use and checks it against the checksums shipped with the plugin. The binary lives in `${CROSSCHAT_HOME:-~/.local/share/crosschat}/bin/{version}/`.
 
@@ -93,6 +98,17 @@ plugins/crosschat/libexec/doctor
 ```
 
 `doctor` runs `crosschat doctor`: one line per check, covering the record, each engine's hooks and tools, and the binary. A hook Codex has not yet trusted shows as never seen.
+
+## For agents
+
+- Install: `claude plugin install crosschat --marketplace rezzminator/professor`. It ends with `✔ Successfully installed plugin: crosschat@professor (scope: user)`. Every option is optional.
+- Version: `claude --version` must print 2.1.292 or later; `claude update` fixes an older one.
+- Runs: the `crosschat` binary on hook events and as an MCP server, each a child of the chat. The first run downloads it from the GitHub release and checks it against the plugin's checksums. Renaming, retuning and interrupting a running chat in place needs Claude Code 2.1.287 or later.
+- Writes: `~/.local/share/crosschat/` (the binary) and `~/.local/state/crosschat/` (the record of your chats with each last prompt and answer, logs). Once, in `~/.claude/settings.json`, it turns on Claude Code's auto-update for the marketplace it came from (with `FORCE_AUTOUPDATE_PLUGINS=1` when Claude Code's own updater is off; switch it off in `/plugin` → Marketplaces).
+- Sends: nothing; the messages between chats stay on the machine, or go over your own ssh to a machine you linked.
+- Check: `claude plugin list` shows `crosschat@professor` with `Status: ✔ enabled`; `~/.local/share/crosschat/bin/crosschat ls` lists the chat.
+- Remove: `claude plugin uninstall crosschat@professor`. Those two folders, your chat record included, stay until you delete them.
+- `Cannot add marketplace "professor"` or `Marketplace "professor" is already added from a different source`: another repository was added under that name. `claude plugin marketplace remove professor` removes it, its plugins and their saved options; then run the install command again for each plugin.
 
 ## Development
 

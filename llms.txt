@@ -1,0 +1,7 @@
+# crosschat
+
+> A plugin for Claude Code, Codex and OpenCode: one local record of every chat on the machine, and messages between them.
+
+- [For agents](README.md#for-agents): the install command, the oldest Claude Code it runs on, what it runs, writes and sends, how to check it loaded, how to remove it
+- [README](README.md): everything it does, and every option
+- [Changelog](CHANGELOG.md)
