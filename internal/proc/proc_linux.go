@@ -15,34 +15,57 @@ import (
 // its open and its read.
 var readStat = os.ReadFile
 
-// read takes ppid (field 4) and starttime (field 22) from /proc/{pid}/stat;
-// the command name (field 2) may hold spaces and parentheses, so fields are
-// counted after its last ')'.
+// statReads bounds how often read looks again at a pid caught changing hands.
+const statReads = 100
+
+// read takes ppid (field 4), the thread count (field 20) and starttime (field
+// 22) from /proc/{pid}/stat. A process with several threads shows state Z while
+// it runs its next program (execve) and once its first thread has ended: it is
+// gone only when no other thread is left. A thread count of 0 is a task the
+// kernel has just let go of: the pid is with its successor, or with nobody, at
+// the next read.
 func read(pid int) (facts, error) {
+	for range statReads {
+		fields, err := statFields(pid)
+		if err != nil {
+			return facts{}, err
+		}
+		threads := fields[17]
+		if threads == "0" {
+			continue
+		}
+		if (fields[0] == "Z" || fields[0] == "X") && threads == "1" {
+			return facts{}, ErrNoProcess
+		}
+		ppid, err := strconv.Atoi(fields[1])
+		if err != nil {
+			return facts{}, fmt.Errorf("read process %d: ppid %q: %w", pid, fields[1], err)
+		}
+		return facts{ppid: ppid, start: fields[19]}, nil
+	}
+	return facts{}, fmt.Errorf("read process %d: stat shows no thread in %d reads", pid, statReads)
+}
+
+// statFields is /proc/{pid}/stat from field 3 (state) on, so field n is
+// fields[n-3], through field 22 at least; the command name (field 2) may hold spaces and
+// parentheses, so fields are counted after its last ')'.
+func statFields(pid int) ([]string, error) {
 	raw, err := readStat(fmt.Sprintf("/proc/%d/stat", pid))
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) { // ESRCH: it ended after the open
-		return facts{}, ErrNoProcess
+		return nil, ErrNoProcess
 	}
 	if err != nil {
-		return facts{}, fmt.Errorf("read process %d: %w", pid, err)
+		return nil, fmt.Errorf("read process %d: %w", pid, err)
 	}
 	close := bytes.LastIndexByte(raw, ')')
 	if close < 0 {
-		return facts{}, fmt.Errorf("read process %d: malformed stat %q", pid, raw)
+		return nil, fmt.Errorf("read process %d: malformed stat %q", pid, raw)
 	}
 	fields := strings.Fields(string(raw[close+1:]))
-	// fields[0] is field 3 (state), so field n is fields[n-3].
 	if len(fields) < 20 {
-		return facts{}, fmt.Errorf("read process %d: stat has %d fields after the name", pid, len(fields))
+		return nil, fmt.Errorf("read process %d: stat has %d fields after the name", pid, len(fields))
 	}
-	if fields[0] == "Z" || fields[0] == "X" {
-		return facts{}, ErrNoProcess
-	}
-	ppid, err := strconv.Atoi(fields[1])
-	if err != nil {
-		return facts{}, fmt.Errorf("read process %d: ppid %q: %w", pid, fields[1], err)
-	}
-	return facts{ppid: ppid, start: fields[19]}, nil
+	return fields, nil
 }
 
 func args(pid int) []string {

@@ -37,11 +37,18 @@ func running(bin, body string) string {
 // gate is a script step that holds until open is called.
 func gate(t *testing.T) (step string, open func()) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "gate")
+	path, open := fifo(t)
+	return fmt.Sprintf("read x < '%s'; ", path), open
+}
+
+// fifo is a file whose reader holds until open is called.
+func fifo(t *testing.T) (path string, open func()) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "gate")
 	if err := syscall.Mkfifo(path, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return fmt.Sprintf("read x < '%s'; ", path), func() {
+	return path, func() {
 		t.Helper()
 		if err := os.WriteFile(path, []byte("\n"), 0o600); err != nil {
 			t.Fatal(err)

@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -68,5 +69,61 @@ func TestWrittenFilesLeavesOutADescriptorReusedWhileItIsRead(t *testing.T) {
 	files, err := WrittenFiles(os.Getpid())
 	if err != nil || looks != 2 || slices.Contains(files, "/old/rollout.jsonl") {
 		t.Errorf("WrittenFiles after %d looks = %q, %v; want no /old/rollout.jsonl", looks, files, err)
+	}
+}
+
+// readFacts is read with its error's text.
+func readFacts(pid int) (facts, string) {
+	got, err := read(pid)
+	if err != nil {
+		return got, err.Error()
+	}
+	return got, ""
+}
+
+func TestReadTellsAProcessBetweenTwoProgramsFromADeadOne(t *testing.T) {
+	const pid = 4390
+	line := func(state, ppid, threads string) string {
+		return fmt.Sprintf("%d (a) b) %s %s"+strings.Repeat(" 0", 15)+" %s 0 77 0\n", pid, state, ppid, threads)
+	}
+	read := readStat
+	t.Cleanup(func() { readStat = read })
+	for _, row := range []struct {
+		name  string
+		reads []string // what each look at the file finds, the last one from then on; "" is no process
+		want  facts
+		err   string
+		alive bool
+	}{
+		{"running", []string{line("S", "12", "1")}, facts{12, "77"}, "", true},
+		{"first thread ended, one more runs", []string{line("Z", "12", "2")}, facts{12, "77"}, "", true},
+		{"let go while others run", []string{line("X", "12", "2")}, facts{12, "77"}, "", true},
+		{"handed to the thread that runs the next program", []string{line("X", "0", "0"), line("R", "12", "1")}, facts{12, "77"}, "", true},
+		{"ended, not reaped", []string{line("Z", "12", "1")}, facts{}, "no such process", false},
+		{"ended, being reaped", []string{line("X", "12", "1")}, facts{}, "no such process", false},
+		{"reaped under the read", []string{line("X", "0", "0"), ""}, facts{}, "no such process", false},
+		{"never settles", []string{line("Z", "0", "0")}, facts{}, "read process 4390: stat shows no thread in 100 reads", true},
+		{"cut short", []string{"4390 (a) S 12 1\n"}, facts{}, "read process 4390: stat has 3 fields after the name", true},
+		{"empty", []string{"\n"}, facts{}, `read process 4390: malformed stat "\n"`, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			look := 0
+			readStat = func(string) ([]byte, error) {
+				raw := row.reads[min(look, len(row.reads)-1)]
+				look++
+				if raw == "" {
+					return nil, os.ErrNotExist
+				}
+				return []byte(raw), nil
+			}
+			got, err := readFacts(pid)
+			if got != row.want || err != row.err {
+				t.Errorf("read = %+v, %q; want %+v, %q", got, err, row.want, row.err)
+			}
+			look = 0
+			if alive := Alive(pid, "77"); alive != row.alive {
+				t.Errorf("Alive = %v; want %v", alive, row.alive)
+			}
+		})
 	}
 }
