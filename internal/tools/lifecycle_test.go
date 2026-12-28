@@ -612,6 +612,16 @@ func TestReloadQueuesEveryThenAndHidesTheOldChat(t *testing.T) {
 
 func TestNewWaitsForTheFirstAnswer(t *testing.T) {
 	ctx := context.Background()
+	followed := filepath.Join(t.TempDir(), "followed.jsonl")
+	user := func(text string) string {
+		return `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"` + text + `"}],"internal_chat_message_metadata_passthrough":{"content_item_metadata":[{"provenance":{"type":"user"}}]}}}` + "\n"
+	}
+	said := func(text string) string {
+		return `{"type":"event_msg","timestamp":"2026-01-02T03:04:08Z","payload":{"type":"task_complete","last_agent_message":"` + text + `"}}` + "\n"
+	}
+	if err := os.WriteFile(followed, []byte(user("hi")+said("hello")+user("more")+said("READY")), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for i, row := range []struct {
 		name    string
 		events  []registry.Event // what the new process reports, in order
@@ -622,6 +632,7 @@ func TestNewWaitsForTheFirstAnswer(t *testing.T) {
 		err     error
 	}{
 		{"answered", []registry.Event{{Kind: registry.Start}, {Kind: registry.Prompt, Prompt: "hi"}, {Kind: registry.Stop, Answer: "hello"}}, "", "", "hello", "answered", nil},
+		{"a person's prompt follows", []registry.Event{{Kind: registry.Start, TranscriptPath: followed}, {Kind: registry.Prompt, Prompt: "hi"}, {Kind: registry.Stop, Answer: "hello"}, {Kind: registry.Prompt, Prompt: "more"}, {Kind: registry.Stop, Answer: "READY"}}, "", "", "hello", "answered", nil},
 		{"turn error", []registry.Event{{Kind: registry.Start}, {Kind: registry.Refresh, Error: "overloaded"}}, "", "", "", "turn_error", ErrAskTurnFailed},
 		{"still working", []registry.Event{{Kind: registry.Start}, {Kind: registry.Prompt, Prompt: "hi"}}, "", "", "", "timeout", ErrAskTimeout},
 		{"held before its session begins", nil, "", "", "", "undelivered", ErrAskUndelivered},

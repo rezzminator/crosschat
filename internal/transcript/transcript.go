@@ -6,6 +6,7 @@
 //   - jsonl.go: the file source and the searches Claude Code and Codex share.
 //   - claude.go, codex.go, opencode.go: one Reader per engine.
 //   - facts.go: Facts, what a transcript says about the run; TailLines; the Codex and OpenCode store lookups.
+//   - turns.go: OpenTurns, the marks of a chat's turns: the text's arrival, a person's prompts, final answers.
 //   - follow.go: Follow, the stream loop with its grep -C window.
 package transcript
 

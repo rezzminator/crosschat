@@ -578,6 +578,7 @@ func TestLookupsUseTheirIndexAt10000Chats(t *testing.T) {
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
+	bySession, sessions := among([]string{"session-77", "session-78"})
 	for _, row := range []struct {
 		name  string
 		query string
@@ -592,6 +593,10 @@ func TestLookupsUseTheirIndexAt10000Chats(t *testing.T) {
 		{"running", queryRunning, nil, "SEARCH chat USING INDEX chat_running (host_pid>?)"},
 		{"host", queryOnHost, []any{1077, "claude", ""}, "SEARCH chat USING INDEX chat_running (host_pid=?)"},
 		{"pending mail", queryWaiting, []any{"x"}, "SEARCH message USING INDEX message_pending (to_chat=?)"},
+		{"killed count", queryKilledCount, nil, "SEARCH chat USING COVERING INDEX chat_killed (killed_at>?)"},
+		{"ended by session", hiddenQuery(bySession), append([]any{false}, sessions...), "SEARCH chat USING INDEX chat_session (engine=? AND session_id=?)"},
+		{"namesakes", queryNamesakes, []any{"chat-77"}, "SEARCH chat USING INDEX chat_name (name=?)"},
+		{"waking mail", "SELECT " + chatColumns + " FROM chat WHERE " + wakeDue, nil, "SEARCH chat USING INDEX sqlite_autoindex_chat_1 (chat_id=?)"},
 	} {
 		plan := explain(t, r.db, row.query, row.args...)
 		if plan[0] != row.want {

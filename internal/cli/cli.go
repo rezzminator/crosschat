@@ -48,7 +48,7 @@ var errUsage = errors.New("usage")
 
 func verbs() []verb {
 	return append([]verb{
-		{"ls", "[--all] [--killed] [--uncapped] [--engine E] [--directory D] [--json]", map[string]bool{"all": false, "killed": false, "uncapped": false, "engine": true, "directory": true, "json": false}, 0, runLs},
+		{"ls", "[--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]", map[string]bool{"all": false, "killed": false, "uncapped": false, "engine": true, "directory": true, "session": true, "json": false}, 0, runLs},
 		{"status", "CHAT [--json] [--summary] [--ask] [--engine claude|codex] [--model M]", map[string]bool{"json": false, "summary": false, "ask": false, "engine": true, "model": true}, 1, runStatus},
 		{"last", "CHAT [--json]", map[string]bool{"json": false}, 1, chatTool("last")},
 		{"call", "[--force-now] [--then MSG]... [--file PATH] [--wait S] [--wake] [--from CHAT] [--json] TO MESSAGE | --to TO[,TO...] MESSAGE", map[string]bool{"force-now": false, "then": true, "file": true, "to": true, "wait": true, "wake": false, "from": true, "json": false}, -1, runCall},
@@ -219,6 +219,9 @@ func runLs(ctx context.Context, e env, c command) int {
 	}
 	if v, ok := c.flags["directory"]; ok {
 		args["directory"] = v
+	}
+	if sessions := c.multi["session"]; len(sessions) > 0 {
+		args["session"] = sessions
 	}
 	return withRegistry(ctx, e, func(reg *registry.Registry) int { return printTool(ctx, e, c, reg, nil, "ls", args) })
 }

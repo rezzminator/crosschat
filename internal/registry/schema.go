@@ -150,6 +150,11 @@ CREATE TABLE summary (
 // migrations[n] takes a database at schema n to n+1; schema 0 is an empty file.
 var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
 
+// indexes are speed alone: no reader depends on one, so they are made on open
+// without moving SchemaVersion, and an older binary still opens the database.
+// chat_killed serves the killed count, killed_at lying after a row's long texts.
+const indexes = `CREATE INDEX IF NOT EXISTS chat_killed ON chat(killed_at) WHERE killed_at > 0`
+
 // Schema is the schema number the database holds (0 when empty).
 func (r *Registry) Schema(ctx context.Context) (int, error) {
 	return schemaOf(ctx, r.db)
@@ -182,8 +187,16 @@ func schemaOf(ctx context.Context, q querier) (int, error) {
 	return n, nil
 }
 
+// index makes the indexes the database lacks; with all there it only reads.
+func (r *Registry) index(ctx context.Context) error {
+	if _, err := r.db.ExecContext(ctx, indexes); err != nil {
+		return fmt.Errorf("index the database: %w", err)
+	}
+	return nil
+}
+
 // migrate brings an older schema forward in one transaction and refuses a
-// newer one, naming both numbers.
+// newer one, naming both numbers; then it makes the missing indexes.
 func (r *Registry) migrate(ctx context.Context) error {
 	have, err := r.Schema(ctx)
 	if err != nil {
@@ -193,9 +206,9 @@ func (r *Registry) migrate(ctx context.Context) error {
 		return fmt.Errorf("database schema %d is newer than this binary's schema %d; update crosschat", have, SchemaVersion)
 	}
 	if have == SchemaVersion {
-		return nil
+		return r.index(ctx)
 	}
-	return r.write(ctx, func(tx *sql.Tx) error {
+	err = r.write(ctx, func(tx *sql.Tx) error {
 		// Read again under the write lock: a concurrent Open may have migrated.
 		now, err := schemaOf(ctx, tx)
 		if err != nil {
@@ -211,4 +224,8 @@ func (r *Registry) migrate(ctx context.Context) error {
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return r.index(ctx)
 }

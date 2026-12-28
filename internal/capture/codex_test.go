@@ -74,6 +74,20 @@ func TestCodexHookMapsEachRecordedFixture(t *testing.T) {
 		}
 	}
 
+	// A thread Codex keeps no rollout of is no chat, unless it is what its process was started for.
+	unkept := bytes.Replace([]byte(prompt), []byte(`"`+codexTranscript+`"`), []byte("null"), 1)
+	run := []proc.Process{{PID: 4242, Start: "b", Args: []string{"codex", "exec", "--ephemeral", "-"}}}
+	if got, err := codexHook(unkept, ancestors); err != nil || got != (HookInput{}) {
+		t.Errorf("thread without a rollout: codexHook = %+v, %v; want nothing recorded", got, err)
+	}
+	screen := []proc.Process{{PID: 4242, Start: "b", Args: []string{"codex", "--ephemeral"}}}
+	if got, err := codexHook(unkept, screen); err != nil || got != (HookInput{}) {
+		t.Errorf("a screen's thread without a rollout: codexHook = %+v, %v; want nothing recorded", got, err)
+	}
+	if got, err := codexHook(unkept, run); err != nil || !got.Record || got.Event.Kind != registry.Prompt || got.Event.TranscriptPath != "" {
+		t.Errorf("codex exec --ephemeral: codexHook = %+v, %v; want the prompt recorded", got, err)
+	}
+
 	for _, tc := range []struct{ name, input, err string }{
 		{"malformed", `{`, "decode codex hook input: unexpected end of JSON input"},
 		{"no session", `{"hook_event_name":"Stop"}`, "codex Stop hook input has no session_id"},
@@ -83,6 +97,55 @@ func TestCodexHookMapsEachRecordedFixture(t *testing.T) {
 		if got != (HookInput{}) || err == nil || err.Error() != tc.err {
 			t.Errorf("%s: codexHook = %+v, %v; want nothing, %q", tc.name, got, err, tc.err)
 		}
+	}
+}
+
+// Codex consolidates its memories in a thread of its own inside the process of
+// a chat that starts, and that thread's hooks can run before the chat's do.
+func TestCodexChatStaysOneRecordBesideCodexsMemoryThread(t *testing.T) {
+	const memory = "01a298ab-e999-7d32-ac3f-ac4e0bcd1965"
+	const start, prompt, stop = "session-start.json", "user-prompt-submit.json", "stop.json"
+	ancestors := []proc.Process{{PID: 4242, Start: "b", Args: []string{"codex", "--no-daemon"}}}
+	type hook struct{ session, file string }
+	for _, row := range []struct {
+		name  string
+		order []hook
+	}{
+		{"before the chat's start", []hook{{memory, start}, {memory, prompt}, {codexSession, start}, {codexSession, prompt}, {codexSession, stop}, {memory, stop}}},
+		{"between the chat's start and its prompt", []hook{{codexSession, start}, {memory, start}, {memory, prompt}, {codexSession, prompt}, {codexSession, stop}, {memory, stop}}},
+		{"after the chat's answer", []hook{{codexSession, start}, {codexSession, prompt}, {codexSession, stop}, {memory, start}, {memory, prompt}, {memory, stop}}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := context.Background()
+			t.Setenv("CODEX_HOME", t.TempDir())
+			reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reg.Close()
+			started, err := reg.Mint(ctx, registry.Chat{Engine: "codex", Name: "dock"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("CROSSCHAT_CHAT", started.ChatID)
+			for _, h := range row.order {
+				input := codexFixture(t, h.file)
+				if h.session == memory {
+					input = bytes.Replace(input, []byte(`"`+codexTranscript+`"`), []byte("null"), 1)
+					input = bytes.Replace(input, []byte(codexSession), []byte(memory), 1)
+				}
+				if err := Hook(ctx, reg, "codex", bytes.NewReader(input), &bytes.Buffer{}, ancestors); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c, err := reg.Get(ctx, started.ChatID)
+			if err != nil || c.SessionID != codexSession || c.Name != "dock" || c.State != registry.StateIdle || c.PromptCount != 1 {
+				t.Errorf("started chat = session %s, name %q, %s (%s), %d prompts, %v; want session %s, dock, idle, 1 prompt", c.SessionID, c.Name, c.State, c.EndReason, c.PromptCount, err, codexSession)
+			}
+			if other, found, err := reg.BySession(ctx, "codex", memory); err != nil || found {
+				t.Errorf("the memory thread is chat %s, %v; want none", other.ChatID, err)
+			}
+		})
 	}
 }
 

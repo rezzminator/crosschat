@@ -11,6 +11,7 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/envelope"
 	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/worker"
@@ -82,6 +83,7 @@ func ask(ctx context.Context, reg *registry.Registry, caller *registry.Chat, arg
 		return Result{}, err
 	}
 	log := startLog(ctx, to)
+	log.follow(to, envelope.Arrival(a.Message), true)
 	id, err := reg.Post(ctx, registry.Mail{To: to, From: caller, FromLabel: label, Body: a.Message, AwaitsAnswer: true, Interrupt: a.Now})
 	if err != nil {
 		return Result{}, err
@@ -180,8 +182,9 @@ func firstHeld(m registry.Message) bool {
 // pollSettled reads chat chatID until its turn after deliveredAt ended, with
 // an answer or an error, and it then stayed idle and unchanged for settle; a
 // follow-on turn inside the settle restarts it. It gives up at deadline (zero:
-// never) or when the chat ends, with finished false. each sees every read.
-func pollSettled(ctx context.Context, reg *registry.Registry, chatID string, deliveredAt int64, settle time.Duration, deadline time.Time, each func(registry.Chat)) (registry.Chat, bool, error) {
+// never) or when the chat ends, with finished false. each sees every read, and
+// ends the wait, finished, by returning true.
+func pollSettled(ctx context.Context, reg *registry.Registry, chatID string, deliveredAt int64, settle time.Duration, deadline time.Time, each func(registry.Chat) bool) (registry.Chat, bool, error) {
 	var since time.Time
 	var seen [2]int64
 	for {
@@ -189,7 +192,9 @@ func pollSettled(ctx context.Context, reg *registry.Registry, chatID string, del
 		if err != nil {
 			return c, false, err
 		}
-		each(c)
+		if each(c) {
+			return c, true, nil
+		}
 		done := c.State == registry.StateIdle && (c.LastAnswerAt > deliveredAt || c.LastErrorAt > deliveredAt)
 		if !done {
 			since = time.Time{}

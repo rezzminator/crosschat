@@ -253,7 +253,7 @@ func Of(ctx context.Context, reg *registry.Registry, c registry.Chat) (string, e
 	if c.Name == "" {
 		return idPrefix(ctx, reg, c)
 	}
-	same, err := reg.ByName(ctx, c.Name)
+	same, err := reg.Namesakes(ctx, c.Name)
 	if err != nil {
 		return "", err
 	}

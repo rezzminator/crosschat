@@ -308,9 +308,29 @@ func codexType(ctx context.Context, c registry.Chat, text string) error {
 	return nil
 }
 
+// CodexBeside is the one chat host runs when thread, which no chat holds, has
+// no rollout in home: Codex runs such a thread, a side conversation or its own
+// work, beside the chat in the chat's process. nil when it has one or host runs
+// no one chat.
+func CodexBeside(ctx context.Context, reg *registry.Registry, host proc.Process, home, thread string) (*registry.Chat, error) {
+	chats, err := reg.OnHost(ctx, "codex", host.PID, host.Start)
+	if err != nil || len(chats) != 1 {
+		return nil, err
+	}
+	reader, err := transcript.For("codex")
+	if err != nil {
+		return nil, err
+	}
+	if _, err = reader.Locate(home, thread); errors.Is(err, transcript.ErrNotFound) {
+		return &chats[0], nil
+	}
+	return nil, err
+}
+
 // Caller is the chat of the thread id in the tool call's _meta. A thread the
 // registry has never seen (crosschat loaded mid-session, or a /new) is
-// recorded through the door as a Refresh with the host's facts.
+// recorded through the door as a Refresh with the host's facts, unless it runs
+// beside the host's chat, which then is the caller.
 func (Codex) Caller(ctx context.Context, reg *registry.Registry, host proc.Process, meta map[string]any, args map[string]any) (*registry.Chat, error) {
 	thread, _ := meta["threadId"].(string)
 	if thread == "" {
@@ -324,6 +344,13 @@ func (Codex) Caller(ctx context.Context, reg *registry.Registry, host proc.Proce
 		return &c, nil
 	}
 	home := Codex{}.Home()
+	beside, err := CodexBeside(ctx, reg, host, home, thread)
+	if err != nil {
+		return nil, fmt.Errorf("codex caller: %w", err)
+	}
+	if beside != nil {
+		return beside, nil
+	}
 	name, err := CodexName(home, thread)
 	if err != nil {
 		return nil, fmt.Errorf("codex caller: %w", err)

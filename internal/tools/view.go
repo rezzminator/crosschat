@@ -56,6 +56,8 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		Uncapped  bool   `json:"uncapped"`
 		Engine    string `json:"engine"`
 		Directory string `json:"directory"`
+		// Session, given, keeps the chats whose current session id is one of these.
+		Session []string `json:"session"`
 	}
 	if err := decode("ls", args, &a); err != nil {
 		return Result{}, err
@@ -78,9 +80,9 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		asked, capped bool
 		list          func() ([]registry.Chat, error)
 	}{
-		{a.All || !a.Killed, false, func() ([]registry.Chat, error) { return reg.Running(ctx) }},
-		{a.All, !a.Uncapped, func() ([]registry.Chat, error) { return reg.Hidden(ctx, false) }},
-		{a.Killed, !a.Uncapped, func() ([]registry.Chat, error) { return reg.Hidden(ctx, true) }},
+		{a.All || !a.Killed, false, func() ([]registry.Chat, error) { return reg.Running(ctx, a.Session...) }},
+		{a.All, !a.Uncapped, func() ([]registry.Chat, error) { return reg.Hidden(ctx, false, a.Session...) }},
+		{a.Killed, !a.Uncapped, func() ([]registry.Chat, error) { return reg.Hidden(ctx, true, a.Session...) }},
 	} {
 		if !part.asked {
 			continue

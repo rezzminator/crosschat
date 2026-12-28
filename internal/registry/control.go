@@ -192,11 +192,15 @@ func (r *Registry) Runnable(ctx context.Context, chatIDs ...string) ([]Chat, err
 	return out, nil
 }
 
+// wakeDue starts from the waiting mail, so only the chats holding it are read,
+// never every ended chat.
+var wakeDue = "chat_id IN (SELECT m.to_chat FROM message m WHERE m.wake = 1 AND m.delivered_at = 0 AND m.claimed_at = 0 AND m.attempts < " + strconv.Itoa(WakeAttempts) + " AND " + afterSettled("m") + ") AND state = 'ended' AND killed_at = 0"
+
 // WakeDue lists, of chatIDs (none: every chat), the closed chats holding waking
 // mail a turn could take, not killed and with no live runner: each needs worker
 // "turn" started.
 func (r *Registry) WakeDue(ctx context.Context, chatIDs ...string) ([]Chat, error) {
-	where := "state = 'ended' AND killed_at = 0 AND EXISTS (SELECT 1 FROM message m WHERE m.to_chat = chat.chat_id AND m.wake = 1 AND m.delivered_at = 0 AND m.claimed_at = 0 AND m.attempts < " + strconv.Itoa(WakeAttempts) + " AND " + afterSettled("m") + ")"
+	where := wakeDue
 	args := []any{}
 	for _, id := range chatIDs {
 		args = append(args, id)

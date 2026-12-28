@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 )
 
 // ErrNoChat is returned for a chat id the registry does not hold.
@@ -25,7 +26,25 @@ const (
 	// chats serve the scan.
 	queryRunning = "SELECT " + chatColumns + " FROM chat WHERE host_pid >= 0 AND state != 'ended' ORDER BY born_at"
 	queryOnHost  = "SELECT " + chatColumns + " FROM chat WHERE host_pid = ? AND state != 'ended' AND engine = ? AND host_start = ? ORDER BY born_at"
+	// Both read only the columns ahead of a row's long texts, or an index: an
+	// ended chat's text is never paged in. No ORDER BY born_at, a late column.
+	queryNamesakes   = "SELECT chat_id, state FROM chat WHERE name = ? COLLATE NOCASE"
+	queryKilledCount = "SELECT count(*) FROM chat WHERE killed_at > 0"
 )
+
+// among narrows a chat query to the chats whose current session id is one of
+// sessions; none narrows nothing. The engine list lets the (engine,
+// session_id) index serve it.
+func among(sessions []string) (string, []any) {
+	if len(sessions) == 0 {
+		return "", nil
+	}
+	args := make([]any, len(sessions))
+	for i, id := range sessions {
+		args[i] = id
+	}
+	return " AND engine IN ('claude', 'codex', 'opencode') AND session_id IN (?" + strings.Repeat(", ?", len(sessions)-1) + ")", args
+}
 
 // Get reads one chat by id.
 func (r *Registry) Get(ctx context.Context, chatID string) (Chat, error) {
@@ -95,9 +114,11 @@ func (r *Registry) ByIDPrefix(ctx context.Context, prefix string) ([]Chat, error
 	return r.query(ctx, "find chat id prefix "+prefix, queryIDPrefix, prefix, prefix+"~")
 }
 
-// Running lists every chat that has not ended, oldest first.
-func (r *Registry) Running(ctx context.Context) ([]Chat, error) {
-	return r.query(ctx, "list running chats", queryRunning)
+// Running lists every chat that has not ended, oldest first; with sessions,
+// only those whose current session id is one of them.
+func (r *Registry) Running(ctx context.Context, sessions ...string) ([]Chat, error) {
+	narrow, args := among(sessions)
+	return r.query(ctx, "list running chats", strings.Replace(queryRunning, " ORDER BY", narrow+" ORDER BY", 1), args...)
 }
 
 // OnHost lists the running chats of engine hosted by the process (pid, start).
@@ -106,15 +127,44 @@ func (r *Registry) OnHost(ctx context.Context, engine string, pid int, start str
 }
 
 // Hidden lists the ended chats a kill hid (hidden) or those none did, the
-// latest ended first.
-func (r *Registry) Hidden(ctx context.Context, hidden bool) ([]Chat, error) {
-	return r.query(ctx, "list ended chats", "SELECT "+chatColumns+" FROM chat WHERE state = 'ended' AND (killed_at > 0) = ? ORDER BY ended_at DESC, born_at DESC", hidden)
+// latest ended first; with sessions, only those whose current session id is
+// one of them.
+func (r *Registry) Hidden(ctx context.Context, hidden bool, sessions ...string) ([]Chat, error) {
+	narrow, args := among(sessions)
+	return r.query(ctx, "list ended chats", hiddenQuery(narrow), append([]any{hidden}, args...)...)
+}
+
+func hiddenQuery(narrow string) string {
+	return "SELECT " + chatColumns + " FROM chat WHERE state = 'ended' AND (killed_at > 0) = ?" + narrow + " ORDER BY ended_at DESC, born_at DESC"
+}
+
+// Namesakes lists the chats ByName does, in no order, each holding only its id
+// and state.
+func (r *Registry) Namesakes(ctx context.Context, name string) ([]Chat, error) {
+	what := "find name " + strconv.Quote(name)
+	rows, err := r.db.QueryContext(ctx, queryNamesakes, name)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	defer rows.Close()
+	var out []Chat
+	for rows.Next() {
+		var c Chat
+		if err := rows.Scan(&c.ChatID, &c.State); err != nil {
+			return nil, fmt.Errorf("%s: %w", what, err)
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	return out, nil
 }
 
 // KilledCount is how many chats a kill hid.
 func (r *Registry) KilledCount(ctx context.Context) (int, error) {
 	var count int
-	if err := r.db.QueryRowContext(ctx, "SELECT count(*) FROM chat WHERE killed_at > 0").Scan(&count); err != nil {
+	if err := r.db.QueryRowContext(ctx, queryKilledCount).Scan(&count); err != nil {
 		return 0, fmt.Errorf("count the killed chats: %w", err)
 	}
 	return count, nil

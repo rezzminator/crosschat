@@ -35,9 +35,9 @@ func TestRunRefusesWhatItCannotParse(t *testing.T) {
 		stderr string
 	}{
 		{[]string{"fly"}, "crosschat: unknown command \"fly\"\n" + usage() + "\n"},
-		{[]string{"ls", "--bogus"}, "crosschat ls: unknown flag --bogus\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--json]\n"},
-		{[]string{"ls", "--engine"}, "crosschat ls: --engine needs a value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--json]\n"},
-		{[]string{"ls", "--json=yes"}, "crosschat ls: --json takes no value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--json]\n"},
+		{[]string{"ls", "--bogus"}, "crosschat ls: unknown flag --bogus\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]\n"},
+		{[]string{"ls", "--engine"}, "crosschat ls: --engine needs a value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]\n"},
+		{[]string{"ls", "--json=yes"}, "crosschat ls: --json takes no value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]\n"},
 		{[]string{"status"}, "crosschat status: status takes 1 argument(s), got 0\nusage: crosschat status CHAT [--json] [--summary] [--ask] [--engine claude|codex] [--model M]\n"},
 		{[]string{"call", "a", "b", "--wait", "soon"}, "crosschat call: --wait \"soon\" is not a number of seconds\n"},
 		{[]string{"whoami"}, "crosschat: this process runs inside no chat crosschat knows; name one with --chat\n"},
@@ -132,6 +132,16 @@ func TestHookCallAndDrainRoundTrip(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(out), &status); code != 0 || err != nil || status.SessionID != sid || status.State != "busy" || status.PromptCount != 1 || status.Directory != "/work/demo" {
 		t.Fatalf("status --json = %d, %s; want busy, 1 prompt, /work/demo", code, out)
+	}
+	// --session repeats: every id given counts, the first as much as the last.
+	code, out, _ = runCLI(t, "", "ls", "--session", sid, "--session", "nobody", "--json")
+	var listed struct {
+		Chats []struct {
+			SessionID string `json:"session_id"`
+		} `json:"chats"`
+	}
+	if err := json.Unmarshal([]byte(out), &listed); code != 0 || err != nil || len(listed.Chats) != 1 || listed.Chats[0].SessionID != sid {
+		t.Fatalf("ls --session = %d, %s; want the one chat %s", code, out, sid)
 	}
 }
 

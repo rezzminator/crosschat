@@ -8,6 +8,7 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/adopt"
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 )
@@ -68,12 +69,22 @@ func recordedCaller(ctx context.Context, reg *registry.Registry) (*registry.Chat
 	if s := os.Getenv("CROSSCHAT_SESSION"); s != "" {
 		return oneSession(ctx, reg, "", s)
 	}
-	if s := os.Getenv("CODEX_THREAD_ID"); s != "" {
-		return oneSession(ctx, reg, "codex", s)
+	thread := os.Getenv("CODEX_THREAD_ID")
+	if thread != "" {
+		if chat, err := oneSession(ctx, reg, "codex", thread); chat != nil || err != nil {
+			return chat, err
+		}
 	}
 	ancestors, err := proc.Ancestors(os.Getpid())
 	if err != nil {
 		return nil, fmt.Errorf("find the calling chat: %w", err)
+	}
+	if thread != "" {
+		host, err := engine.Codex{}.Host(ancestors, "")
+		if err != nil {
+			return nil, fmt.Errorf("find the calling chat: %w", err)
+		}
+		return engine.CodexBeside(ctx, reg, host, engine.Codex{}.Home(), thread)
 	}
 	// The registry already holds each chat's host by pid and start time:
 	// the nearest ancestor it names is the caller's engine process.

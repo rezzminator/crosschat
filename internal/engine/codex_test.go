@@ -391,9 +391,16 @@ func TestCodexWakeRunsTheHostsQueueCommandInTheChatsHome(t *testing.T) {
 
 func TestCodexCallerIsTheThreadOfTheToolCallsMeta(t *testing.T) {
 	ctx := context.Background()
+	const fresh, aside = "01a29999-e416-70e2-ac69-01475838b635", "01a29999-e999-70e2-ac69-01475838b635"
 	home := t.TempDir()
 	t.Setenv("CODEX_HOME", home)
-	if err := os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte(`{"id":"t-new","thread_name":"fresh","updated_at":"x"}`+"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, "session_index.jsonl"), []byte(`{"id":"`+fresh+`","thread_name":"fresh","updated_at":"x"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, "sessions"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "sessions", "rollout-2026-12-21T18-00-00-"+fresh+".jsonl"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
@@ -411,11 +418,16 @@ func TestCodexCallerIsTheThreadOfTheToolCallsMeta(t *testing.T) {
 	if err != nil || got.ChatID != known.ChatID {
 		t.Fatalf("Caller(known thread) = %+v, %v; want chat %s", got, err, known.ChatID)
 	}
-	got, err = Codex{}.Caller(ctx, reg, host, map[string]any{"threadId": "t-new"}, nil)
-	if err != nil || got.SessionID != "t-new" || got.Name != "fresh" || got.NameSource != "engine" || got.HostPID != 900 || got.HostStart != "h0" || got.Home != home || got.ChatID == known.ChatID {
-		t.Fatalf("Caller(new thread) = %+v, %v; want an adopted chat t-new named fresh on host 900", got, err)
+	// A side conversation, which Codex keeps no rollout of, speaks for the chat it is beside.
+	got, err = Codex{}.Caller(ctx, reg, host, map[string]any{"threadId": aside}, nil)
+	if err != nil || got.ChatID != known.ChatID || got.SessionID != "t-known" || got.State != registry.StateIdle {
+		t.Fatalf("Caller(thread without a rollout) = %+v, %v; want chat %s on t-known", got, err, known.ChatID)
 	}
-	if back, found, err := reg.BySession(ctx, "codex", "t-new"); err != nil || !found || back.ChatID != got.ChatID {
+	got, err = Codex{}.Caller(ctx, reg, host, map[string]any{"threadId": fresh}, nil)
+	if err != nil || got.SessionID != fresh || got.Name != "fresh" || got.NameSource != "engine" || got.HostPID != 900 || got.HostStart != "h0" || got.Home != home || got.ChatID == known.ChatID {
+		t.Fatalf("Caller(new thread) = %+v, %v; want an adopted chat of the new thread named fresh on host 900", got, err)
+	}
+	if back, found, err := reg.BySession(ctx, "codex", fresh); err != nil || !found || back.ChatID != got.ChatID {
 		t.Fatalf("registry after Caller(new thread) = %+v, %v, %v; want the adopted chat", back, found, err)
 	}
 	for _, meta := range []map[string]any{nil, {"threadId": ""}, {"threadId": 7}} {

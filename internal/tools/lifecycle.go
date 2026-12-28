@@ -380,7 +380,9 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 func firstAnswer(ctx context.Context, reg *registry.Registry, c registry.Chat, own int64, settle time.Duration, deadline time.Time, res Result) (Result, error) {
 	d := res.Data.(launchData)
 	d.turnData = &turnData{}
-	err := awaitTurn(ctx, reg, c.ChatID, 0, own, settle, deadline, startLog(ctx, c), d.turnData)
+	log := startLog(ctx, c)
+	log.follow(c, "", false) // a new chat: its first prompt is the one waited for
+	err := awaitTurn(ctx, reg, c.ChatID, 0, own, settle, deadline, log, d.turnData)
 	if err == nil {
 		return Result{Text: d.Answer, Data: d}, nil
 	}
