@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -245,5 +246,57 @@ func TestVerbToolsReachOnlyAClientThatDeclaresTheCapability(t *testing.T) {
 		if !isErr || text != tc.text || structured != tc.structured || argv != tc.argv {
 			t.Errorf("%s %v = %q (error %v) %s, ran %q; want %q %s, ran %q", tc.tool, tc.args, text, isErr, structured, argv, tc.text, tc.structured, tc.argv)
 		}
+	}
+}
+
+// A server whose client leaves while a message goes into the chat ends only
+// once that message is marked: its process may exit right after.
+func TestServeEndsAfterTheDeliveryOnItsWay(t *testing.T) {
+	ctx := context.Background()
+	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	start, err := proc.Start(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := proc.Process{PID: os.Getpid(), Start: start}
+	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "codex", SessionID: "s", HostPID: host.PID, HostStart: host.Start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := reg.Send(ctx, chat, nil, "tester", "hello", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := fakeEngine{woken: make(chan string)} // Wake is held until it is read
+	serverT, clientT := mcp.NewInMemoryTransports()
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, reg, eng, &host, nil, "9.9.9", serverT, Verbs{}) }()
+	cs, err := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil).Connect(ctx, clientT, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		m, err := reg.Message(ctx, id)
+		if err == nil && m.ClaimedAt != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("message not claimed within 10s: %+v, %v", m, err)
+		}
+	}
+	cs.Close()
+	go func() {
+		time.Sleep(100 * time.Millisecond) // the time an early return would have
+		<-eng.woken
+	}()
+	if err := <-done; err != nil {
+		t.Fatalf("Serve = %v; want nil once the client leaves", err)
+	}
+	if m, err := reg.Message(ctx, id); err != nil || m.DeliveredAt == 0 {
+		t.Fatalf("message as Serve returned = %+v, %v; want delivered", m, err)
 	}
 }

@@ -1,7 +1,7 @@
 // crosschat's OpenCode adapter, the whole of it: one `crosschat watch` child
 // per OpenCode process, fed JSON lines for every session it hosts, answering
 // the child's inject lines with promptAsync and its do lines (interrupt, rename,
-// select, stop) with the client's own calls, plus the crosschat_* tools and the
+// select, stop, command) with the client's own calls, plus the crosschat_* tools and the
 // chat commands of ./commands.
 // The line protocol is internal/capture/opencode.go and internal/waker/watch.go.
 import { spawn, spawnSync } from "node:child_process";
@@ -17,6 +17,10 @@ const PLACEHOLDER_TITLE = "New session - ";
 const LIST_TIMEOUT_MS = 60_000;
 const IDLE_WAIT_MS = 6000; // an interrupt's wait for idle; the child's ack timeout is 10 s
 const IDLE_POLL_MS = 50;
+const COMMAND_WAIT_MS = 3000; // a command answers when its whole turn ended: past this it counts as taken
+const TITLE_LANDS_MS = 60_000; // OpenCode asks a model for a session's title; it took 9 s on a slow one
+const SHOW_MS = 15_000; // a screen under load took 5 s to come up
+const SHOW_EVERY_MS = 500;
 const COMMANDS_DIR = fileURLToPath(new URL("./commands/", import.meta.url));
 const UNSUPPORTED = /^([2-9]|\d{2,})\./; // package.json engines.opencode <2.0.0; 2.x changes the plugin interface
 
@@ -190,6 +194,9 @@ function resumedSession(argv) {
   return "";
 }
 
+// opensEmpty tells a screen that starts with no session from one that is given a session, a prompt or a turn to run.
+const opensEmpty = (argv) => argv.length > 0 && !argv.some((a) => ["run", "serve", "-s", "-c", "--continue", "--fork"].includes(a) || /^--(session|prompt)(=|$)/.test(a));
+
 // textOf joins the text parts of a message.
 const textOf = (parts, sep) => (parts || []).filter((p) => p.type === "text" && typeof p.text === "string").map((p) => p.text).join(sep);
 
@@ -222,6 +229,9 @@ async function toolsFrom(z) {
   return tools;
 }
 
+// NoRoute is an op nothing was done for: only the screen's input can.
+class NoRoute extends Error {}
+
 export const CrosschatPlugin = async ({ client }) => {
   if (process.env.CROSSCHAT_OFF === "1") return {}; // a process crosschat runs for its own ends records and serves nothing
   if (typeof client?.session?.promptAsync !== "function" || typeof client.session.messages !== "function") {
@@ -231,6 +241,7 @@ export const CrosschatPlugin = async ({ client }) => {
   let off = false;
   const children = new Set(); // sub-agent sessions: never chats
   const titles = new Map(); // last title seen per session
+  const named = new Map(); // session -> { title, at } of a crosschat name OpenCode's own first title may still overwrite
   const unprompted = new Set(); // sessions created here that hold no prompt yet
   const status = new Map(); // session -> busy | retry | idle
   let chat = process.env.CROSSCHAT_CHAT || ""; // the pending chat crosschat minted for this process, bound once
@@ -276,8 +287,8 @@ export const CrosschatPlugin = async ({ client }) => {
       else return;
       send({ op: "ack", id: line.id, ok: true });
     } catch (e) {
-      log("error", `${line.op} failed`, { session: line.session, kind: line.kind, error: String(e) });
-      send({ op: "ack", id: line.id, ok: false, error: String(e?.message || e) });
+      if (!(e instanceof NoRoute)) log("error", `${line.op} failed`, { session: line.session, kind: line.kind, error: String(e) });
+      send({ op: "ack", id: line.id, ok: false, error: String(e?.message || e), ...(e instanceof NoRoute && { no_route: true }) });
     }
   });
 
@@ -306,11 +317,34 @@ export const CrosschatPlugin = async ({ client }) => {
     checked(await client.session.promptAsync({ path: { id: line.session }, body }));
   };
 
+  const showSession = async (session) => checked(await client.tui.publish({ body: { type: "tui.session.select", properties: { sessionID: session } } }));
+
   const idleWithin = async (session, ms) => {
     for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, IDLE_POLL_MS))) {
       if ((status.get(session) ?? "idle") === "idle") return true;
     }
     return (status.get(session) ?? "idle") === "idle";
+  };
+
+  // runCommand runs "/name args" as a session call: /compact by summarize, a command of the server's list by
+  // command. The rest (/new, /models, ...) are the screen's own, which acts on whatever session it shows: no route.
+  const runCommand = async ({ session, arg }) => {
+    const typed = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec((arg || "").trim());
+    if (!typed) throw new Error(`${JSON.stringify(arg)} is no slash command`);
+    const [, name, rest = ""] = typed;
+    let call;
+    if ((name === "compact" || name === "summarize") && !rest) {
+      const last = (checked(await client.session.messages({ path: { id: session } })).data || []).findLast((m) => m.info?.role === "assistant");
+      if (!last) throw new NoRoute(`/${name}: the session holds no answer yet`);
+      call = client.session.summarize({ path: { id: session }, body: { providerID: last.info.providerID, modelID: last.info.modelID } });
+    } else {
+      const known = checked(await client.command.list()).data || [];
+      if (!known.some((c) => c.name === name)) throw new NoRoute(`/${name} is a command of the screen alone`);
+      call = client.session.command({ path: { id: session }, body: { command: name, arguments: rest } });
+    }
+    const done = call.then(checked);
+    done.catch((e) => log("error", "command failed", { session, command: name, error: String(e?.message || e) }));
+    await Promise.race([done, new Promise((r) => setTimeout(r, COMMAND_WAIT_MS))]);
   };
 
   // perform runs one do line; abort drops what OpenCode had queued, so the ack comes once the session is idle.
@@ -323,18 +357,41 @@ export const CrosschatPlugin = async ({ client }) => {
         if (!(await idleWithin(line.session, IDLE_WAIT_MS))) throw new Error(`the session was still busy ${IDLE_WAIT_MS / 1000}s after the abort`);
         return;
       case "rename":
+        if (!unprompted.has(line.session) && (titles.get(line.session) || PLACEHOLDER_TITLE).startsWith(PLACEHOLDER_TITLE)) named.set(line.session, { title: line.arg, at: Date.now() });
         checked(await client.session.update({ path: { id: line.session }, body: { title: line.arg } }));
         return;
       case "select":
-        checked(await client.tui.publish({ body: { type: "tui.session.select", properties: { sessionID: line.session } } }));
+        await showSession(line.session);
         return;
       case "stop":
         // the exit takes this process, so the ack goes out first
         setTimeout(() => client.tui.publish({ body: { type: "tui.command.execute", properties: { command: "app.exit" } } }).catch((e) => log("error", "app.exit failed", { error: String(e) })), 100);
         return;
+      case "command":
+        await runCommand(line);
+        return;
       default:
         throw new Error(`unknown op kind ${JSON.stringify(line.kind)}`);
     }
+  };
+
+  // openFirst gives a chat crosschat opened with no prompt its session at once and shows it: OpenCode makes one only at
+  // the first prompt, and a message goes into a session.
+  // shortcut: no event tells when the screen is up, and it drops a select that comes before, so the select is repeated
+  // for SHOW_MS or until another session begins; once OpenCode reports its screen, one select then does.
+  const openFirst = async () => {
+    const { id } = checked(await client.session.create({ body: {} })).data;
+    let failed;
+    for (const end = Date.now() + SHOW_MS; Date.now() < end && !off && watchUp && [...titles.keys()].every((other) => other === id); ) {
+      try { // a screen not up yet may refuse the select
+        await showSession(id);
+        failed = undefined;
+      } catch (e) {
+        failed = e;
+      }
+      await new Promise((r) => setTimeout(r, SHOW_EVERY_MS));
+    }
+    if (failed) log("error", "the first session could not be shown", { error: String(failed?.message || failed) });
   };
 
   // checkVersion turns the plugin off once a session reports OpenCode 2.x or later, the plugin
@@ -391,8 +448,12 @@ export const CrosschatPlugin = async ({ client }) => {
           if (!info?.id || typeof info.title !== "string" || info.parentID || children.has(info.id) || titles.get(info.id) === info.title) break;
           // a session this process never saw created is recorded by its first prompt; its title is kept for the next change
           if (titles.has(info.id) || !info.title.startsWith(PLACEHOLDER_TITLE)) {
-            // OpenCode titles a session once, from its first prompt while the placeholder stands: any other change is a person's
-            const renamed = unprompted.has(info.id) || (titles.has(info.id) && !titles.get(info.id).startsWith(PLACEHOLDER_TITLE));
+            // OpenCode titles a session once, from its first prompt while the placeholder stands (that title can land after a
+            // crosschat name set meanwhile): any other change is a person's
+            const late = named.get(info.id);
+            const own = late && late.title !== info.title && Date.now() - late.at <= TITLE_LANDS_MS;
+            if (late?.title !== info.title) named.delete(info.id);
+            const renamed = !own && (unprompted.has(info.id) || (titles.has(info.id) && !titles.get(info.id).startsWith(PLACEHOLDER_TITLE)));
             send({ op: "title", session: info.id, title: info.title, ...(renamed && { renamed }) });
           }
           titles.set(info.id, info.title);
@@ -402,6 +463,7 @@ export const CrosschatPlugin = async ({ client }) => {
           if (!id) break;
           if (!children.delete(id)) send({ op: "end", session: id, reason: "deleted" });
           titles.delete(id);
+          named.delete(id);
           unprompted.delete(id);
           status.delete(id);
           break;
@@ -425,6 +487,8 @@ export const CrosschatPlugin = async ({ client }) => {
       watch.stdin.end();
     },
   };
+
+  if (chat && opensEmpty(ownArgs())) void openFirst().catch((e) => log("error", "no first session: the chat takes messages from its first prompt on", { error: String(e?.message || e) }));
 
   const z = await zodFrom();
   if (!z) log("error", "no zod found beside the plugin or in the OpenCode config dir: the crosschat_* tools are off");

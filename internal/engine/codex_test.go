@@ -556,13 +556,33 @@ func TestCodexHasNoRouteToInterruptOrRetune(t *testing.T) {
 // A name the index holds after the one the chat goes by is a person's /rename; any other is the engine's word.
 func TestCodexRefreshTakesARenameOverTheChatsOwnName(t *testing.T) {
 	c := registry.Chat{ChatID: "c1", SessionID: "01a29999-e416-70e2-ac69-01475838b635", Home: t.TempDir(), Name: "born", NameSource: "user"}
-	for _, step := range []struct{ write, source string }{{"older", "engine"}, {"born", "engine"}, {"mine", "user"}} {
+	for _, step := range []struct{ write, source string }{{"older", "engine"}, {"born", "engine"}, {"mine", "user"}} { // "older" is Codex's title, so "mine" is none
 		if err := (Codex{}).Rename(context.Background(), c, step.write); err != nil {
 			t.Fatal(err)
 		}
 		e, err := Codex{}.Refresh(context.Background(), c)
 		if err != nil || e.Name != step.write || e.NameSource != step.source {
 			t.Errorf("Refresh once the index says %q = name %q from %q, %v; want it from %q", step.write, e.Name, e.NameSource, err, step.source)
+		}
+	}
+	// Codex titles a thread itself in its first turn, at times just after it was named.
+	for _, row := range []struct {
+		before string // the name the index held before the chat's own
+		at     string
+		source string
+	}{{"", "2026-01-02T10:00:30Z", "engine"}, {"", "2026-01-02T10:00:31Z", "user"}, {"first title", "2026-01-02T10:00:01Z", "user"}, {"", "x", "user"}} {
+		index := ""
+		for _, line := range [][2]string{{row.before, "2026-01-02T09:59:59Z"}, {"born", "2026-01-02T10:00:00Z"}, {"titled", row.at}} {
+			if line[0] != "" {
+				index += fmt.Sprintf(`{"id":%q,"thread_name":%q,"updated_at":%q}`+"\n", c.SessionID, line[0], line[1])
+			}
+		}
+		if err := os.WriteFile(filepath.Join(c.Home, "session_index.jsonl"), []byte(index), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		e, err := Codex{}.Refresh(context.Background(), c)
+		if err != nil || e.Name != "titled" || e.NameSource != row.source {
+			t.Errorf("Refresh of a title written at %s, after %q = name %q from %q, %v; want it from %q", row.at, row.before, e.Name, e.NameSource, err, row.source)
 		}
 	}
 }

@@ -19,10 +19,11 @@ type inputScreen struct {
 	keys             []string
 	fail             map[string]int // the key whose next send lands and errors, that many times
 	drop             bool           // that send does not land
+	stale            bool           // the screen does not show what was typed yet
 }
 
 func (s *inputScreen) Capture(context.Context, terminal.Ref, int) (string, error) {
-	if s.draft == "" {
+	if s.draft == "" || s.stale {
 		return s.screen(s.ghost), nil
 	}
 	return s.screen(s.draft), nil
@@ -89,6 +90,7 @@ func TestCodexInputIsTheOneBeneathAPromotion(t *testing.T) {
 }
 
 func TestInputFreeTellsADraftFromASuggestion(t *testing.T) {
+	looks.Clear() // of an earlier run in this process
 	for i, row := range []struct {
 		name         string
 		eng          Engine
@@ -169,8 +171,30 @@ func TestDialogNamesWhatHoldsANewChat(t *testing.T) {
 	}
 }
 
+// A screen that is slow to show the "/" says nothing of a draft: the next look asks again.
+func TestInputFreeAsksAgainWhereTheScreenWasSlow(t *testing.T) {
+	looks.Clear()
+	wait := echoWait
+	echoWait = 60 * time.Millisecond
+	t.Cleanup(func() { echoWait = wait })
+	b := &inputScreen{screen: codexRuledScreen, ghost: "Ask Codex to do anything", stale: true}
+	var got []bool
+	for range 3 {
+		free, err := InputFree(context.Background(), Codex{}, b, "slow:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, free)
+		b.stale = len(got) < 2
+	}
+	if fmt.Sprint(got) != "[false false true]" || strings.Join(b.keys, " ") != "/ BSpace / BSpace" {
+		t.Errorf("InputFree = %v, keys %q; want [false false true], / BSpace / BSpace", got, b.keys)
+	}
+}
+
 // A probe whose send fails must not leave its "/" in the input.
 func TestInputFreeTakesBackAProbeWhoseSendFails(t *testing.T) {
+	looks.Clear() // of an earlier run in this process
 	for i, row := range []struct {
 		name, key string
 		drop      bool

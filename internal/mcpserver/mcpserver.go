@@ -34,7 +34,7 @@ func Serve(ctx context.Context, reg *registry.Registry, eng engine.Engine, host 
 	server := mcp.NewServer(&mcp.Implementation{Name: "crosschat", Version: version}, nil)
 	var model, verbTools []*mcp.Tool
 	modelHandlers := map[string]mcp.ToolHandler{}
-	for _, spec := range tools.Specs {
+	for _, spec := range tools.Listed() {
 		t := &mcp.Tool{Name: spec.Name, Description: spec.Description, InputSchema: spec.InputSchema}
 		model = append(model, t)
 		modelHandlers[spec.Name] = handler(reg, eng, host, hostErr, spec.Name)
@@ -63,8 +63,12 @@ func Serve(ctx context.Context, reg *registry.Registry, eng engine.Engine, host 
 	})
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if host != nil {
+	waked := make(chan struct{})
+	if host == nil {
+		close(waked)
+	} else {
 		go func() {
+			defer close(waked)
 			err := waker.Run(ctx, reg, eng, *host, eng.Wake, waker.PerformOf(eng))
 			if err != nil && !errors.Is(err, context.Canceled) {
 				jsonlog.Error("mcp", "waker stopped", "engine", eng.Name(), "error", err.Error())
@@ -76,6 +80,8 @@ func Serve(ctx context.Context, reg *registry.Registry, eng engine.Engine, host 
 		}()
 	}
 	err := server.Run(ctx, transport)
+	cancel()
+	<-waked // a delivery on its way is marked before the process ends
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}

@@ -36,6 +36,7 @@ func Run(m *testing.M) int {
 		"USER":                         "tester",
 		"CROSSCHAT_WORKER_BIN":         "/usr/bin/true", // a worker never re-runs the test binary
 		"CROSSCHAT_CHAT":               "",
+		"CROSSCHAT_ENV":                "",
 		"CROSSCHAT_SESSION":            "",
 		"CROSSCHAT_OFF":                "",
 		"CODEX_THREAD_ID":              "",

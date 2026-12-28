@@ -91,11 +91,12 @@ async function waitFor(what, cond) {
 const reset = () => fs.rmSync(logFile, { force: true });
 
 function fakeClient(over = {}) {
-  const calls = { promptAsync: [], messages: [], abort: [], update: [], publish: [] };
+  const calls = { promptAsync: [], messages: [], abort: [], update: [], publish: [], create: [] };
   return {
     calls,
     tui: { publish: async (a) => void calls.publish.push(a) },
     session: {
+      create: async (a) => (calls.create.push(a), { data: { id: SID } }),
       abort: async (a) => void calls.abort.push(a),
       update: async (a) => void calls.update.push(a),
       promptAsync: over.promptAsync || (async (a) => void calls.promptAsync.push(a)),
@@ -155,6 +156,28 @@ test("a title set before the first prompt is a person's", async () => {
   await hooks.dispose();
   await waitFor("watch closed", () => fakeLines().some((l) => l.closed));
   assert.deepEqual(watchLines().at(-1), { op: "title", session: SID, title: "Mine", renamed: true });
+});
+
+test("OpenCode's own title landing after crosschat named the session is no person's", async () => {
+  reset();
+  const hooks = await load({ client: fakeClient({ messages }) });
+  const updated = fixture("session.updated.json");
+  const chat = fixture("chat.message.json");
+  await hooks.event({ event: fixture("session.created.json") });
+  await hooks["chat.message"](chat.inp, { parts: [{ type: "text", text: "hi" }] });
+  await emit(hooks, { op: "do", id: 1, kind: "rename", arg: "Plan" });
+  await waitFor("ack of the rename", () => acks().length === 1);
+  for (const title of ["Plan", "Greeting", "Mine"]) {
+    updated.properties.info.title = title;
+    await hooks.event({ event: updated });
+  }
+  await hooks.dispose();
+  await waitFor("watch closed", () => fakeLines().some((l) => l.closed));
+  assert.deepEqual(watchLines().filter((l) => l.op === "title"), [
+    { op: "title", session: SID, title: "Plan" },
+    { op: "title", session: SID, title: "Greeting" },
+    { op: "title", session: SID, title: "Mine", renamed: true },
+  ]);
 });
 
 test("a session created with no title still has its later titles sent", async () => {
@@ -325,6 +348,33 @@ test("do lines run the client's own calls and are acked, interrupt aborts and ac
   await hooks.dispose();
 });
 
+test("a command line runs as a session call when the server has one, and is refused as the screen's own otherwise", async () => {
+  reset();
+  const ran = [];
+  const client = fakeClient({ messages: [{ info: { role: "assistant", providerID: "p", modelID: "m" } }, { info: { role: "user" } }] });
+  client.command = { list: async () => ({ data: [{ name: "review" }, { name: "broken" }] }) };
+  client.session.command = async (a) => (ran.push(a), a.body.command === "broken" ? { error: "no agent" } : {});
+  client.session.summarize = async (a) => void ran.push(a);
+  const hooks = await load({ client });
+  for (const [id, arg] of ["/compact", "/review the pier\nand dock", "/new", "/broken", "review"].entries()) {
+    await emit(hooks, { op: "do", id: id + 1, kind: "command", arg });
+    await waitFor(`ack of ${arg}`, () => acks().length === id + 1);
+  }
+  assert.deepEqual(acks(), [
+    { op: "ack", id: 1, ok: true },
+    { op: "ack", id: 2, ok: true },
+    { op: "ack", id: 3, ok: false, error: "/new is a command of the screen alone", no_route: true },
+    { op: "ack", id: 4, ok: false, error: "no agent" },
+    { op: "ack", id: 5, ok: false, error: '"review" is no slash command' },
+  ]);
+  assert.deepEqual(ran, [
+    { path: { id: SID }, body: { providerID: "p", modelID: "m" } },
+    { path: { id: SID }, body: { command: "review", arguments: "the pier\nand dock" } },
+    { path: { id: SID }, body: { command: "broken", arguments: "" } },
+  ]);
+  await hooks.dispose();
+});
+
 test("a permission or question the session waits on is a waiting line, its answer the end of it, a sub-agent's none", async () => {
   reset();
   const hooks = await load({ client: fakeClient() });
@@ -374,6 +424,7 @@ test("the config hook registers each commands/*.md as a crosschat-{name} command
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "crosschat-oc-cmd-"));
   try {
     fs.mkdirSync(path.join(home, "commands"));
+    fs.cpSync(fileURLToPath(new URL("./libexec", import.meta.url)), path.join(home, "libexec"), { recursive: true }); // a spawn that finds no launcher leaves its timeout running: 60 s more for this file
     fs.writeFileSync(path.join(home, "commands", "branch.md"), '---\ndescription: "Forks this chat."\nargument-hint: "[x]"\n---\n\n# Branch\n\nArguments: $ARGUMENTS\n\n"${CLAUDE_PLUGIN_ROOT}/libexec/crosschat" branch\n');
     fs.writeFileSync(path.join(home, "commands", "plain.md"), "no frontmatter\n");
     fs.copyFileSync(fileURLToPath(new URL("./opencode.js", import.meta.url)), path.join(home, "opencode.js"));
@@ -397,16 +448,20 @@ test("the config hook registers each commands/*.md as a crosschat-{name} command
   await hooks.dispose();
 });
 
-test("a process crosschat opened on a session starts it at once, one that forks it or no crosschat chat does not", async () => {
+test("a process crosschat opened on a session starts it at once, one that forks it or no crosschat chat does not, and one with neither session nor prompt gets a session, shown", async () => {
   const argv = process.argv;
+  let made;
+  const none = [[], []];
   const startsFor = async (args, chat) => {
     reset();
     process.argv = [...argv, ...args];
     if (chat) process.env.CROSSCHAT_CHAT = chat;
     try {
-      const hooks = await load({ client: fakeClient() });
+      const client = fakeClient();
+      const hooks = await load({ client });
       await hooks["chat.message"](fixture("chat.message.json").inp, { parts: [{ type: "text", text: "say" }] });
       await waitFor("the prompt line", () => watchLines().some((l) => l.op === "prompt"));
+      made = [client.calls.create, client.calls.publish.slice(0, 1)];
       await hooks.dispose();
       return watchLines().map((l) => [l.op, l.session, l.chat]);
     } finally {
@@ -417,5 +472,42 @@ test("a process crosschat opened on a session starts it at once, one that forks 
   assert.deepEqual(await startsFor(["-s", "ses_resumed"], "c1"), [["start", "ses_resumed", "c1"], ["prompt", SID, undefined]]);
   assert.deepEqual(await startsFor(["--session=ses_resumed"], "c1"), [["start", "ses_resumed", "c1"], ["prompt", SID, undefined]]);
   assert.deepEqual(await startsFor(["-s", "ses_resumed", "--fork"], "c1"), [["prompt", SID, "c1"]]);
+  assert.deepEqual(made, none);
   assert.deepEqual(await startsFor(["-s", "ses_resumed"], ""), [["prompt", SID, undefined]]);
+  assert.deepEqual(await startsFor(["--prompt=say run"], "c1"), [["prompt", SID, "c1"]]);
+  assert.deepEqual(made, none);
+  assert.deepEqual(await startsFor([], ""), [["prompt", SID, undefined]]);
+  assert.deepEqual(made, none);
+  assert.deepEqual(await startsFor(["-m", "p/m"], "c1"), [["prompt", SID, "c1"]]);
+  assert.deepEqual(made, [[{ body: {} }], [{ body: { type: "tui.session.select", properties: { sessionID: SID } } }]]);
+
+  // a process whose arguments cannot be read may hold a session: none is made
+  const bin = fs.mkdtempSync(path.join(dir, "noargs-"));
+  fs.writeFileSync(path.join(bin, "ps"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const PATH = process.env.PATH;
+  process.env.PATH = `${bin}:${PATH}`;
+  try {
+    await startsFor([], "c1");
+    assert.deepEqual(made, none);
+  } finally {
+    process.env.PATH = PATH;
+  }
+
+  // a screen that refuses the first select is asked again
+  reset();
+  process.argv = [...argv, "-m", "p/m"];
+  process.env.CROSSCHAT_CHAT = "c1";
+  try {
+    const client = fakeClient();
+    let selects = 0;
+    client.tui.publish = async () => {
+      if (++selects === 1) throw new Error("no screen yet");
+    };
+    const hooks = await load({ client });
+    await waitFor("a second select", () => selects >= 2);
+    await hooks.dispose();
+  } finally {
+    process.argv = argv;
+    delete process.env.CROSSCHAT_CHAT;
+  }
 });

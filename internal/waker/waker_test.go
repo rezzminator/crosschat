@@ -3,6 +3,7 @@ package waker
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -178,7 +180,7 @@ func TestRunRecordsTheResumedSessionAndDeliversItsQueuedMail(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
-	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "codex", SessionID: "thread-1", HostPID: 1, HostStart: "an earlier host"})
+	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "codex", SessionID: "thread-1", HostPID: 1, HostStart: "an earlier host", Terminal: "tmux:/work/old.sock:%0"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,18 +190,30 @@ func TestRunRecordsTheResumedSessionAndDeliversItsQueuedMail(t *testing.T) {
 	if _, err := reg.Send(ctx, chat, nil, "tester", "queued while ended", false); err != nil {
 		t.Fatal(err)
 	}
-	host := self(t)
+	resumed := exec.Command("sleep", "600")
+	resumed.Env = []string{"PATH=" + os.Getenv("PATH"), "TMUX=/work/new.sock,1,0", "TMUX_PANE=%7"}
+	if err := resumed.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resumed.Process.Kill(); _ = resumed.Wait() }()
+	start, err := proc.Start(resumed.Process.Pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := proc.Process{PID: resumed.Process.Pid, Start: start}
+	// Linux shows no environment for a moment while a program is loaded.
+	waitFor(t, "the resumed process to show its environment", func() bool { env, err := proc.Env(host.PID); return err == nil && env["TMUX_PANE"] == "%7" })
 	got := make(chan string, 4)
 	done := make(chan error, 1)
 	go func() {
 		done <- Run(ctx, reg, resumerEngine{fakeEngine{name: "codex"}, "thread-1"}, host, func(_ context.Context, c registry.Chat, text string) error {
-			got <- c.ChatID + "|" + c.State + "|" + strings.SplitN(text, "\n", 2)[0]
+			got <- c.ChatID + "|" + c.State + "|" + c.Terminal + "|" + strings.SplitN(text, "\n", 2)[0]
 			return nil
 		}, noPerform)
 	}()
 	select {
 	case line := <-got:
-		if want := chat.ChatID + "|idle|queued while ended"; line != want {
+		if want := chat.ChatID + "|idle|tmux:/work/new.sock:%7|queued while ended"; line != want {
 			t.Fatalf("injected %q; want %q", line, want)
 		}
 	case <-time.After(10 * time.Second):
@@ -233,7 +247,7 @@ func TestPassRefreshesThenDeliversOrReleases(t *testing.T) {
 	}
 	eng := fakeEngine{name: "claude", refresh: registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: "p1", Name: "renamed", NameSource: "user"}}
 	refused := func(context.Context, registry.Chat, string) error { return fmt.Errorf("socket refused") }
-	if err := Pass(ctx, reg, eng, host, refused, noPerform, true); err == nil || err.Error() != "socket refused" {
+	if _, err := Pass(ctx, reg, eng, host, refused, noPerform, true); err == nil || err.Error() != "socket refused" {
 		t.Fatalf("Pass(refusing inject) = %v; want socket refused", err)
 	}
 	m, err := reg.Message(ctx, id)
@@ -243,8 +257,20 @@ func TestPassRefreshesThenDeliversOrReleases(t *testing.T) {
 	if c, err := reg.Get(ctx, chat.ChatID); err != nil || c.Name != "renamed" {
 		t.Fatalf("chat after refresh = %+v, %v; want name renamed", c, err)
 	}
+	// A wake cut by its own cancel still gives the message back.
+	cut, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if _, err := Pass(cut, reg, eng, host, func(context.Context, registry.Chat, string) error {
+		cancel()
+		return errors.New("cut")
+	}, noPerform, false); err == nil {
+		t.Fatal("Pass(cancelled inject) = nil; want an error")
+	}
+	if m, err := reg.Message(ctx, id); err != nil || m.ClaimedAt != 0 || m.FailedReason != "cut" {
+		t.Fatalf("message of a cancelled wake = %+v, %v; want released with reason cut", m, err)
+	}
 	var got []string
-	if err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, func(_ context.Context, c registry.Chat, text string) error {
+	if _, err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, func(_ context.Context, c registry.Chat, text string) error {
 		got = append(got, c.SessionID+": "+text)
 		return nil
 	}, noPerform, false); err != nil {
@@ -264,7 +290,7 @@ func TestPassRefreshesThenDeliversOrReleases(t *testing.T) {
 	}
 	sent := 0
 	for range 2 {
-		if err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, func(context.Context, registry.Chat, string) error {
+		if _, err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, func(context.Context, registry.Chat, string) error {
 			sent++
 			return fmt.Errorf("wake: %w", terminal.ErrUnconfirmed)
 		}, noPerform, false); err != nil {
@@ -345,7 +371,7 @@ func TestPassPerformsOpsInterruptsFiresSchedulesAndLeavesHeadlessMail(t *testing
 			}
 			var askErr error
 			waitFor(t, "the rename op answered", func() bool {
-				if err := Pass(ctx, reg, eng, host, inject, perform, false); err != nil {
+				if _, err := Pass(ctx, reg, eng, host, inject, perform, false); err != nil {
 					t.Fatal(err)
 				}
 				select {
@@ -426,7 +452,7 @@ type inputEngine struct{ fakeEngine }
 
 func (inputEngine) Input(screen string) (string, bool) { return screen, true }
 
-func TestDeliverTypesACommandIntoTheChatsOwnInput(t *testing.T) {
+func TestDeliverRunsACommandInTheEngineElseTypesIt(t *testing.T) {
 	ctx := context.Background()
 	defer func(f func(terminal.Ref, proc.Process) (terminal.Backend, error)) { registry.TerminalFor = f }(registry.TerminalFor)
 	host := self(t)
@@ -442,10 +468,15 @@ func TestDeliverTypesACommandIntoTheChatsOwnInput(t *testing.T) {
 		{"unconfirmed", "tmux:/s:%2", "", terminal.ErrUnconfirmed, []string{"/compact keep the plan"}, true, 1, "sent, not confirmed"},
 		{"a draft", "tmux:/s:%3", "half a", nil, nil, false, 0, engine.ErrInputHeld.Error()},
 		{"no terminal", "", "", nil, nil, false, 1, `a command is typed into the chat's own terminal: no terminal: ""`},
+		{"run by the engine", "tmux:/s:%4", "half a", nil, nil, true, 1, ""},
+		{"run by the engine, unanswered", "tmux:/s:%5", "", nil, nil, true, 1, "run: sent, not confirmed"},
+		{"failed in the engine", "tmux:/s:%6", "", nil, nil, false, 1, "the engine is down"},
 	} {
 		t.Run(row.name, func(t *testing.T) {
-			reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
-			c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start, Terminal: row.terminal})
+			dir := t.TempDir()
+			reg := openAt(t, filepath.Join(dir, "crosschat.db"))
+			// a pane of this run alone: engine remembers what each pane's input held
+			c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start, Terminal: strings.Replace(row.terminal, "/s", dir, 1)})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -461,8 +492,22 @@ func TestDeliverTypesACommandIntoTheChatsOwnInput(t *testing.T) {
 				return paneBackend{screen: row.screen, err: row.err, typed: &typed}, nil
 			}
 			inject := func(context.Context, registry.Chat, string) error { return fmt.Errorf("injected a command") }
-			err = Pass(ctx, reg, inputEngine{fakeEngine{name: "claude"}}, host, inject, noPerform, false)
-			if (err != nil) != (row.terminal == "") {
+			perform := func(_ context.Context, _ registry.Chat, kind, arg string) error {
+				if kind != "command" || arg != "/compact keep the plan" {
+					return fmt.Errorf("performed %s %q", kind, arg)
+				}
+				switch row.name {
+				case "run by the engine":
+					return nil
+				case "run by the engine, unanswered":
+					return fmt.Errorf("run: %w", terminal.ErrUnconfirmed)
+				case "failed in the engine":
+					return errors.New("the engine is down")
+				}
+				return &engine.ErrNoRoute{Engine: "claude", What: "run " + arg, Why: "typed only"}
+			}
+			_, err = Pass(ctx, reg, inputEngine{fakeEngine{name: "claude"}}, host, inject, perform, false)
+			if (err != nil) != (!row.delivered && row.attempts == 1) {
 				t.Fatalf("Pass = %v", err)
 			}
 			m, err := reg.Message(ctx, id)
@@ -496,7 +541,7 @@ func TestAnAnswerGivenDuringTheInjectionComesAfterTheDelivery(t *testing.T) {
 		}
 		return nil
 	}
-	if err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, inject, noPerform, false); err != nil {
+	if _, err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, inject, noPerform, false); err != nil {
 		t.Fatal(err)
 	}
 	m, err := reg.Message(ctx, id)
@@ -571,7 +616,7 @@ func TestPassServesEveryChatOfASharedServersHome(t *testing.T) {
 	}
 	took := map[string]int{}
 	for range 2 { // the second pass serves the chats the first took over
-		if err := Pass(ctx, reg, sharerEngine{fakeEngine{name: "codex"}}, self(t), func(_ context.Context, c registry.Chat, _ string) error {
+		if _, err := Pass(ctx, reg, sharerEngine{fakeEngine{name: "codex"}}, self(t), func(_ context.Context, c registry.Chat, _ string) error {
 			took[c.ChatID]++
 			_, err := reg.Send(ctx, c, nil, "tester", "again", false)
 			return err
@@ -623,7 +668,7 @@ func TestAnAnswerAfterAnInterruptComesAfterTheDelivery(t *testing.T) {
 		_, err := record(registry.Event{Kind: registry.Stop, Answer: "yes"})
 		return err
 	}
-	if err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, inject, stop, false); err != nil {
+	if _, err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, inject, stop, false); err != nil {
 		t.Fatal(err)
 	}
 	m, err := reg.Message(ctx, id)
@@ -669,7 +714,7 @@ func TestPassOfASharedServerServesPastAChatItCannotRead(t *testing.T) {
 		ids = append(ids, id)
 	}
 	inject := func(context.Context, registry.Chat, string) error { return nil }
-	err = Pass(ctx, reg, sharerEngine{fakeEngine{name: "codex"}}, self(t), inject, noPerform, false)
+	_, err = Pass(ctx, reg, sharerEngine{fakeEngine{name: "codex"}}, self(t), inject, noPerform, false)
 	if err == nil || !strings.Contains(err.Error(), "read the adapter of codex process") {
 		t.Errorf("Pass = %v; want the unreadable adapter named", err)
 	}
@@ -677,5 +722,242 @@ func TestPassOfASharedServerServesPastAChatItCannotRead(t *testing.T) {
 	fine, ferr := reg.Message(ctx, ids[1])
 	if berr != nil || ferr != nil || broken.DeliveredAt != 0 || fine.DeliveredAt == 0 {
 		t.Fatalf("broken %+v %v, fine %+v %v; want the fine chat's mail delivered alone", broken, berr, fine, ferr)
+	}
+}
+
+// The bell is answered at once however long the loop rests; mail no bell tells
+// of is found by the look at the end of the rest, by the database's change.
+func TestRunTakesMailOnTheBellAndAtTheEndOfItsRest(t *testing.T) {
+	defer func(r, e time.Duration) { rest, refreshEvery = r, e }(rest, refreshEvery)
+	refreshEvery = time.Hour
+	for _, row := range []struct {
+		name string
+		rest time.Duration
+		rung bool
+	}{{"rung", time.Hour, true}, {"never rung", 20 * time.Millisecond, false}} {
+		t.Run(row.name, func(t *testing.T) {
+			rest = row.rest
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			reg, host := openAt(t, filepath.Join(t.TempDir(), "crosschat.db")), self(t)
+			chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start})
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() {
+				done <- Run(ctx, reg, fakeEngine{name: "claude"}, host, func(context.Context, registry.Chat, string) error { return nil }, noPerform)
+			}()
+			waitFor(t, "the waker recorded as the adapter", func() bool {
+				a, err := reg.Adapter(ctx, "claude", host)
+				return err == nil && a.PID == host.PID
+			})
+			if !row.rung { // the bell goes to a process that is gone
+				if err := reg.Load(ctx, "claude", host, proc.Process{PID: host.PID, Start: host.Start + "1"}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// The first can fall into the loop's first pass; the others find it at rest.
+			for i := range 4 {
+				id, err := reg.Send(ctx, chat, nil, "tester", fmt.Sprint("message ", i), false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, fmt.Sprintf("message %d delivered", i), func() bool {
+					m, err := reg.Message(ctx, id)
+					return err == nil && m.DeliveredAt != 0
+				})
+			}
+			cancel()
+			if err := <-done; err != context.Canceled {
+				t.Fatalf("Run = %v; want context.Canceled", err)
+			}
+		})
+	}
+}
+
+// A waker told to stop while a message goes in still marks it: released, it
+// would go in twice.
+func TestAStoppedWakerMarksTheMessageItHadPutIn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg, host := openAt(t, filepath.Join(t.TempDir(), "crosschat.db")), self(t)
+	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := reg.Send(ctx, chat, nil, "tester", "hello", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = Run(ctx, reg, fakeEngine{name: "claude"}, host, func(context.Context, registry.Chat, string) error {
+		cancel()
+		return nil
+	}, noPerform)
+	if err != context.Canceled {
+		t.Fatalf("Run = %v; want context.Canceled", err)
+	}
+	if m, err := reg.Message(context.Background(), id); err != nil || m.DeliveredAt == 0 {
+		t.Fatalf("message put in as the waker stopped = %+v, %v; want delivered", m, err)
+	}
+}
+
+// passCounter counts the loop's looks: each asks whether its server is shared.
+type passCounter struct {
+	fakeEngine
+	passes *atomic.Int64
+}
+
+func (c passCounter) SharedServer(proc.Process) bool { c.passes.Add(1); return false }
+
+// The bell alone is a reason to look: no file's time decides whether it counts.
+func TestRunLooksOnTheBellWithNothingWritten(t *testing.T) {
+	defer func(r, e time.Duration) { rest, refreshEvery = r, e }(rest, refreshEvery)
+	rest, refreshEvery = time.Hour, time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg, host := openAt(t, filepath.Join(t.TempDir(), "crosschat.db")), self(t)
+	eng := passCounter{fakeEngine{name: "claude"}, new(atomic.Int64)}
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, reg, eng, host, eng.Wake, noPerform) }()
+	for looks := range int64(3) {
+		waitFor(t, fmt.Sprintf("look %d", looks+1), func() bool { return eng.passes.Load() > looks })
+		if err := proc.Signal(host.PID, host.Start, registry.Bell); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cancel()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("Run = %v; want context.Canceled", err)
+	}
+}
+
+// A schedule is fired when it is due, with nothing written and no bell then.
+func TestRunFiresAScheduleWhenItIsDue(t *testing.T) {
+	defer func(r, e time.Duration) { rest, refreshEvery = r, e }(rest, refreshEvery)
+	rest, refreshEvery = time.Hour, time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	reg, host := openAt(t, filepath.Join(t.TempDir(), "crosschat.db")), self(t)
+	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := time.Now().Add(400 * time.Millisecond)
+	if _, err := reg.AddSchedule(ctx, registry.Schedule{ToChat: chat.ChatID, Body: "due", NextAt: due.UnixMilli()}); err != nil {
+		t.Fatal(err)
+	}
+	put := make(chan time.Time, 1)
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, reg, fakeEngine{name: "claude"}, host, func(context.Context, registry.Chat, string) error {
+			put <- time.Now()
+			return nil
+		}, noPerform)
+	}()
+	select {
+	case at := <-put:
+		if at.UnixMilli() < due.UnixMilli() {
+			t.Errorf("fired %v before it was due", due.Sub(at))
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("not fired within 10s")
+	}
+	cancel()
+	if err := <-done; err != context.Canceled {
+		t.Fatalf("Run = %v; want context.Canceled", err)
+	}
+}
+
+func TestPassSaysHowLongTheLoopMayRest(t *testing.T) {
+	defer func(d time.Duration) { refreshEvery = d }(refreshEvery)
+	refreshEvery = time.Hour
+	ctx := context.Background()
+	for _, row := range []struct {
+		name   string
+		inject error
+		mail   bool
+		passes int
+		due    time.Duration // of a schedule from now, 0 for none
+		want   time.Duration // to the minute, a tick exactly
+	}{
+		{"nothing waits", nil, false, 1, 0, time.Hour},
+		{"mail went in", nil, true, 1, 0, time.Hour},
+		{"mail waits for a free input", engine.ErrInputHeld, true, 1, 0, tick},
+		{"mail refused, tried again", errors.New("refused"), true, registry.WakeAttempts - 1, 0, tick},
+		{"mail refused for good", errors.New("refused"), true, registry.WakeAttempts, 0, time.Hour},
+		{"a schedule before the next refresh", nil, false, 1, 30 * time.Minute, 30 * time.Minute},
+		{"a schedule after the next refresh", nil, false, 1, 2 * time.Hour, time.Hour},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			reg, host := openAt(t, filepath.Join(t.TempDir(), "crosschat.db")), self(t)
+			chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start})
+			if err == nil && row.mail {
+				_, err = reg.Send(ctx, chat, nil, "tester", "hello", false)
+			}
+			if err == nil && row.due != 0 {
+				_, err = reg.AddSchedule(ctx, registry.Schedule{ToChat: chat.ChatID, Body: "later", NextAt: time.Now().Add(row.due).UnixMilli()})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var next time.Duration
+			for range row.passes {
+				// A refused message is an error of the pass, which still says when to look again.
+				if next, err = Pass(ctx, reg, fakeEngine{name: "claude"}, host, func(context.Context, registry.Chat, string) error { return row.inject }, noPerform, false); err != nil && err.Error() != "refused" {
+					t.Fatal(err)
+				}
+			}
+			if next != row.want && next.Round(time.Minute) != row.want {
+				t.Fatalf("Pass rests %v; want %v", next, row.want)
+			}
+		})
+	}
+}
+
+// A reap that fails stops nothing else of the pass, and is returned by it,
+// a quiet one too.
+func TestPassServesPastAReapThatFails(t *testing.T) {
+	ctx := context.Background()
+	for _, row := range []struct {
+		name  string
+		mail  bool
+		wrote int
+	}{{"mail waiting", true, 1}, {"nothing waiting", false, 0}} {
+		t.Run(row.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "crosschat.db")
+			reg := openAt(t, path)
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			host := self(t)
+			pane, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "pane", HostPID: host.PID, HostStart: host.Start})
+			if err != nil {
+				t.Fatal(err)
+			}
+			headless, err := reg.Mint(ctx, registry.Chat{Engine: "claude", Hosting: registry.HostingHeadless})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("UPDATE chat SET runner_pid = ?, runner_start = ? WHERE chat_id = ?", host.PID, host.Start+"1", headless.ChatID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("CREATE TRIGGER stuck BEFORE UPDATE OF runner_pid ON chat BEGIN SELECT RAISE(FAIL, 'runner stuck'); END"); err != nil {
+				t.Fatal(err)
+			}
+			if row.mail {
+				if _, err := reg.Send(ctx, pane, nil, "tester", "hi", false); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wrote := 0
+			inject := func(context.Context, registry.Chat, string) error { wrote++; return nil }
+			_, err = Pass(ctx, reg, fakeEngine{name: "claude"}, host, inject, noPerform, false)
+			if err == nil || !strings.Contains(err.Error(), "runner stuck") || wrote != row.wrote {
+				t.Fatalf("Pass = %v with %d messages written; want the stuck runner named and %d", err, wrote, row.wrote)
+			}
+		})
 	}
 }

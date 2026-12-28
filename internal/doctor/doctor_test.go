@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/paths"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -60,10 +61,116 @@ func logRows() string {
 		"ok lock: the log takes no lock\nok log-size: every level file under 80% of 20 MiB\n"
 }
 
+// noSettings is the settings row where no file is.
+func noSettings() string { return "ok settings: no engine named in " + settingsFile() + "\n" }
+
+func settingsFile() string {
+	return filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "crosschat", "settings.json")
+}
+
 const newRows = "ok unclaimed-ops: none older than 10 s\n" +
 	"ok busy-headless-chats: every busy headless chat has a live runner\n" +
 	"ok overdue-schedules: none over 60 s late\n" +
 	"ok terminal: tmux is available\n"
+
+func TestSettingsRowSaysWhatCannotWork(t *testing.T) {
+	bin := filepath.Join(fakeTmux(t), "tmux")
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	path, home := settingsFile(), t.TempDir()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ file, want string }{
+		{`{"engines":{"claude":{"bin":"` + bin + `","homes":{"a":"` + home + `"},"default":"a"},"codex":{"bin":"tmux"}}}`, "ok settings: " + path + ": claude homes a, default a, started by " + bin + "; codex, started by tmux"},
+		{`{"engines":`, "FAIL settings: settings file " + path + ": unexpected EOF — fix: correct the file, or remove it; until then new chats start as if there were none"},
+		{`{"engines":{"opencode":{"bin":"gone","homes":{"a":"/no/such"}}}}`, "WARN settings: " + path + `: opencode bin: exec: "gone": executable file not found in $PATH; opencode takes no home; opencode home a: stat /no/such: no such file or directory — fix: correct the file`},
+	} {
+		if err := os.WriteFile(path, []byte(tc.file), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := settingsRow().String(); got != tc.want {
+			t.Errorf("settings row = %q; want %q", got, tc.want)
+		}
+	}
+}
+
+func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	home := map[string]string{"claude": t.TempDir(), "codex": t.TempDir()}
+	t.Setenv("CLAUDE_CONFIG_DIR", home["claude"])
+	t.Setenv("CODEX_HOME", home["codex"])
+	home["opencode"] = engine.Home("opencode")
+	other := t.TempDir()
+	const fix = " — fix: install it there: https://github.com/rezzminator/crosschat#install"
+	lacks := func(name string) string {
+		return "WARN plugin." + name + ": " + name + " does not have the crosschat plugin on, so its chats take no messages: "
+	}
+	start, err := proc.Start(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reg.Close()
+	self := proc.Process{PID: os.Getpid(), Start: start}
+	if err := reg.Load(ctx, "codex", self, self); err != nil {
+		t.Fatal(err)
+	}
+	joined := []registry.Chat{{Engine: "codex", Home: home["codex"], HostPID: self.PID, HostStart: start}, {Engine: "codex", Home: other, HostPID: self.PID, HostStart: start}, {Engine: "codex", Home: home["codex"]}, {Engine: "claude", Home: "/theirs"}}
+	refuses := `[ -d "$CODEX_HOME" ] && echo '[]' || { echo no home >&2; exit 1; }`
+	for _, row := range []struct {
+		name, engine string
+		says         string // the engine's command
+		settings     string
+		running      []registry.Chat
+		want         string
+	}{
+		{"on", "claude", `[ "$*" = "plugin list --json" ] && echo '[{"id":"x@y","enabled":true},{"id":"crosschat@shelf","version":"1.2.3","enabled":true}]'`, "", nil, "ok plugin.claude: " + home["claude"] + ": crosschat@shelf 1.2.3"},
+		{"off", "claude", `echo '[{"id":"crosschat@shelf","version":"1.2.3","enabled":false}]'`, "", nil, lacks("claude") + home["claude"] + fix},
+		{"another's", "claude", `echo '[{"id":"notcrosschat@shelf","version":"1","enabled":true}]'`, "", nil, lacks("claude") + home["claude"] + fix},
+		{"in one home of two", "claude", `case $CLAUDE_CONFIG_DIR in /w) echo '[]';; *) echo '[{"id":"crosschat@shelf","version":"1","enabled":true}]';; esac`, `{"engines":{"claude":{"homes":{"w":"/w"}}}}`, nil, lacks("claude") + "/w" + fix},
+		{"on", "codex", `[ "$*" = "mcp list --json" ] && echo '[{"name":"x"},{"name":"crosschat","enabled":true,"transport":{"command":"./x"}}]'`, "", nil, "ok plugin.codex: " + home["codex"] + ": MCP server ./x"},
+		{"off", "codex", `echo '[{"name":"crosschat","enabled":false}]'`, "", nil, lacks("codex") + home["codex"] + fix},
+		{"loaded by hand", "codex", `echo '[]'`, "", joined, "ok plugin.codex: " + home["codex"] + ": not in its list, loaded another way by 1 running chats; " + other + ": not in its list, loaded another way by 1 running chats"},
+		{"off in the home of a running chat", "codex", `[ "$CODEX_HOME" = ` + other + ` ] && echo '[]' || echo '[{"name":"crosschat","enabled":true}]'`, "", []registry.Chat{{Engine: "codex", Home: other}}, lacks("codex") + other + fix},
+		{"a home not made yet", "codex", refuses, `{"engines":{"codex":{"homes":{"w":"/w"}}}}`, joined[:1], "ok plugin.codex: " + home["codex"] + ": not in its list, loaded another way by 1 running chats"},
+		{"no home made yet", "codex", refuses, "gone", nil, lacks("codex") + "/gone (not made yet)" + fix},
+		{"by a path and by one with options", "opencode", `[ "$*" = "debug config" ] && echo '{"plugin":[["other",{}],["file:///c/crosschat",{"a":1}]]}'`, "", nil, "ok plugin.opencode: " + home["opencode"] + ": file:///c/crosschat"},
+		{"no plugin key", "opencode", `echo '{}'`, "", nil, lacks("opencode") + home["opencode"] + fix},
+		{"no answer to read", "opencode", `echo sorry`, "", nil, "WARN plugin.opencode: could not ask opencode for its plugins: " + home["opencode"] + ": opencode debug config: invalid character 's' looking for beginning of value"},
+	} {
+		dir := t.TempDir()
+		t.Setenv("PATH", dir)
+		if err := testjail.WriteExecutable(filepath.Join(dir, row.engine), []byte("#!/bin/sh\n"+row.says+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		os.Remove(settingsFile())
+		if row.settings == "gone" {
+			t.Setenv("CODEX_HOME", "/gone")
+		} else if row.settings != "" {
+			if err := os.MkdirAll(filepath.Dir(settingsFile()), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(settingsFile(), []byte(row.settings), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got := plugin(ctx, reg, row.engine, row.running).String(); got != row.want {
+			t.Errorf("%s, %s: %q\nwant %q", row.engine, row.name, got, row.want)
+		}
+		t.Setenv("CODEX_HOME", home["codex"])
+	}
+	// An engine whose chats run is asked about even when this process's PATH lacks it.
+	t.Setenv("PATH", t.TempDir())
+	os.Remove(settingsFile())
+	want := "WARN plugin.claude: could not ask claude for its plugins: " + home["claude"] + `: claude plugin list --json: exec: "claude": executable file not found in $PATH `
+	if got := plugin(ctx, reg, "claude", []registry.Chat{{Engine: "claude"}}).String(); got != want {
+		t.Errorf("claude, running and not on PATH: %q\nwant %q", got, want)
+	}
+}
 
 func TestRunReportsEachCheck(t *testing.T) {
 	testjail.HostTable(t)
@@ -78,7 +185,7 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, io.Discard, false, "1.2.3", db, logSince)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
-			"ok database: " + db + ", schema 5\n" +
+			"ok database: " + db + ", schema 5\n" + noSettings() +
 			"ok last-event.claude: never seen (0 running chats)\n" +
 			"ok last-event.codex: never seen (0 running chats)\n" +
 			"ok last-event.opencode: never seen (0 running chats)\n" +
@@ -88,6 +195,9 @@ func TestRunReportsEachCheck(t *testing.T) {
 			"ok missing-sessions.claude: all 0 running sessions recorded\n" +
 			"ok missing-sessions.codex: not checked: codex keeps no list of running sessions crosschat can read\n" +
 			"ok missing-sessions.opencode: not checked: opencode keeps no list of running sessions crosschat can read\n" +
+			"ok plugin.claude: claude is not on PATH; not needed unless you use it\n" +
+			"ok plugin.codex: codex is not on PATH; not needed unless you use it\n" +
+			"ok plugin.opencode: opencode is not on PATH; not needed unless you use it\n" +
 			"ok unclaimed-messages: none older than 60 s\n" + newRows +
 			"ok codex-queue: codex is not on PATH; not needed unless you use Codex\n" + logRows()
 		if code != 0 || out.String() != want {
@@ -120,7 +230,7 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, io.Discard, false, "1.2.3", db, logSince)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
-			"ok database: " + db + ", schema 5\n" +
+			"ok database: " + db + ", schema 5\n" + noSettings() +
 			"WARN last-event.claude: 2026-01-02 03:04:05 (1 running chats); nothing captured in 24 h — fix: check that the crosschat plugin's hooks are enabled in claude\n" +
 			"ok last-event.codex: never seen (0 running chats)\n" +
 			"ok last-event.opencode: never seen (0 running chats)\n" +
@@ -130,6 +240,9 @@ func TestRunReportsEachCheck(t *testing.T) {
 			"WARN missing-sessions.claude: 1 of 1 running sessions are not recorded: unrecorded — fix: enable the crosschat plugin in those sessions; each is recorded at its next event\n" +
 			"ok missing-sessions.codex: not checked: codex keeps no list of running sessions crosschat can read\n" +
 			"ok missing-sessions.opencode: not checked: opencode keeps no list of running sessions crosschat can read\n" +
+			"WARN plugin.claude: could not ask claude for its plugins: " + home + `: claude plugin list --json: exec: "claude": executable file not found in $PATH ` + "\n" +
+			"WARN plugin.codex: codex does not have the crosschat plugin on, so its chats take no messages: " + engine.Home("codex") + " (not made yet) — fix: install it there: https://github.com/rezzminator/crosschat#install\n" +
+			"ok plugin.opencode: opencode is not on PATH; not needed unless you use it\n" +
 			"ok unclaimed-messages: none older than 60 s\n" + newRows +
 			"WARN codex-queue: " + codex + " queue --help failed: exit status 2: unknown subcommand queue — fix: update Codex; crosschat wakes Codex chats with codex queue\n" + logRows()
 		if code != 0 || out.String() != want {
@@ -141,11 +254,11 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, io.Discard, true, "1.2.3", filepath.Join(t.TempDir(), "crosschat.db"), logSince)
 		var rows []Row
-		if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 22 {
-			t.Fatalf("Run --json output = %s, %v; want 22 rows", out.String(), err)
+		if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 26 {
+			t.Fatalf("Run --json output = %s, %v; want 26 rows", out.String(), err)
 		}
-		if want := (Row{"ok", "codex-queue", codex + " queue is available", ""}); code != 0 || rows[16] != want {
-			t.Fatalf("Run --json = %d, row 17 %+v; want 0, %+v", code, rows[16], want)
+		if want := (Row{"ok", "codex-queue", codex + " queue is available", ""}); code != 0 || rows[20] != want {
+			t.Fatalf("Run --json = %d, row 21 %+v; want 0, %+v", code, rows[20], want)
 		}
 	})
 	t.Run("database cannot open", func(t *testing.T) {

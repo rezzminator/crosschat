@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -24,12 +25,16 @@ import (
 )
 
 // Codex is the Codex adapter: one thread at a time per process, named in
-// {home}/session_index.jsonl, woken by `codex queue`.
+// {home}/session_index.jsonl, woken through the app server that runs its
+// thread (codexserver.go), else by `codex queue`.
 type Codex struct{}
 
 const (
 	// codexIndexTail is how much of the session index Refresh reads from its end.
 	codexIndexTail = 64 << 10
+	// codexTitleWait is how long after a chat was named Codex's own title of
+	// its first turn may still land (0.5 s seen live).
+	codexTitleWait = 30 * time.Second
 )
 
 // codexQueueTimeout bounds one `codex queue` run; tests shorten it.
@@ -37,6 +42,12 @@ var codexQueueTimeout = 15 * time.Second
 
 // executableOf is the program path of a pid; tests replace it.
 var executableOf = proc.Executable
+
+// argsOf and environmentOf are the command line and the environment of a pid; tests replace them.
+var (
+	argsOf        = proc.Args
+	environmentOf = proc.Env
+)
 
 func (Codex) Name() string { return "codex" }
 
@@ -70,7 +81,11 @@ func (Codex) Host(ancestors []proc.Process, _ string) (proc.Process, error) {
 // runs the hooks and MCP children of every chat of its home whose screen was
 // started without --no-daemon: it is no one chat's process, and its
 // environment is that of the screen that started it first.
-func (Codex) SharedServer(host proc.Process) bool { return slices.Contains(host.Args, "app-server") }
+//
+// The server crosschat starts for one chat's screen is that chat's own process.
+func (Codex) SharedServer(host proc.Process) bool {
+	return slices.Contains(host.Args, "app-server") && !codexOwnServer(host.Args)
+}
 
 // CodexName is the thread_name of the last line of the session index in
 // home whose id is session, read from the last 64 KiB; "" when it has none.
@@ -79,11 +94,17 @@ func CodexName(home, session string) (string, error) {
 	if err != nil || len(names) == 0 {
 		return "", err
 	}
-	return names[0], nil
+	return names[0].name, nil
+}
+
+// codexNamed is one name the index gives a thread, at zero when its time is unreadable.
+type codexNamed struct {
+	name string
+	at   time.Time
 }
 
 // codexNames are the names the index's tail gives the thread, newest first.
-func codexNames(home, session string) ([]string, error) {
+func codexNames(home, session string) ([]codexNamed, error) {
 	lines, err := transcript.TailLines(filepath.Join(home, "session_index.jsonl"), codexIndexTail)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
@@ -91,14 +112,16 @@ func codexNames(home, session string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read codex session index: %w", err)
 	}
-	var names []string
+	var names []codexNamed
 	for i := len(lines) - 1; i >= 0; i-- {
 		var line struct {
 			ID         string `json:"id"`
 			ThreadName string `json:"thread_name"`
+			UpdatedAt  string `json:"updated_at"`
 		}
 		if json.Unmarshal(lines[i], &line) == nil && line.ID == session {
-			names = append(names, line.ThreadName)
+			at, _ := time.Parse(time.RFC3339Nano, line.UpdatedAt)
+			names = append(names, codexNamed{line.ThreadName, at})
 		}
 	}
 	return names, nil
@@ -108,11 +131,19 @@ func codexNames(home, session string) ([]string, error) {
 // a resumed thread until its first prompt, so mail queued for it would wait
 // for the user without this. `resume --last` and the picker name no thread.
 func (Codex) Resumed(host proc.Process) string {
-	for i, a := range host.Args {
+	args := host.Args
+	if codexOwnServer(args) {
+		env, err := environmentOf(host.PID)
+		if err != nil {
+			return ""
+		}
+		args = codexScreenArgs(env)
+	}
+	for i, a := range args {
 		if a != "resume" {
 			continue
 		}
-		for _, b := range host.Args[i+1:] {
+		for _, b := range args[i+1:] {
 			if _, err := uuid.Parse(b); err == nil {
 				return b
 			}
@@ -123,7 +154,8 @@ func (Codex) Resumed(host proc.Process) string {
 
 // Refresh reads the thread's name from the session index (Codex does not say
 // who named it, so the source is engine, but a name written after the one the
-// chat goes by is a person's /rename) and, for a busy chat, whether its
+// chat goes by is a person's /rename, unless it is the title Codex gives a
+// thread in its first turn) and, for a busy chat, whether its
 // rollout ends on an interrupted turn: an Escape fires no Stop hook, so the
 // rollout's turn_aborted is the only word that the turn is over.
 func (Codex) Refresh(ctx context.Context, c registry.Chat) (registry.Event, error) {
@@ -137,11 +169,11 @@ func (Codex) Refresh(ctx context.Context, c registry.Chat) (registry.Event, erro
 	}
 	var e registry.Event
 	switch {
-	case len(names) == 0 || names[0] == "":
-	case c.Name != "" && names[0] != c.Name && slices.Contains(names[1:], c.Name):
-		e = registry.Event{Name: names[0], NameSource: "user"}
-	case names[0] != c.Name || c.NameSource != "engine":
-		e = registry.Event{Name: names[0], NameSource: "engine"}
+	case len(names) == 0 || names[0].name == "":
+	case codexRenamed(c, names):
+		e = registry.Event{Name: names[0].name, NameSource: "user"}
+	case names[0].name != c.Name || c.NameSource != "engine":
+		e = registry.Event{Name: names[0].name, NameSource: "engine"}
 	}
 	// An Escape ends a turn, a waiting one too, with no Stop hook; a prompt
 	// typed after it is recorded before its task_started reaches the rollout.
@@ -159,6 +191,22 @@ func (Codex) Refresh(ctx context.Context, c registry.Chat) (registry.Event, erro
 	}
 	e.Kind, e.Engine, e.SessionID, e.HostPID, e.HostStart, e.Home = registry.Refresh, "codex", c.SessionID, c.HostPID, c.HostStart, home
 	return e, nil
+}
+
+// codexRenamed reports whether the newest of names is a person's /rename of c.
+// shortcut: Codex does not mark its own title, so a /rename typed within
+// codexTitleWait of the thread's first name is read as that title; once the
+// index says who named a thread, ask it.
+func codexRenamed(c registry.Chat, names []codexNamed) bool {
+	if c.Name == "" || names[0].name == c.Name {
+		return false
+	}
+	own := slices.IndexFunc(names, func(n codexNamed) bool { return n.name == c.Name })
+	if own < 0 {
+		return false
+	}
+	titled := own == len(names)-1 && !names[0].at.IsZero() && names[0].at.Sub(names[own].at) <= codexTitleWait
+	return !titled
 }
 
 // codexTurnAborted reports whether the rollout's last turn event, within its
@@ -195,11 +243,19 @@ func codexTurnAborted(path string) (bool, int64, error) {
 	return false, 0, nil
 }
 
-// Wake types text as the first prompt of a chat that had none, else queues it
-// onto the thread: the host's own `codex queue`, run with
-// the chat's home. Exit 0 is the delivery; Codex starts the turn itself 5 to
-// 10 s later. It must run in the receiver's MCP child, outside the session's sandbox.
+// Wake gives the thread text through the app server that runs it, whatever
+// state the chat is in. A screen with no such server (started by hand under
+// --no-daemon, or by an older crosschat) gets it by the host's own `codex
+// queue`, run with the chat's home: exit 0 is the delivery, Codex starts the turn itself 5 to
+// 10 s later. Two cases of that screen are typed, for `codex queue` serves
+// neither (run live): a thread before its first prompt, and one whose last turn
+// was interrupted. It must run in the receiver's MCP child, outside the session's sandbox.
 func (Codex) Wake(ctx context.Context, c registry.Chat, text string) error {
+	err := codexSend(ctx, c, text)
+	if noRoute := new(ErrNoRoute); !errors.As(err, &noRoute) {
+		return err
+	}
+	jsonlog.Info("codex", "message not sent through an app server", "chat", c.ChatID, "error", err.Error())
 	unstarted, err := Codex{}.Unstarted(c)
 	if err != nil {
 		return fmt.Errorf("codex wake of chat %s: %w", c.ChatID, err)
@@ -328,13 +384,14 @@ func codexDir(c registry.Chat, s launch.Spec) []string {
 }
 
 // codexScreen is codexArgv for a screen: with --no-daemon, so the chat's
-// hooks and MCP child run under its own process, in its own pane. Codex
+// hooks and MCP child run under its own process, in its own pane, on a server
+// of its own where that can be (codexOwned). Codex
 // refuses the flag beside --remote and given twice.
 func codexScreen(s launch.Spec, own []string, c registry.Chat, text string) []string {
 	if !slices.ContainsFunc(s.EngineArgs(), func(a string) bool { return a == "--no-daemon" || a == "--remote" || strings.HasPrefix(a, "--remote=") }) {
 		own = append(own, "--no-daemon")
 	}
-	return codexArgv(s, own, c, text)
+	return codexOwned(codexArgv(s, own, c, text))
 }
 
 // Interactive is `codex [-C DIR]` for a pending chat, whose thread id arrives
@@ -435,20 +492,25 @@ func (Codex) Fork(from, c registry.Chat, s launch.Spec, headless bool, prompt st
 	return terminal.Command{Argv: codexArgv(s, append([]string{"exec", "fork", from.SessionID}, codexExec...), c, prompt)}, nil
 }
 
-// Interrupt has no native route for a thread a screen hosts: the verb sends
-// Escape through the chat's terminal; a headless turn's runner sends SIGINT
-// to its own process.
-func (Codex) Interrupt(ctx context.Context, c registry.Chat) error {
-	return &ErrNoRoute{Engine: "codex", What: "interrupt", Why: "no native route to a running thread (a shared app server would give one)"}
-}
+// Interrupt ends the running turn through the app server that runs the thread;
+// with none the verb sends Escape through the chat's terminal. A headless
+// turn's runner sends SIGINT to its own process.
+func (Codex) Interrupt(ctx context.Context, c registry.Chat) error { return codexInterrupt(ctx, c) }
 
-// Retune has no route: model and effort are fixed when the process starts.
+// Retune sets model and effort of the running thread through its app server;
+// with none they are fixed when the process starts, and the caller restarts it.
 func (Codex) Retune(ctx context.Context, c registry.Chat, model, effort string) error {
-	return &ErrNoRoute{Engine: "codex", What: "retune", Why: "model and effort are fixed when the process starts"}
+	return codexRetune(ctx, c, model, effort)
 }
 
-// Perform has no in-process route for Codex.
+// Perform runs what the thread's app server has a request for.
 func (Codex) Perform(ctx context.Context, c registry.Chat, kind, arg string) error {
+	switch kind {
+	case "interrupt":
+		return codexInterrupt(ctx, c)
+	case "command":
+		return codexCommand(ctx, c, arg)
+	}
 	return &ErrNoRoute{Engine: "codex", What: "perform " + kind, Why: "no in-process route"}
 }
 
@@ -464,7 +526,8 @@ func (Codex) Stop(ctx context.Context, c registry.Chat) error {
 // codexIndexLockWait bounds the wait for the session index's lock.
 var codexIndexLockWait = 5 * time.Second
 
-// Rename appends one whole line, what Codex's own rename writes, to the
+// Rename names the thread through its app server, which shows it at once; with
+// none it appends one whole line, what Codex's own rename writes, to the
 // home's session index under its .lock; the thread is named by UUID.
 func (Codex) Rename(ctx context.Context, c registry.Chat, name string) error {
 	if c.Pending() {
@@ -473,6 +536,12 @@ func (Codex) Rename(ctx context.Context, c registry.Chat, name string) error {
 	home := c.Home
 	if home == "" {
 		home = Codex{}.Home()
+	}
+	if c.Running() {
+		err := codexRename(ctx, c, name)
+		if noRoute := new(ErrNoRoute); !errors.As(err, &noRoute) {
+			return err
+		}
 	}
 	line, err := json.Marshal(map[string]string{"id": c.SessionID, "thread_name": name, "updated_at": time.Now().UTC().Format(time.RFC3339Nano)})
 	if err != nil {

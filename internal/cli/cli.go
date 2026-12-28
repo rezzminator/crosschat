@@ -20,6 +20,7 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/doctor"
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/paths"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/tools"
@@ -68,6 +69,7 @@ func verbs() []verb {
 			fmt.Fprintln(e.stdout, "crosschat", e.version)
 			return 0
 		}},
+		{engine.CodexScreenVerb, "-- CODEX_COMMAND_LINE", map[string]bool{}, -1, runCodexScreen},
 		{"hook", "ENGINE", map[string]bool{}, 1, runHook},
 		{"mcp", "[--engine ENGINE]", map[string]bool{"engine": true}, 0, runMCP},
 		{"tool", "NAME --engine ENGINE --caller SESSION_ID | tool --list", map[string]bool{"engine": true, "caller": true, "list": false}, -1, runTool},
@@ -86,6 +88,10 @@ func usage() string {
 // Run runs one command line (without the program name) and returns its exit
 // code: 0 done, 1 failed, 2 not understood.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, version string) int {
+	if self, err := os.Executable(); err == nil { // without it Codex screens start with no server of their own
+		engine.Self = self
+	}
+	defer engine.Linger() // the one exit of every command, a cancelled one's too
 	return run(ctx, env{stdin: stdin, stdout: stdout, stderr: stderr, version: version}, args)
 }
 

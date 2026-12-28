@@ -1,8 +1,10 @@
 package proc
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
+	"syscall"
 	"testing"
 	"time"
 
@@ -70,5 +72,59 @@ func TestAncestorsBeginAtTheParent(t *testing.T) {
 	start, err := Start(os.Getppid())
 	if err != nil || chain[0].Start != start || len(chain[0].Args) == 0 {
 		t.Fatalf("parent = %+v; want start %q and its arguments (%v)", chain[0], start, err)
+	}
+}
+
+// A shell's subshell runs under its parent's own command line; a command it
+// starts does not.
+func TestForkedIsACopyOfItsParent(t *testing.T) {
+	shell := exec.Command("sh", "-c", "(read _; :) <&3 & sleep 30 & echo $!; echo ready; wait")
+	hold, release, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release.Close()
+	defer hold.Close()
+	shell.ExtraFiles = []*os.File{hold}
+	out, err := shell.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := shell.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var sleeper int
+	if _, err := fmt.Fscan(out, &sleeper); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if start, err := Start(sleeper); err == nil {
+			_ = Signal(sleeper, start, syscall.SIGKILL)
+		}
+		_ = shell.Process.Kill()
+		_ = shell.Wait()
+	})
+	forked := func() map[bool]int {
+		all, err := List()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[bool]int{}
+		for _, p := range all {
+			if info, err := read(p.PID); err == nil && info.ppid == shell.Process.Pid {
+				got[Forked(p)]++
+			}
+		}
+		return got
+	}
+	// The sleeper is a copy too until it has become its command.
+	deadline := time.Now().Add(10 * time.Second)
+	got := forked()
+	for (got[true] != 1 || got[false] != 1) && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+		got = forked()
+	}
+	if got[true] != 1 || got[false] != 1 {
+		t.Fatalf("children of the shell by Forked = %v; want one subshell and one command", got)
 	}
 }

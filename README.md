@@ -11,7 +11,7 @@
 
 </div>
 
-crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer or window manager is needed, and no message is typed into a window; only three things are, into the chat's tmux or Herdr pane, each once its input is empty: an engine's own command (a message such as `/compact`), a message to a Codex chat whose last turn was interrupted, and one to a Codex chat that has had no prompt yet, which starts its first turn.
+crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer or window manager is needed, and no message is typed into a window, with two exceptions, each typed into the chat's tmux or Herdr pane once its input is empty: a command the engine runs only from its own input (`/status` in Codex; `/compact` runs without typing in all three), and, in a Codex chat running under `--no-daemon`, a message that comes before the first prompt or after an interrupted turn, which no other process can hand to such a chat. A Codex chat crosschat starts avoids that second case: it runs on an app server of its own, in its own terminal, which ends with it. An argument that server does not take (`--add-dir`, `--profile`, a resume with `--dangerously-bypass-hook-trust`) starts the chat under plain `--no-daemon`.
 
 There is no daemon and no listening port; the network is used only to download the binary once and, between linked machines, over your own ssh. Every crosschat process is a child of an engine process and exits with it.
 
@@ -53,6 +53,29 @@ A chat that was open before crosschat was installed is listed at once, with its 
 - **Codex and OpenCode** load it only at a start: `crosschat join CHAT` restarts the chat in its own pane, on the same session, once its turn ends. crosschat never does that unasked; the waiting message says so.
 
 `crosschat join --all` does it for every such chat, and `crosschat doctor` names them.
+
+## Settings: accounts and launch command
+
+`${XDG_CONFIG_HOME:-~/.config}/crosschat/settings.json` is optional. You, or a program that manages your engines, write it; crosschat only reads it, at every start of a chat.
+
+```json
+{
+  "engines": {
+    "claude": {
+      "homes": { "personal": "~/.claude", "work": "~/.claude-work" },
+      "default": "work",
+      "bin": "~/bin/start-claude"
+    },
+    "codex": { "homes": { "work": "~/.codex-work" }, "default": "work" }
+  }
+}
+```
+
+- `homes`: configuration folders of Claude Code or Codex by name (letters, digits, `_ . @ -`). `new`, `reload` and `branch` take such a name, or a path, as `home`; the model sees the names in the `new` tool.
+- `default`: the home of a new chat whose caller names none. A caller of the same engine passes on its own home first.
+- `bin`: the program that starts the engine for every new chat, a command on `PATH` or an absolute path. It gets the engine's own arguments and the home in `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, and must become the engine (`exec`). `CROSSCHAT_ENV` names, separated by commas, the variables this chat was given, so a program that cleans the environment knows which to keep.
+
+Every key may be left out. A path is absolute or starts with `~/`. A file that is malformed, or holds an unknown key, is not used at all: chats start as without it, a home given by name is refused, and `crosschat doctor` says why in its `settings` row.
 
 ## Install
 

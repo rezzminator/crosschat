@@ -250,7 +250,7 @@ func typeFirst(ctx context.Context, reg *registry.Registry, c registry.Chat) (do
 	eng := engine.Codex{}
 	var typed error
 	commanded := false
-	command := waker.Command(eng)
+	command := waker.Command(eng, waker.PerformOf(eng))
 	err = waker.Deliver(ctx, reg, eng, c, func(ctx context.Context, c registry.Chat, text string) error {
 		typed = eng.Wake(ctx, c, text)
 		return typed

@@ -8,6 +8,8 @@
 //   - input.go: InputFree, whether text typed into a chat's screen is a prompt of its own.
 //   - claude.go: Claude Code (sessions files, the messaging socket).
 //   - codex.go: Codex (session_index.jsonl names, `codex queue`).
+//   - codexserver.go: what a Codex app server does for the thread it runs.
+//   - codexscreen.go: RunCodexScreen, a Codex screen on an app server of its own.
 //   - opencode.go: OpenCode (the plugin's lines; Wake always fails, the waker injects).
 package engine
 

@@ -2,7 +2,7 @@
 // deliveries are ops, and the slash commands each op runs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { opParse, opCommands, defaultsPick, defaultsRestored, defaultsPut } from '../plugins/crosschat/hooks/claude-module.mjs';
+import { opParse, opCommands, defaultsPick, defaultsRestored, defaultsPut, register } from '../plugins/crosschat/hooks/claude-module.mjs';
 
 const ack = '/s/crosschat/claude-module/0123456789abcdef0123456789abcdef';
 const frame = (op) => 'crosschat-op ' + JSON.stringify(op);
@@ -31,11 +31,14 @@ test('opCommands maps each op to its slash commands', () => {
     ['retune both', { kind: 'retune', arg: '{"model":"opus","effort":"high"}' }, [{ command: 'model', args: 'opus' }, { command: 'effort', args: 'high' }]],
     ['retune effort only', { kind: 'retune', arg: '{"effort":"low"}' }, [{ command: 'effort', args: 'low' }]],
     ['stop', { kind: 'stop', arg: '' }, [{ command: 'exit' }]],
+    ['a command', { kind: 'command', arg: '/compact' }, [{ command: 'compact' }]],
+    ['a command with arguments', { kind: 'command', arg: ' /plug:go keep\nthe plan ' }, [{ command: 'plug:go', args: 'keep\nthe plan' }]],
     ['interrupt runs no command', { kind: 'interrupt', arg: '' }, []],
   ];
   for (const [name, op, want] of rows) assert.deepEqual(opCommands(op), want, name);
   assert.throws(() => opCommands({ kind: 'rename', arg: '  ' }), { message: 'rename: no name' });
   assert.throws(() => opCommands({ kind: 'retune', arg: '{}' }), { message: 'retune: no model or effort' });
+  assert.throws(() => opCommands({ kind: 'command', arg: 'compact' }), { message: 'command: "compact" is no slash command' });
 });
 
 test('defaultsRestored puts back the home defaults a retune changed, and nothing else', () => {
@@ -84,4 +87,18 @@ test('defaultsPut removes a settings file the retune created, and writes back on
     assert.deepEqual(f.calls, wantCalls, name);
     assert.equal(f.text, wantText, name);
   }
+});
+
+test('a mark that cannot be written leaves the other one written', async () => {
+  const handlers = {};
+  register((event, handler) => { handlers[event] = handler; });
+  const wrote = [];
+  const env = { CLAUDE_CODE_MESSAGING_SOCKET: '/t/x.sock', CROSSCHAT_STATE: '/s' };
+  const $ = {
+    env: { get: async (name) => env[name] },
+    fs: { write: async (path) => { if (path.includes('socket-')) throw new Error('read only'); wrote.push(path); } },
+    ui: { log() {} },
+  };
+  await handlers['session.start']($, {}, (e) => e);
+  assert.deepEqual(wrote, ['/s/claude-module/command-x.sock']);
 });

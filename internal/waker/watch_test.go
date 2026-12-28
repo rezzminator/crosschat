@@ -15,6 +15,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/capture"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // The test's line mapper: {"op":"start","session":S} is a Start on host.
@@ -112,8 +113,15 @@ func TestWatchInjectsMailAndActsOnTheAck(t *testing.T) {
 func TestInjectWithoutAnAckIsAnError(t *testing.T) {
 	w := &watcher{out: io.Discard, acks: map[int64]chan line{}, timeout: 0}
 	err := w.inject(context.Background(), registry.Chat{SessionID: "oc9"}, "x")
-	if err == nil || err.Error() != "inject 1 into session oc9: no ack in 0s" {
-		t.Fatalf("inject without ack = %v; want no ack in 0s", err)
+	if !errors.Is(err, terminal.ErrUnconfirmed) || err.Error() != "inject 1 into session oc9: sent, not confirmed: no ack in 0s" {
+		t.Fatalf("inject without ack = %v; want sent, not confirmed: no ack in 0s", err)
+	}
+	cut, cancel := context.WithCancel(context.Background())
+	cancel()
+	w.timeout = time.Hour
+	err = w.inject(cut, registry.Chat{SessionID: "oc9"}, "x")
+	if !errors.Is(err, terminal.ErrUnconfirmed) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("inject cancelled after the send = %v; want sent, not confirmed and cancelled", err)
 	}
 	if len(w.acks) != 0 {
 		t.Fatalf("acks left waiting = %v; want none", w.acks)
@@ -134,7 +142,7 @@ func (a *ackWriter) Write(p []byte) (int, error) {
 	if err := json.Unmarshal(p, &l); err != nil {
 		return 0, err
 	}
-	go a.w.ack(line{Op: "ack", ID: l.ID, OK: a.ok, Error: a.errText})
+	go a.w.ack(line{Op: "ack", ID: l.ID, OK: a.ok, Error: a.errText, NoRoute: strings.HasPrefix(a.errText, "no_route")})
 	return len(p), nil
 }
 
@@ -159,6 +167,12 @@ func TestWatcherWritesTunedInjectAndDoLines(t *testing.T) {
 		{"do refused", func(w *watcher) error {
 			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "stop", "")
 		}, false, "no tui", `{"op":"do","id":1,"session":"s1","kind":"stop"}`, "do 1 into session s1: no tui"},
+		{"do a command", func(w *watcher) error {
+			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "command", "/compact")
+		}, true, "", `{"op":"do","id":1,"session":"s1","kind":"command","arg":"/compact"}`, ""},
+		{"do a command of the screen's own", func(w *watcher) error {
+			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "command", "/new")
+		}, false, "no_route: the screen's", `{"op":"do","id":1,"session":"s1","kind":"command","arg":"/new"}`, "opencode cannot run /new: no_route: the screen's"},
 	} {
 		w := &watcher{acks: map[int64]chan line{}, timeout: 2 * time.Second}
 		aw := &ackWriter{w: w, ok: tc.ok, errText: tc.errText}

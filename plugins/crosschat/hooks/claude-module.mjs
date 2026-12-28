@@ -1,7 +1,7 @@
 // crosschat's Claude Code function-hook module, which Claude Code 2.1.287 or later loads at a chat's start.
-// It performs the ops crosschat's own MCP child sends this session in band (interrupt, rename, retune, stop),
+// It performs the ops crosschat's own MCP child sends this session in band (interrupt, rename, retune, stop, command),
 // each through Claude Code's own nouns, and answers each in the file the op names. Every other delivery passes
-// on untouched, so with no op pending it changes nothing but the one marker file it writes at session start.
+// on untouched, so with no op pending it changes nothing but the two marker files it writes at session start.
 //
 //   - opParse: an op frame, or undefined for any other delivery.
 //   - opCommands: the slash commands an op runs.
@@ -13,7 +13,7 @@
 export const OP_PREFIX = 'crosschat-op ';
 /** How long an answer waits for a slash command still queued behind a running turn: past it the op is answered as queued. */
 export const QUEUED_MS = 3000;
-const KINDS = ['interrupt', 'rename', 'retune', 'stop'];
+const KINDS = ['interrupt', 'rename', 'retune', 'stop', 'command'];
 /** The answer file: an absolute path under crosschat's state, named by 32 hex digits. */
 const ACK = /^\/.*\/claude-module\/[0-9a-f]{32}$/;
 
@@ -26,7 +26,7 @@ export function opParse(text) {
   return { kind: op.kind, arg: op.arg, ack: op.ack };
 }
 
-/** opCommands is the slash commands rename, retune and stop run; an argument they cannot take throws. */
+/** opCommands is the slash commands rename, retune, stop and command run; an argument they cannot take throws. */
 export function opCommands(op) {
   switch (op.kind) {
     case 'rename':
@@ -42,6 +42,11 @@ export function opCommands(op) {
     }
     case 'stop':
       return [{ command: 'exit' }];
+    case 'command': {
+      const typed = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(op.arg.trim());
+      if (typed === null) throw new Error(`command: ${JSON.stringify(op.arg)} is no slash command`);
+      return [typed[2] ? { command: typed[1], args: typed[2] } : { command: typed[1] }];
+    }
   }
   return [];
 }
@@ -161,7 +166,7 @@ async function perform($, op) {
       return answer($, op, '');
     }
     const commands = opCommands(op);
-    if (op.kind === 'stop') {
+    if (commands[0]?.command === 'exit' || commands[0]?.command === 'quit') {
       await answer($, op, ''); // /exit ends this process: answer first
       $.command.run(commands[0]).catch((e) => $.ui.log(`crosschat: /exit: ${message(e)}`));
       return;
@@ -198,12 +203,17 @@ async function stateDir($) {
 
 /**
  * sessionStart marks this process as running the module: the marker the Go side reads
- * (internal/engine/claude.go claudeModuleMarker), named by this process's messaging socket.
+ * (internal/engine/claude.go claudeModuleMarker, claudeCommands), named by this process's messaging socket.
  */
 async function sessionStart($, e, next) {
   try {
     const socket = await $.env.get('CLAUDE_CODE_MESSAGING_SOCKET');
-    if (socket) await $.fs.write(`${await stateDir($)}/claude-module/socket-${socket.slice(socket.lastIndexOf('/') + 1)}`, socket);
+    // command- tells the Go side this module takes op command, which an older one passes on to the model
+    if (socket) for (const mark of ['socket', 'command']) {
+      try {
+        await $.fs.write(`${await stateDir($)}/claude-module/${mark}-${socket.slice(socket.lastIndexOf('/') + 1)}`, socket);
+      } catch (err) { $.ui.log(`crosschat: marking the module loaded (${mark}): ${message(err)}`); }
+    }
   } catch (err) { $.ui.log(`crosschat: marking the module loaded: ${message(err)}`); }
   return next(e);
 }

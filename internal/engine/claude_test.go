@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -21,7 +22,13 @@ import (
 	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
-func TestMain(m *testing.M) { os.Exit(testjail.Run(m)) }
+func TestMain(m *testing.M) {
+	if os.Getenv(fakeServerVar) != "" {
+		playAppServer()
+		return
+	}
+	os.Exit(testjail.Run(m))
+}
 
 // writeSession writes {home}/sessions/{pid}.json with body.
 func writeSession(t *testing.T, home string, pid int, body string) {
@@ -107,6 +114,8 @@ func TestClaudeRefreshReadsTheSessionsFile(t *testing.T) {
 	}
 }
 
+// Wake returns with the frame written; the connection behind it stays open
+// until the receiver closes it or wakeLinger passes, and Linger waits for that.
 func TestClaudeWakeWritesOneUserFrameToTheSocket(t *testing.T) {
 	dir, err := os.MkdirTemp("", "ccw")
 	if err != nil {
@@ -119,47 +128,67 @@ func TestClaudeWakeWritesOneUserFrameToTheSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	got := make(chan string, 1)
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			got <- "accept: " + err.Error()
-			return
+	defer func(d time.Duration) { wakeLinger = d }(wakeLinger)
+	within := func(what string, done <-chan error) {
+		t.Helper()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s: %v", what, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("not within 10s: %s", what)
 		}
-		defer conn.Close()
-		reader := bufio.NewReader(conn)
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			got <- "read: " + err.Error()
-			return
-		}
-		// Claude Code verifies the sender on the open connection: the sender
-		// must still be connected after its frame.
-		if err := conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
-			got <- "deadline: " + err.Error()
-			return
-		}
-		if _, err := reader.ReadByte(); !errors.Is(err, os.ErrDeadlineExceeded) {
-			got <- fmt.Sprintf("after the frame the sender hung up or wrote (err %v); want it connected and silent", err)
-			return
-		}
-		got <- line
-	}()
-	start := time.Now()
-	if err := (Claude{}).Wake(context.Background(), registry.Chat{ChatID: "c1", Wake: socket}, "hello \"you\""); err != nil {
-		t.Fatal(err)
 	}
-	if took := time.Since(start); took >= wakeLinger {
-		t.Fatalf("Wake took %v; want it to end when the receiver closes, before wakeLinger %v", took, wakeLinger)
+	for _, row := range []struct {
+		name          string
+		linger        time.Duration
+		receiverClose bool
+	}{{"the receiver closes", time.Hour, true}, {"the receiver never closes", 400 * time.Millisecond, false}} {
+		t.Run(row.name, func(t *testing.T) {
+			wakeLinger = row.linger
+			sent := make(chan error, 1)
+			go func() {
+				sent <- Claude{}.Wake(context.Background(), registry.Chat{ChatID: "c1", Wake: socket}, "hello \"you\"")
+			}()
+			conn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			within("Wake returns while the receiver holds the connection", sent)
+			lingered := make(chan error, 1)
+			go func() { Linger(); lingered <- nil }()
+			reader := bufio.NewReader(conn)
+			line, err := reader.ReadString('\n')
+			if want := `{"message":{"content":"hello \"you\"","role":"user"},"type":"user"}` + "\n"; err != nil || line != want {
+				t.Fatalf("frame = %q, %v; want %q", line, err, want)
+			}
+			if row.receiverClose {
+				// Claude Code verifies the sender on the open connection.
+				if err := conn.SetReadDeadline(time.Now().Add(200 * time.Millisecond)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := reader.ReadByte(); !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("after the frame the sender hung up or wrote (err %v); want it connected and silent", err)
+				}
+				if len(lingered) != 0 {
+					t.Fatal("Linger returned with the connection open")
+				}
+				conn.Close()
+			} else if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+				t.Fatalf("after wakeLinger the receiver read %v; want EOF", err)
+			}
+			within("Linger returns once the connection is closed", lingered)
+		})
 	}
-	select {
-	case line := <-got:
-		want := `{"message":{"content":"hello \"you\"","role":"user"},"type":"user"}` + "\n"
-		if line != want {
-			t.Fatalf("frame = %q; want %q", line, want)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("no frame read within 5s")
+
+	// A receiver that reads nothing leaves the frame unwritten: that is no delivery.
+	short, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	err = Claude{}.Wake(short, registry.Chat{ChatID: "c1", Wake: socket}, strings.Repeat("x", 1<<20))
+	if !errors.Is(err, os.ErrDeadlineExceeded) || !strings.HasPrefix(err.Error(), "claude wake of chat c1: write "+socket+": ") {
+		t.Errorf("Wake of a receiver that reads nothing = %v; want its write timed out", err)
 	}
 
 	for _, tc := range []struct {
@@ -338,7 +367,7 @@ func TestClaudePerformSendsAnOpFrameAndReadsTheModulesAnswer(t *testing.T) {
 	started := time.Now().Add(-time.Minute)
 	hostStart := strconv.FormatFloat(float64(started.UnixNano())/1e9, 'f', 6, 64)
 	for i, tc := range []struct {
-		name, marker, kind, arg string // marker: none, fresh, stale (older than the host), foreign (another socket's path)
+		name, marker, kind, arg string // marker: none, fresh, older (without its command one), stale (older than the host), foreign (another socket's path)
 		answer                  *string
 		frame, err              string
 	}{
@@ -348,6 +377,10 @@ func TestClaudePerformSendsAnOpFrameAndReadsTheModulesAnswer(t *testing.T) {
 		{"op the module lacks", "fresh", "select", "", nil, "", "claude cannot perform select: no in-process route"},
 		{"done", "fresh", "rename", "new name", str(`{"error":""}`), `crosschat-op {"kind":"rename","arg":"new name","ack":"{ack}"}`, ""},
 		{"refused", "fresh", "retune", `{"model":"nope"}`, str(`{"error":"model nope unknown"}`), `crosschat-op {"kind":"retune","arg":"{\"model\":\"nope\"}","ack":"{ack}"}`, "claude op retune of chat c1: model nope unknown"},
+		{"a command", "fresh", "command", "/compact all", str(`{"error":""}`), `crosschat-op {"kind":"command","arg":"/compact all","ack":"{ack}"}`, ""},
+		{"a command refused", "fresh", "command", "/nope", str(`{"error":"/nope: unknown"}`), `crosschat-op {"kind":"command","arg":"/nope","ack":"{ack}"}`, "claude cannot run /nope: /nope: unknown"},
+		{"a command unanswered", "fresh", "command", "/nope", nil, `crosschat-op {"kind":"command","arg":"/nope","ack":"{ack}"}`, "sent, not confirmed: claude op command of chat c1: the function-hook module did not answer in 300ms"},
+		{"a command to a module that takes none", "older", "command", "/compact", nil, "", "claude cannot run /compact: this chat's function-hook module is older than commands"},
 		{"no answer", "fresh", "stop", "", nil, `crosschat-op {"kind":"stop","arg":"","ack":"{ack}"}`, "claude op stop of chat c1: the function-hook module did not answer in 300ms"},
 	} {
 		socket := filepath.Join(dir, fmt.Sprintf("%d.sock", i))
@@ -369,6 +402,12 @@ func TestClaudePerformSendsAnOpFrameAndReadsTheModulesAnswer(t *testing.T) {
 				}
 			}
 		}
+		commands := filepath.Join(filepath.Dir(marker), fmt.Sprintf("command-%d.sock", i))
+		if tc.marker == "fresh" {
+			if err := os.WriteFile(commands, []byte(socket), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		got := make(chan string, 1)
 		if tc.frame != "" {
 			fakeModule(t, socket, tc.answer, got)
@@ -377,7 +416,7 @@ func TestClaudePerformSendsAnOpFrameAndReadsTheModulesAnswer(t *testing.T) {
 		if gotErr := fmt.Sprint(err); (tc.err == "" && err != nil) || (tc.err != "" && gotErr != tc.err) {
 			t.Errorf("%s: Perform error = %v; want %q", tc.name, err, tc.err)
 		}
-		if err := os.RemoveAll(marker); err != nil {
+		if err := errors.Join(os.RemoveAll(marker), os.RemoveAll(commands)); err != nil {
 			t.Fatal(err)
 		}
 		if tc.frame == "" {

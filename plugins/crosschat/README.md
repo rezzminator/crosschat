@@ -12,7 +12,7 @@ Records each chat: engine, session, folder, name, state (`busy` or `idle`), last
 
 Claude Code also gets the commands `/crosschat:reload`, `/crosschat:schedule`, `/crosschat:space` and `/crosschat:branch`. On Claude Code 2.1.287 or later a chat loads the plugin's function-hook module, and crosschat then renames, retunes (model, effort), interrupts and stops that running chat inside its own process (a retune leaves the home's default model and effort as they were); without it, a running chat keeps its title, a retune restarts the chat, an interrupt is an Escape keypress in its terminal, and a stop ends the process.
 
-A chat that was open before crosschat was installed is listed at once. Claude Code loads crosschat without a restart, by `/reload-plugins`, typed for you in tmux or Herdr when a message waits and the input is empty; `crosschat join CHAT` restarts a Codex or OpenCode chat in its pane, on the same session. A Codex chat that has had no prompt yet needs none of this: a message is typed into its pane once the input is empty, as its first prompt.
+A chat that was open before crosschat was installed is listed at once. Claude Code loads crosschat without a restart, by `/reload-plugins`, typed for you in tmux or Herdr when a message waits and the input is empty; `crosschat join CHAT` restarts a Codex or OpenCode chat in its pane, on the same session. A Codex chat that has had no prompt yet needs none of this: a message starts its first turn, given to Codex's app server, or typed into the pane once the input is empty when the chat runs under `--no-daemon`.
 
 ## Install
 

@@ -39,6 +39,7 @@ func (r *Registry) AddSchedule(ctx context.Context, s Schedule) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("add a schedule for chat %s: %w", s.ToChat, err)
 	}
+	r.ring(ctx, s.ToChat) // its waker may rest past NextAt
 	return res.LastInsertId()
 }
 
@@ -100,11 +101,23 @@ func (r *Registry) MoveSchedules(ctx context.Context, from, to string) error {
 	return nil
 }
 
+// scheduleDue is the SQL condition of a schedule FireDue acts on: one due, or
+// one long fired. Its arguments: now, and firedKeptMS less now.
+const scheduleDue = "(next_at BETWEEN 1 AND ? OR next_at BETWEEN ? AND -1)"
+
 // FireDue turns every schedule due at now into a message, in one transaction:
 // a once schedule is marked fired and dropped 30 days later, a repeating one
 // moves to its first time after now, and a waking one lifts its chat's kill. It returns the chats that got mail, once each.
+// With nothing due it only reads, taking no write lock.
 func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error) {
 	ms := now.UnixMilli()
+	var due bool
+	if err := r.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM schedule WHERE "+scheduleDue+")", ms, firedKeptMS-ms).Scan(&due); err != nil {
+		return nil, fmt.Errorf("fire due schedules: %w", err)
+	}
+	if !due {
+		return nil, nil
+	}
 	var chats []string
 	err := r.write(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM schedule WHERE next_at BETWEEN ? AND -1", firedKeptMS-ms); err != nil {
@@ -150,7 +163,19 @@ func (r *Registry) FireDue(ctx context.Context, now time.Time) ([]string, error)
 	if err != nil {
 		return nil, fmt.Errorf("fire due schedules: %w", err)
 	}
+	for _, id := range chats {
+		r.ring(ctx, id)
+	}
 	return chats, nil
+}
+
+// NextDue is when the next schedule fires, in Unix ms; 0 with none.
+func (r *Registry) NextDue(ctx context.Context) (int64, error) {
+	var at sql.NullInt64
+	if err := r.db.QueryRowContext(ctx, "SELECT min(next_at) FROM schedule WHERE next_at > 0").Scan(&at); err != nil {
+		return 0, fmt.Errorf("read the next schedule: %w", err)
+	}
+	return at.Int64, nil
 }
 
 func scanSchedules(rows *sql.Rows) ([]Schedule, error) {

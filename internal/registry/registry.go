@@ -5,13 +5,14 @@
 //   - schema.go: the schema (version 3) and its migrations.
 //   - chat.go: Chat, its columns and DisplayName.
 //   - record.go: Event, Kind and Record, the one door every chat write goes through.
-//   - reap.go: Reap, closing chats whose host process, or terminal when no process is known, is gone, freeing dead headless runners, releasing expired claims.
+//   - reap.go: Reap, closing chats whose host process, or terminal when no process is known, is gone, freeing dead headless runners, releasing expired claims; ReapShared, the wakers' turn at it.
 //   - lookup.go: reads by chat id, session id, name, host and state.
-//   - mailbox.go: Message, Mail, Post, Send, Claim, Delivered, Release, Unclaimed and the Message reader.
+//   - mailbox.go: Message, Mail, Post, Send, Claim, Delivered, Release, MailWaits, Unclaimed and the Message reader.
 //   - control.go: Mint, Set, ClaimKill, ClaimRunner, ReleaseRunner, Runnable: crosschat's own columns.
 //   - adapter.go: Load, Adapter, Unjoined: which engine processes have crosschat loaded.
-//   - schedule.go: Schedule, AddSchedule, Schedules, RemoveSchedule, FireDue.
+//   - schedule.go: Schedule, AddSchedule, Schedules, RemoveSchedule, FireDue, NextDue.
 //   - op.go: Op, Ask, ClaimOps, FinishOp: work run inside a chat's own process.
+//   - bell.go: Bell, the signal that wakes the waker of a chat with something waiting; Quiet, whether one has nothing to do; Stamp, whether the database changed.
 //   - unclaimedops.go: UnclaimedOps, the ops no waker took, for the doctor.
 //   - interleaved.go: DeliveredBetween, the messages that reached a chat while an asker waited.
 package registry

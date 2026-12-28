@@ -2,8 +2,8 @@
 // with a recorded start time (against pid reuse), its start time, and its
 // chain of ancestors.
 //
-//   - Alive, Start, Ancestors, Forked, Process: this file.
-//   - scan.go: List, every process of this user; Env, the environment one was started with.
+//   - Alive, Start, Args, Ancestors, Forked, Process: this file.
+//   - scan.go: List, every process of this user; Matching, those with the arguments asked for; Env, the environment one was started with.
 //   - signal.go: Signal, the checked signal door; WaitGone.
 //   - proc_darwin.go: the facts from sysctl (kern.proc.*, kern.procargs2); Dir, WrittenFiles, StartedAt.
 //   - proc_linux.go: the facts from /proc; Dir, WrittenFiles, StartedAt.
@@ -40,6 +40,19 @@ func Alive(pid int, start string) bool {
 	return start == "" || now == start
 }
 
+// Args is the command line of the process pid that started at start, nil when
+// that one is gone.
+func Args(pid int, start string) []string {
+	if !Alive(pid, start) {
+		return nil
+	}
+	words := args(pid)
+	if !Alive(pid, start) { // the pid was reused while it was read
+		return nil
+	}
+	return words
+}
+
 // Start is the start time of pid, an opaque string equal across reads for one
 // process and different for a later process reusing the pid.
 func Start(pid int) (string, error) {
@@ -73,8 +86,8 @@ func Ancestors(pid int) ([]Process, error) {
 // shell's subshell, an engine about to run a tool), so no process of that program in its own right. A process
 // that cannot be read is not reported as one.
 func Forked(p Process) bool {
-	up, err := Ancestors(p.PID)
-	return err == nil && len(up) > 0 && slices.Equal(up[0].Args, p.Args)
+	info, err := read(p.PID)
+	return err == nil && info.ppid > 1 && len(p.Args) > 0 && slices.Equal(args(info.ppid), p.Args)
 }
 
 type facts struct {

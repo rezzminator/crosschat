@@ -12,16 +12,16 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 - state: `${CROSSCHAT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/crosschat}`, holding `crosschat.db` · `internal/paths/`
 - recording door: `registry.Record`, the one writer of what an engine says of a chat; capture, adopt and the waker's refresh each map their input to one event and record it there; the columns crosschat itself owns (hosting, terminal, launch, space, a kill) go through `registry.Mint` and `registry.Set` · `internal/registry/`
 - reap: closes a running chat whose host is gone as `lost`, or whose terminal went before any process reported, and frees a stale claim; every reader runs it first, wakers only its process half · `internal/registry/`
-- host: the engine process a chat runs in, known by pid and start time; Codex's shared app server, which runs the hooks and MCP children of many chats, is no chat's host · `internal/proc/`
+- host: the engine process a chat runs in, known by pid and start time; a Codex chat crosschat starts in a terminal is hosted by a private app server in its own pane, which ends with the chat (one started with an argument that server refuses, such as `--add-dir`, runs under plain `--no-daemon`); Codex's shared app server, which runs the hooks and MCP children of many chats, is no chat's host · `internal/proc/`, `internal/engine/codexscreen.go`
 - address: text resolving to exactly one chat — `self`, exact terminal ref of a running chat, `name#{hex}`, engine session id, chat-id prefix or name; ambiguous, unknown and unreadable registry are three distinct errors · `internal/address/`
 - link: another machine's crosschat, reached over `ssh` by the address `{link}:{chat}`; links are kept in `${XDG_CONFIG_HOME:-$HOME/.config}/crosschat/links.json` · `internal/link/`
-- engine: the `Engine` interface, one file per engine (`claude`, `codex`, `opencode`), looked up only through `engine.For`; what only some engines can do is an optional interface beside it · `internal/engine/`, `internal/engine/capability.go`
+- engine: the `Engine` interface, one file per engine (`claude`, `codex`, `opencode`; Codex's app server in `codexserver.go` and `codexscreen*.go`), looked up only through `engine.For`; what only some engines can do is an optional interface beside it · `internal/engine/`, `internal/engine/capability.go`
 - capture: hook stdin, and the OpenCode plugin's lines to `watch`, mapped to recording-door events · `internal/capture/`
 - autoupdate: turns on Claude Code's marketplace auto-update, once per config directory, at a Claude chat's start · `internal/autoupdate/`
 - adopt: the scan that records chats no hook reported, from this user's engine processes and the engines' own stores, by reading only · `internal/adopt/`, `internal/engine/adopt.go`
 - join: crosschat loaded into a chat open before it was installed; Claude Code in place, Codex and OpenCode by a restart only a person orders · `internal/tools/join.go`
 - claim: the atomic mark that hands one delivery path a message, so no two paths deliver it · `internal/registry/`
-- wake: the receiver's own adapter injecting its claimed mail — Claude Code's per-session socket written by its MCP child, `codex queue` run by its MCP child, OpenCode's `client.session.promptAsync` in its plugin; typed into the chat's terminal in three cases only, each once the input is free: an engine's own command (`/…`), mail for a Codex chat whose last turn was interrupted, and mail for a Codex chat with no prompt yet, whose thread has no rollout and so `codex queue` refuses it (typed by the join worker only when the chat has no adapter) · `internal/engine/`, `internal/waker/`, `internal/tools/join.go`
+- wake: the receiver's own adapter injecting its claimed mail — Claude Code's per-session socket written by its MCP child; for Codex, `turn/start` on the app server that runs the thread, else `codex queue`, both from its MCP child; OpenCode's `client.session.promptAsync` in its plugin; typed into the chat's terminal, once the input is free, only as the fallback in two cases: an engine's own command (`/…`) with no native route, and mail no app server takes for a Codex chat that has had no prompt yet or whose last turn was interrupted, neither of which `codex queue` serves · `internal/engine/`, `internal/waker/`, `internal/tools/join.go`
 - waker: the per-host claim-and-wake loop, inside `crosschat mcp` for Claude Code and Codex, inside `crosschat watch --engine opencode` for OpenCode; on Codex's shared app server it serves every chat of its home that has no waker of its own · `internal/waker/`
 - headless chat: a chat with no terminal; each batch of its mail is one engine turn run by a worker · `internal/tools/work.go`
 - worker: a detached `crosschat work {kind}` process: a headless chat's turn, a kill's finish, a reload, a join, the schedule runner · `internal/worker/`
@@ -30,17 +30,17 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 - envelope: a delivered message's text, the body plus one line naming the sender and how to reply; an engine's own command goes bare · `internal/envelope/`
 - tools: one implementation behind the MCP server, the CLI and OpenCode's native tools; `Specs` lists those every surface serves · `internal/tools/`
 - MCP server: `crosschat mcp --engine {claude|codex}` over stdio, OpenCode using none; without `--engine` it serves a program, with no waker and no calling chat · `internal/mcpserver/`
-- CLI: verbs, rendering and the internal entries `hook`, `mcp`, `watch --engine`, `tool`, `work` · `internal/cli/`
+- CLI: verbs, rendering and the internal entries `hook`, `mcp`, `watch --engine`, `tool`, `work`, `codex-screen` · `internal/cli/`
 - doctor: one `{ok|WARN|FAIL} {check}: {text}[ — fix: {fix}]` row per check, exit 0 once it ran whatever it found, 2 when it could not run; takes `--since` · `internal/doctor/`, `plugins/crosschat/libexec/doctor`
 - testjail: isolated home, state and environment per test package · `internal/testjail/`
 - plugin: the installable directory — Claude Code and Codex manifests and hooks, the Codex MCP entry, the OpenCode plugin, chat commands, launcher, doctor script, release checksums · `plugins/crosschat/`
 - Codex skills: the chat commands as Codex takes them · `plugins/crosschat/skills/`, generated from `plugins/crosschat/commands/` by `make skills`
-- Claude Code module: the function-hook module that interrupts, renames, retunes or stops its own session when crosschat asks · `plugins/crosschat/hooks/claude-module.mjs`, tested in `tests/`
+- Claude Code module: the function-hook module that interrupts, renames, retunes or stops its own session, or runs a slash command in it, when crosschat asks · `plugins/crosschat/hooks/claude-module.mjs`, tested in `tests/`
 - launcher: installs a checksum-verified versioned binary into `${CROSSCHAT_HOME:-$HOME/.local/share/crosschat}/bin/{version}/`, behind a stable `crosschat` link beside the version directories; with `CROSSCHAT_BIN` set it execs that local build instead · `plugins/crosschat/libexec/crosschat`
 - marketplace: the Claude Code and Codex plugin listings · `.claude-plugin/marketplace.json`, `.agents/plugins/marketplace.json`
 - leak gate: the identifying-content scan over tracked files; its private terms come from `$LEAK_TERMS`, else the gitignored `leak-terms.txt` beside it, and no terms is a failure · `scripts/leak-check.sh`
 - release: version and checksum gates, reproducible assets · `scripts/release-check.sh`, `scripts/build-release.sh`
-- live proof: real engine sessions in private tmux servers: a message crossing every engine pair and back, and the lifecycle, messaging, module and join of real chats; it never runs Herdr · `scripts/live-proof.sh`
+- live proof: real engine sessions in private tmux servers: a message crossing every engine pair and back, the lifecycle, messaging, module and join of real chats, and ten messages each to a fresh, idle, busy and interrupted chat of every engine with no key typed by crosschat; only `lifecycle-herdr` runs Herdr, on a private server · `scripts/live-proof.sh`
 - CI: the pull-request checks, the on-demand check and the publish on merge · `.github/workflows/`
 
 # Runtime
@@ -48,7 +48,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 ## Local
 
 - Checks run on the host from the module root, testjail isolating every test package; narrowest: `go test ./internal/{package} -run {Test}`; while building: `go build ./... && go vet ./... && go test ./...`; done-gate: `make check`, the leak gate last.
-- Live tier, outside `make check`: `scripts/live-proof.sh {claude|codex|opencode|matrix|lifecycle|lifecycle-codex|lifecycle-opencode|messaging|module|join|full}`; it leaves no session behind.
+- Live tier, outside `make check`: `scripts/live-proof.sh {claude|codex|opencode|matrix|lifecycle|lifecycle-codex|lifecycle-herdr|lifecycle-opencode|messaging|module|join|delivery|delivery-claude|delivery-codex|delivery-opencode|full}`; `full` skips `lifecycle-herdr` and `delivery`; it leaves no session behind.
 - Herdr tier, outside `make check`, Linux only: `go test -count=1 -tags herdrlive -run Live ./internal/terminal`; it starts and stops its own private Herdr server.
 - Local build: `go build -o crosschat ./cmd/crosschat` (gitignored); the launcher runs it under `CROSSCHAT_BIN={repo}/crosschat`.
 - Claude Code loads the plugin unpublished with `claude --plugin-dir {repo}/plugins/crosschat`.
@@ -80,11 +80,11 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 - Write what an engine says of a chat only through the recording door.
 - Wake a chat in a terminal only from its own adapter, its MCP child or its OpenCode plugin — Claude Code holds a frame from an unrelated process behind a dialog; only a Codex chat with no prompt yet and no adapter is woken by the join worker, through the same `waker.Deliver`.
 - Every delivery path, wake, hook drain and headless turn alike, claims before it injects, then marks the message delivered or releases it; one that may have landed (`terminal.ErrUnconfirmed`) counts as delivered, never resent.
-- Engine-specific Go goes into that engine's file in `internal/engine/`, behind `Engine` or an optional interface, or into its `internal/capture/{engine}.go` or `internal/transcript/{engine}.go`; reading a running process's session goes into `internal/engine/adopt.go`.
+- Engine-specific Go goes into that engine's files in `internal/engine/`, behind `Engine` or an optional interface, or into its `internal/capture/{engine}.go` or `internal/transcript/{engine}.go`; reading a running process's session goes into `internal/engine/adopt.go`.
 - Capture drops every sub-agent event, by each engine's own sub-agent signal.
 - A name carries no `:`, reserved for the `{link}:{chat}` address.
 - `crosschat hook` exits 0 on every internal error, logging it and printing nothing — a failing hook breaks the engine's session.
-- Every crosschat process is an engine's child and exits with it, a command someone ran, or a worker that ends with its one job: no daemon, no listening port; the network is used only by `ssh` to a link and by the launcher's release download.
+- Every crosschat process is an engine's child and exits with it, the `codex-screen` wrapper that runs one Codex chat's screen and private app server and ends with them (macOS: a server whose wrapper was killed ends at the next codex-screen start) or, after a clean end in a pane it leads, becomes the program the screen left in the file `$CROSSCHAT_SCREEN_THEN` names, a command someone ran, or a worker that ends with its one job: no daemon, no listening network port (that app server listens on a unix socket); the network is used only by `ssh` to a link and by the launcher's release download.
 
 ## Data safety
 

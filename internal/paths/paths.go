@@ -4,6 +4,7 @@
 //   - StateDir, StateDirOf (another process's): ${CROSSCHAT_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/crosschat}
 //   - Database: {state}/crosschat.db
 //   - LaunchDir: {state}/launch, the one-shot launch scripts
+//   - ConfigFile: ${XDG_CONFIG_HOME:-$HOME/.config}/crosschat/{name}, a file the user keeps
 //   - WriteFile: a file replaced whole, for every writer of one
 //   - LogDir: ${PLUGIN_LOG_DIR}/crosschat, else {state}/logs (the level files live there)
 package paths
@@ -63,6 +64,18 @@ func LogDir() (string, error) {
 		return "", err
 	}
 	return filepath.Join(dir, "logs"), nil
+}
+
+// ConfigFile is the path of the user's own file name.
+func ConfigFile(name string) (string, error) {
+	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
+		return filepath.Join(dir, "crosschat", name), nil
+	}
+	home := os.Getenv("HOME")
+	if home == "" {
+		return "", errors.New("HOME is unset and XDG_CONFIG_HOME is not set")
+	}
+	return filepath.Join(home, ".config", "crosschat", name), nil
 }
 
 // WriteFile replaces path whole, with mode and any missing folder: written

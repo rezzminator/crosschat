@@ -14,7 +14,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -22,6 +24,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/settings"
 	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
@@ -105,7 +108,7 @@ func checks(ctx context.Context, version, dbPath string) ([]Row, bool) {
 	if err != nil {
 		return append(rows, Row{"FAIL", "database", err.Error(), ""}), false
 	}
-	rows = append(rows, Row{"ok", "database", fmt.Sprintf("%s, schema %d", dbPath, schema), ""})
+	rows = append(rows, Row{"ok", "database", fmt.Sprintf("%s, schema %d", dbPath, schema), ""}, settingsRow())
 	if err := reg.Reap(ctx); err != nil {
 		return append(rows, Row{"FAIL", "reap", err.Error(), ""}), false
 	}
@@ -121,8 +124,62 @@ func checks(ctx context.Context, version, dbPath string) ([]Row, bool) {
 	for _, name := range registry.Engines {
 		rows = append(rows, missing(ctx, reg, name))
 	}
+	rows = append(rows, plugins(ctx, reg, running)...)
 	rows = append(rows, unclaimed(ctx, reg), unclaimedOps(ctx, reg), busyHeadless(running), overdueSchedules(ctx, reg), terminalBackend(), codexQueue(ctx))
 	return rows, true
+}
+
+// settingsRow says what the settings file names, and what in it cannot work.
+func settingsRow() Row {
+	const check = "settings"
+	path, err := settings.Path()
+	if err != nil {
+		return Row{"FAIL", check, err.Error(), ""}
+	}
+	cfg, err := settings.Load()
+	if err != nil {
+		return Row{"FAIL", check, err.Error(), "correct the file, or remove it; until then new chats start as if there were none"}
+	}
+	var said, wrong []string
+	for _, name := range registry.Engines {
+		set, ok := cfg.Engines[name]
+		if !ok {
+			continue
+		}
+		text := name
+		if len(set.Homes) > 0 {
+			text += " homes " + strings.Join(set.Names(), ", ")
+		}
+		if set.Default != "" {
+			text += ", default " + set.Default
+		}
+		if set.Bin != "" {
+			text += ", started by " + set.Bin
+			if _, err := exec.LookPath(set.Bin); err != nil {
+				wrong = append(wrong, fmt.Sprintf("%s bin: %v", name, err))
+			}
+		}
+		said = append(said, text)
+		eng, err := engine.For(name)
+		if err != nil {
+			return Row{"FAIL", check, err.Error(), ""}
+		}
+		if _, ok := eng.(engine.HomeVar); !ok && len(set.Homes) > 0 {
+			wrong = append(wrong, name+" takes no home")
+		}
+		for _, h := range set.Names() {
+			if _, err := os.Stat(set.Homes[h]); err != nil {
+				wrong = append(wrong, fmt.Sprintf("%s home %s: %v", name, h, err))
+			}
+		}
+	}
+	switch {
+	case len(wrong) > 0:
+		return Row{"WARN", check, path + ": " + strings.Join(wrong, "; "), "correct the file"}
+	case len(said) == 0:
+		return Row{"ok", check, "no engine named in " + path, ""}
+	}
+	return Row{"ok", check, path + ": " + strings.Join(said, "; "), ""}
 }
 
 func lastEvent(ctx context.Context, reg *registry.Registry, name string, running []registry.Chat) Row {
@@ -233,6 +290,91 @@ func missing(ctx context.Context, reg *registry.Registry, name string) Row {
 		return Row{"WARN", check, fmt.Sprintf("%d of %d running sessions are not recorded: %s", len(absent), len(sessions), strings.Join(absent, ", ")), "enable the crosschat plugin in those sessions; each is recorded at its next event"}
 	}
 	return Row{"ok", check, fmt.Sprintf("all %d running sessions recorded", len(sessions)), ""}
+}
+
+// plugins says for each engine whether it has the crosschat plugin, as the
+// engine itself lists it; each takes a second or more, so all are asked at once.
+func plugins(ctx context.Context, reg *registry.Registry, running []registry.Chat) []Row {
+	rows := make([]Row, len(registry.Engines))
+	var wg sync.WaitGroup
+	for i, name := range registry.Engines {
+		wg.Go(func() { rows[i] = plugin(ctx, reg, name, running) })
+	}
+	wg.Wait()
+	return rows
+}
+
+func plugin(ctx context.Context, reg *registry.Registry, name string, running []registry.Chat) Row {
+	check := "plugin." + name
+	eng, err := engine.For(name)
+	if err != nil {
+		return Row{"FAIL", check, err.Error(), ""}
+	}
+	lister, ok := eng.(engine.PluginLister)
+	if !ok {
+		return Row{"ok", check, "not checked: " + name + " lists no plugins", ""}
+	}
+	if _, err := exec.LookPath(name); errors.Is(err, exec.ErrNotFound) && !slices.ContainsFunc(running, func(c registry.Chat) bool { return c.Engine == name }) {
+		return Row{"ok", check, name + " is not on PATH; not needed unless you use it", ""}
+	}
+	homes := []string{engine.Home(name)}
+	if cfg, err := settings.Load(); err == nil { // a broken file is settingsRow's to report
+		for _, h := range cfg.Engines[name].Homes {
+			homes = append(homes, h)
+		}
+	}
+	for _, c := range running {
+		if c.Engine == name && c.Home != "" {
+			homes = append(homes, c.Home)
+		}
+	}
+	slices.Sort(homes)
+	var has, lacks, unasked, absent []string
+	for _, home := range slices.Compact(homes) {
+		asking, cancel := context.WithTimeout(ctx, queueTimeout)
+		found, err := lister.Plugin(asking, home)
+		cancel()
+		if errors.Is(err, engine.ErrNoHome) {
+			absent = append(absent, home+" (not made yet)")
+			continue
+		}
+		if err != nil {
+			unasked = append(unasked, home+": "+err.Error())
+			continue
+		}
+		if found != "" {
+			has = append(has, home+": "+found)
+			continue
+		}
+		loaded := 0 // by a flag or by hand, which no list shows
+		for _, c := range running {
+			if c.Engine != name || c.Home != home {
+				continue
+			}
+			a, err := reg.Adapter(ctx, name, proc.Process{PID: c.HostPID, Start: c.HostStart})
+			if err != nil {
+				return Row{"FAIL", check, err.Error(), ""}
+			}
+			if a.PID != 0 {
+				loaded++
+			}
+		}
+		if loaded > 0 {
+			has = append(has, fmt.Sprintf("%s: not in its list, loaded another way by %d running chats", home, loaded))
+		} else {
+			lacks = append(lacks, home)
+		}
+	}
+	if len(has)+len(unasked) == 0 {
+		lacks = append(lacks, absent...)
+	}
+	if len(lacks) > 0 {
+		return Row{"WARN", check, name + " does not have the crosschat plugin on, so its chats take no messages: " + strings.Join(append(lacks, unasked...), "; "), "install it there: https://github.com/rezzminator/crosschat#install"}
+	}
+	if len(unasked) > 0 {
+		return Row{"WARN", check, "could not ask " + name + " for its plugins: " + strings.Join(unasked, "; "), ""}
+	}
+	return Row{"ok", check, strings.Join(has, "; "), ""}
 }
 
 func unclaimed(ctx context.Context, reg *registry.Registry) Row {

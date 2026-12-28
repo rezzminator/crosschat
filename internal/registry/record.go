@@ -197,6 +197,9 @@ func (r *Registry) Record(ctx context.Context, e Event) (Chat, error) {
 	if err != nil {
 		return Chat{}, fmt.Errorf("record %s of %s session %s: %w", e.Kind, e.Engine, e.SessionID, err)
 	}
+	if e.Kind == Start {
+		r.ring(ctx, out.ChatID) // mail queued while it was closed
+	}
 	return out, nil
 }
 

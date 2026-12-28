@@ -17,6 +17,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // ackTimeout bounds the wait for the plugin's ack of one inject.
@@ -34,6 +35,7 @@ type line struct {
 	Variant string `json:"variant,omitempty"`
 	OK      bool   `json:"ok,omitempty"`
 	Error   string `json:"error,omitempty"`
+	NoRoute bool   `json:"no_route,omitempty"` // of an ack: nothing was done, only the input can do it
 }
 
 // watcher is one `crosschat watch`: the inject lines it writes and the acks
@@ -147,7 +149,7 @@ func (w *watcher) inject(ctx context.Context, c registry.Chat, text string) erro
 	return w.roundTrip(ctx, l)
 }
 
-// do writes one do line (interrupt, rename, select, stop) and waits for its ack.
+// do writes one do line (interrupt, rename, select, stop, command) and waits for its ack.
 func (w *watcher) do(ctx context.Context, c registry.Chat, kind, arg string) error {
 	return w.roundTrip(ctx, line{Op: "do", Session: c.SessionID, Kind: kind, Arg: arg})
 }
@@ -182,13 +184,17 @@ func (w *watcher) roundTrip(ctx context.Context, l line) error {
 			if a.Error == "" {
 				a.Error = "refused without a reason"
 			}
+			if a.NoRoute {
+				return &engine.ErrNoRoute{Engine: "opencode", What: "run " + l.Arg, Why: a.Error}
+			}
 			return fmt.Errorf("%s: %s", what, a.Error)
 		}
 		return nil
 	case <-timer.C:
-		return fmt.Errorf("%s: no ack in %s", what, w.timeout)
+		// the line went out, so it may have been done: never sent or typed again
+		return fmt.Errorf("%s: %w: no ack in %s", what, terminal.ErrUnconfirmed, w.timeout)
 	case <-ctx.Done():
-		return fmt.Errorf("%s: %w", what, ctx.Err())
+		return fmt.Errorf("%s: %w: %w", what, terminal.ErrUnconfirmed, ctx.Err())
 	}
 }
 

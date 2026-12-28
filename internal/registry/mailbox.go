@@ -96,7 +96,11 @@ func (r *Registry) Send(ctx context.Context, to Chat, from *Chat, fromLabel, bod
 
 // Post stores one message, the door every message row goes through.
 func (r *Registry) Post(ctx context.Context, m Mail) (int64, error) {
-	return post(ctx, r.db, m, clock().UnixMilli())
+	id, err := post(ctx, r.db, m, clock().UnixMilli())
+	if err == nil {
+		r.ring(ctx, m.To.ChatID)
+	}
+	return id, err
 }
 
 type execer interface {
@@ -272,6 +276,23 @@ func (r *Registry) HasInterrupt(ctx context.Context, chatID string) (bool, error
 		return false, fmt.Errorf("read the interrupts of chat %s: %w", chatID, err)
 	}
 	return n > 0, nil
+}
+
+// MailWaits reports whether any of chatIDs holds mail the wake path may still
+// take, now or once what it waits for has happened.
+func (r *Registry) MailWaits(ctx context.Context, chatIDs []string) (bool, error) {
+	if len(chatIDs) == 0 {
+		return false, nil
+	}
+	args := []any{WakeAttempts}
+	for _, id := range chatIDs {
+		args = append(args, id)
+	}
+	var waits bool
+	if err := r.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM message WHERE delivered_at = 0 AND claimed_at = 0 AND attempts < ? AND to_chat IN (?"+strings.Repeat(", ?", len(chatIDs)-1)+"))", args...).Scan(&waits); err != nil {
+		return false, fmt.Errorf("look for waiting mail: %w", err)
+	}
+	return waits, nil
 }
 
 // Note stores reason on a message whatever its state: a delivery that went

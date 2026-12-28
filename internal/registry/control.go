@@ -63,9 +63,9 @@ func (r *Registry) Mint(ctx context.Context, c Chat) (Chat, error) {
 // Patch is the columns crosschat itself owns on a chat; a nil field is left
 // as it is.
 type Patch struct {
-	Hosting, Terminal, Launch, Space, ParentChat, Model, Effort, Directory *string
-	KillAt                                                                 *int64
-	KilledAt                                                               *int64 // hidden from ls, 0 shown
+	Hosting, Terminal, Launch, Space, ParentChat, Model, Effort, Directory, Home *string
+	KillAt                                                                       *int64
+	KilledAt                                                                     *int64 // hidden from ls, 0 shown
 	// Host is the process the chat's engine is about to be: one that never begins a session is then reaped as lost.
 	Host *proc.Process
 	// HostGone is the pid of a host crosschat replaced: while it is still the
@@ -81,7 +81,7 @@ func (r *Registry) Set(ctx context.Context, chatID string, p Patch) (Chat, error
 	for _, f := range []struct {
 		col string
 		v   *string
-	}{{"hosting", p.Hosting}, {"terminal", p.Terminal}, {"launch", p.Launch}, {"space", p.Space}, {"parent_chat", p.ParentChat}, {"model", p.Model}, {"effort", p.Effort}, {"directory", p.Directory}} {
+	}{{"hosting", p.Hosting}, {"terminal", p.Terminal}, {"launch", p.Launch}, {"space", p.Space}, {"parent_chat", p.ParentChat}, {"model", p.Model}, {"effort", p.Effort}, {"directory", p.Directory}, {"home", p.Home}} {
 		if f.v != nil {
 			sets = append(sets, f.col+" = ?")
 			args = append(args, *f.v)

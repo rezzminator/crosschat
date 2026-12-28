@@ -51,6 +51,20 @@ func runHook(ctx context.Context, e env, c command) int {
 // nothing and serves nothing.
 func off() bool { return os.Getenv("CROSSCHAT_OFF") == "1" }
 
+// runCodexScreen is `crosschat codex-screen -- CODEX ARGS...`, what a Codex
+// chat's terminal runs.
+func runCodexScreen(ctx context.Context, e env, c command) int {
+	if len(c.positional) == 0 {
+		fmt.Fprintf(e.stderr, "crosschat %s: no command line\n", engine.CodexScreenVerb)
+		return 2
+	}
+	code, err := engine.RunCodexScreen(ctx, c.positional, e.stdin, e.stdout, e.stderr)
+	if err != nil {
+		return fail(e, err)
+	}
+	return code
+}
+
 // engineFlag reads the required --engine.
 func engineFlag(e env, c command, verb string) (engine.Engine, bool) {
 	name, ok := c.flags["engine"]
@@ -117,7 +131,7 @@ func runMCP(ctx context.Context, e env, c command) int {
 // unserved are the verbs no MCP client gets as a tool: the ones that stream
 // or block until stopped, the ones that take over a terminal, and the
 // entries engines and workers exec.
-var unserved = map[string]bool{"stream": true, "watch": true, "open": true, "switch": true, "hook": true, "mcp": true, "tool": true, "work": true}
+var unserved = map[string]bool{"stream": true, "watch": true, "open": true, "switch": true, "hook": true, "mcp": true, "tool": true, "work": true, engine.CodexScreenVerb: true}
 
 // mcpVerbs is every request/response verb, from the verb table, as the MCP
 // server serves it to a client that declares mcpserver.VerbsCapability.
@@ -189,7 +203,7 @@ func runTool(ctx context.Context, e env, c command) int {
 			fmt.Fprintln(e.stderr, "crosschat tool --list takes no tool name")
 			return 2
 		}
-		out, err := json.MarshalIndent(tools.Specs, "", "  ")
+		out, err := json.MarshalIndent(tools.Listed(), "", "  ")
 		if err != nil {
 			return fail(e, err)
 		}

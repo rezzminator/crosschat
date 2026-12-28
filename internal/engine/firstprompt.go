@@ -14,8 +14,8 @@ import (
 )
 
 // Starter is an engine that opens a session only with a chat's first prompt:
-// until then its message route refuses the chat, and what is to reach it is
-// typed into its pane.
+// until then its message route may refuse the chat, and what is to reach it is
+// then typed into its pane.
 type Starter interface {
 	// Unstarted reports whether c still waits for that prompt.
 	Unstarted(c registry.Chat) (bool, error)

@@ -47,6 +47,8 @@ type Selector interface {
 }
 
 // Performer runs an op inside the chat's own adapter process; the waker's Perform calls it.
+// Kind command is one of the engine's own commands, "/name args": *ErrNoRoute
+// when the engine runs it only from its input, where the waker then types it.
 type Performer interface {
 	Perform(ctx context.Context, c registry.Chat, kind, arg string) error
 }

@@ -4,12 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/mcpserver"
+	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/testjail"
 	"github.com/rezzminator/crosschat/internal/tools"
 )
@@ -226,5 +232,54 @@ func TestLifecycleVerbsRefuseWhatTheyCannotRun(t *testing.T) {
 		if code != tc.code || out != "" || errOut != tc.stderr {
 			t.Errorf("%v = %d, stdout %q, stderr %q; want %d, stderr %q", tc.args, code, out, errOut, tc.code, tc.stderr)
 		}
+	}
+}
+
+// A command that sent a message ends only once its receiver has let the
+// connection go, whichever way the command ends.
+func TestRunEndsAfterTheConnectionsItLeftOpen(t *testing.T) {
+	dir, err := os.MkdirTemp("", "ccl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "s")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, row := range []struct {
+		name string
+		ctx  context.Context
+		args []string
+		code int
+	}{
+		{"done", context.Background(), []string{"version"}, 0},
+		{"not understood", context.Background(), []string{"fly"}, 2},
+		{"no arguments", context.Background(), nil, 2},
+		{"cancelled", stopped, []string{"ls"}, 1},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			if err := (engine.Claude{}).Wake(context.Background(), registry.Chat{ChatID: "c1", Wake: socket}, "hello"); err != nil {
+				t.Fatal(err)
+			}
+			conn, err := ln.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var closed atomic.Bool
+			go func() {
+				time.Sleep(100 * time.Millisecond) // the time an early return would have
+				closed.Store(true)
+				conn.Close()
+			}()
+			code := Run(row.ctx, row.args, strings.NewReader(""), io.Discard, io.Discard, "1.0.0")
+			if early := !closed.Load(); early || code != row.code {
+				t.Fatalf("Run = %d, before its connection closed: %v; want %d, after", code, early, row.code)
+			}
+		})
 	}
 }

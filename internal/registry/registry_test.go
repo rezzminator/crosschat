@@ -971,3 +971,98 @@ func TestAClaimAndItsReturnCheckTheRowAsItIsNow(t *testing.T) {
 		t.Fatalf("message after an expired claimer's Defer = %+v, %v; want the claim kept", m, err)
 	}
 }
+
+// A runner slot that cannot be freed is named; the next chat's is still tried
+// and expired claims are still released.
+func TestReapHostsGoesOnPastARunnerItCannotFree(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	db, err := sql.Open("sqlite", r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	start, err := proc.Start(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []string
+	for range 2 {
+		c, err := r.Mint(ctx, Chat{Engine: "claude", Hosting: HostingHeadless})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Exec("UPDATE chat SET runner_pid = ?, runner_start = ? WHERE chat_id = ?", os.Getpid(), start+"1", c.ChatID); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, c.ChatID)
+	}
+	pane, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "pane", HostPID: os.Getpid(), HostStart: start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mail, err := r.Send(ctx, pane, nil, "tester", "held", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE message SET claimed_at = 1, claimed_by = 'gone' WHERE rowid = ?", mail); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("CREATE TRIGGER stuck BEFORE UPDATE OF runner_pid ON chat BEGIN SELECT RAISE(FAIL, 'runner stuck'); END"); err != nil {
+		t.Fatal(err)
+	}
+	err = r.ReapHosts(ctx)
+	for _, id := range ids {
+		if err == nil || !strings.Contains(err.Error(), "free the dead runner of chat "+id+": ") {
+			t.Errorf("ReapHosts = %v; want the runner of %s named", err, id)
+		}
+	}
+	m, err := r.Message(ctx, mail)
+	if err != nil || m.ClaimedAt != 0 || m.FailedReason != "claim expired undelivered" {
+		t.Fatalf("expired claim = %+v, %v; want released", m, err)
+	}
+}
+
+// A write that fails on one chat ends neither the look at the terminals nor the others' reaping.
+func TestReapGoesOnPastAChatItCannotClose(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	db, err := sql.Open("sqlite", r.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	self, err := proc.Start(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real := TerminalFor
+	t.Cleanup(func() { TerminalFor = real })
+	TerminalFor = func(terminal.Ref, proc.Process) (terminal.Backend, error) { return asked{}, nil }
+	dead, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "dead host", HostPID: os.Getpid(), HostStart: self + "0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := []string{dead.ChatID}
+	for range 3 {
+		c, err := r.Mint(ctx, Chat{Engine: "claude", Terminal: "fake:gone"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, c.ChatID)
+	}
+	stuck := ids[:3]
+	if _, err := db.Exec(fmt.Sprintf("CREATE TRIGGER stuck BEFORE UPDATE OF state ON chat WHEN old.chat_id IN ('%s') BEGIN SELECT RAISE(FAIL, 'chat stuck'); END", strings.Join(stuck, "','"))); err != nil {
+		t.Fatal(err)
+	}
+	err = r.Reap(ctx)
+	for _, id := range stuck {
+		if want := "reap chat " + id + ": "; err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("Reap = %v; want it to name %q", err, want)
+		}
+	}
+	c, err := r.Get(ctx, ids[3])
+	if err != nil || c.State+" "+c.EndReason != "ended lost" {
+		t.Errorf("the free chat after Reap = %q, %v; want %q", c.State+" "+c.EndReason, err, "ended lost")
+	}
+}

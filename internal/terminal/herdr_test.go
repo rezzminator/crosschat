@@ -599,9 +599,16 @@ func TestHerdrActsOnlyOnThePaneItsOwnerRunsIn(t *testing.T) {
 	expect(t, "acts done for strangers", f.took(), []string(nil))
 
 	// A chat deeper in the pane than its first process is the pane's too.
-	raw, err := exec.Command("pgrep", "-P", fmt.Sprint(owner.PID)).Output()
-	if err != nil {
-		t.Fatal(err)
+	var raw []byte
+	var err error
+	for deadline := time.Now().Add(10 * time.Second); ; { // the shell may not have forked its sleep yet
+		if raw, err = exec.Command("pgrep", "-P", fmt.Sprint(owner.PID)).Output(); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no child of the pane's process %d: %v", owner.PID, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	var child int
 	fmt.Sscan(string(raw), &child)

@@ -63,7 +63,10 @@ func scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err err
 	if err != nil {
 		return nil, err
 	}
-	procs, err := proc.List()
+	procs, err := proc.Matching(func(args []string) bool {
+		_, a := adopterOf(args)
+		return a != nil
+	})
 	if err != nil {
 		return nil, err
 	}

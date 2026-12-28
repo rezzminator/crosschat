@@ -14,6 +14,7 @@
         "CROSSCHAT_BIN",
         "CROSSCHAT_RELEASE_BASE",
         "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
         "PLUGIN_LOG_DIR",
         "CODEX_HOME"
       ]

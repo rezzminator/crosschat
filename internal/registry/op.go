@@ -64,6 +64,7 @@ func (r *Registry) Ask(ctx context.Context, chatID, kind, arg string) error {
 	if err != nil {
 		return fmt.Errorf("op %s for chat %s: %w", kind, chatID, err)
 	}
+	r.ring(quiet, chatID)
 	deadline := time.Now().Add(askTimeout)
 	for {
 		var done int64
@@ -125,6 +126,7 @@ func (r *Registry) withdrawOp(ctx context.Context, id int64) (bool, error) {
 }
 
 // ClaimOps claims every unclaimed op of chatIDs, oldest first: one statement.
+// With none it only reads, taking no write lock.
 func (r *Registry) ClaimOps(ctx context.Context, chatIDs []string) ([]Op, error) {
 	if len(chatIDs) == 0 {
 		return nil, nil
@@ -133,7 +135,15 @@ func (r *Registry) ClaimOps(ctx context.Context, chatIDs []string) ([]Op, error)
 	for _, id := range chatIDs {
 		args = append(args, id)
 	}
-	rows, err := r.db.QueryContext(ctx, "UPDATE op SET claimed_at = ? WHERE claimed_at = 0 AND done_at = 0 AND chat_id IN (?"+strings.Repeat(", ?", len(chatIDs)-1)+") RETURNING "+opColumns, args...)
+	waiting := "claimed_at = 0 AND done_at = 0 AND chat_id IN (?" + strings.Repeat(", ?", len(chatIDs)-1) + ")"
+	var some bool
+	if err := r.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM op WHERE "+waiting+")", args[1:]...).Scan(&some); err != nil {
+		return nil, fmt.Errorf("claim ops: %w", err)
+	}
+	if !some {
+		return nil, nil
+	}
+	rows, err := r.db.QueryContext(ctx, "UPDATE op SET claimed_at = ? WHERE "+waiting+" RETURNING "+opColumns, args...)
 	if err != nil {
 		return nil, fmt.Errorf("claim ops: %w", err)
 	}

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -230,15 +231,22 @@ func (Codex) Candidate(args []string) bool { return len(args) > 0 && filepath.Ba
 
 // Adopt names the thread of an interactive codex: the rollout it writes,
 // else the one its command line resumes, else the thread its home says began
-// in its folder since it started, when there is just one. Under --no-daemon its
+// in its folder since it started, when there is just one, asking the
+// background server for one that had no prompt yet. Under --no-daemon its
 // threads are its own: one that holds no rollout has had no prompt yet.
 func (c Codex) Adopt(p Running) (Found, error) {
-	line := readArgs(p.Args[1:], codexFlags)
+	args := p.Args[1:]
+	if codexOwnServer(p.Args) {
+		if args = codexScreenArgs(p.Env); args == nil {
+			return Found{}, ErrNotAChat // it does not say which screen it serves
+		}
+	}
+	line := readArgs(args, codexFlags)
 	verb := ""
 	if len(line.words) > 0 {
 		verb = line.words[0]
 	}
-	if slices.Contains(codexCommands, verb) {
+	if slices.Contains(codexCommands, verb) || codexOnOwnServer(p.Args) {
 		return Found{}, ErrNotAChat
 	}
 	home := homeIn(p.Env, "CODEX_HOME", ".codex")
@@ -261,6 +269,15 @@ func (c Codex) Adopt(p Running) (Found, error) {
 		ids, err := transcript.CodexThreads(home, dir, began.Add(-startSlack))
 		if err != nil {
 			return Found{}, err
+		}
+		if len(ids) == 0 && !ownDaemon {
+			fresh, err := codexFresh(home, dir, began.Add(-startSlack))
+			if err != nil {
+				return Found{}, fmt.Errorf("%w: %w", ErrNoSession, err)
+			}
+			if fresh != "" {
+				ids = []string{fresh}
+			}
 		}
 		switch {
 		case len(ids) == 0 && ownDaemon:
@@ -312,6 +329,23 @@ func (c Codex) Adopt(p Running) (Found, error) {
 	return Found{e, launch.Spec{Args: own, Dir: dir, Env: launchEnv(p.Env, []string{"CODEX_", "OPENAI_"}, []string{"CODEX_THREAD_ID"})}}, err
 }
 
+// codexScreenArgs are the arguments of the screen a server of its own runs
+// for, from that server's environment; nil when that does not tell them.
+func codexScreenArgs(env map[string]string) []string {
+	var args []string
+	if json.Unmarshal([]byte(env[codexScreenVar]), &args) != nil {
+		return nil
+	}
+	return args
+}
+
+// codexOnOwnServer reports whether args are the screen half of such a chat,
+// whose process is the server.
+func codexOnOwnServer(args []string) bool {
+	at := slices.Index(args, "--remote")
+	return at >= 0 && at+1 < len(args) && strings.HasPrefix(args[at+1], "unix://") && strings.HasPrefix(filepath.Base(args[at+1]), codexOwnPrefix)
+}
+
 // codexOpensEmpty reports whether a codex started with line shows a chat that
 // waits for a prompt: neither the picker of a bare resume or fork, nor a chat
 // whose command line brings its prompt.
@@ -353,7 +387,7 @@ func (c Codex) alone(self int, dir, home string) error {
 		if len(line.words) > 0 {
 			verb = line.words[0]
 		}
-		if slices.Contains(codexCommands, verb) || homeIn(p.Env, "CODEX_HOME", ".codex") != home || codexFolder(line, p.Dir) != dir {
+		if slices.Contains(codexCommands, verb) || codexOnOwnServer(p.Args) || homeIn(p.Env, "CODEX_HOME", ".codex") != home || codexFolder(line, p.Dir) != dir {
 			return false, nil
 		}
 		thread, _, _, err := codexHeld(p.PID)
@@ -365,12 +399,12 @@ func (c Codex) alone(self int, dir, home string) error {
 // store names no process, so two screens of a folder leave its newest session
 // anyone's. A process that cannot be read leaves it unknown too.
 func alone(self int, dir string, candidate func([]string) bool, rival func(Running) (bool, error)) error {
-	procs, err := proc.List()
+	procs, err := proc.Matching(candidate)
 	if err != nil {
 		return err
 	}
 	for _, q := range procs {
-		if q.PID == self || !candidate(q.Args) || proc.Forked(q) {
+		if q.PID == self || proc.Forked(q) {
 			continue
 		}
 		other := Running{Process: q}

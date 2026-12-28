@@ -7,9 +7,45 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestMatchingDropsAProcessThatStopsFittingWhileRead(t *testing.T) {
+	sleeper := exec.Command("sleep", "30.0417")
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sleeper.Process.Kill(); _ = sleeper.Wait() })
+	var asked atomic.Int32
+	found, err := Matching(func(args []string) bool { return slices.Contains(args, "30.0417") && asked.Add(1) == 1 })
+	if err != nil || len(found) != 0 || asked.Load() != 2 {
+		t.Fatalf("Matching = %d processes, %v, fitting %d times; want none once it stops fitting, asked twice", len(found), err, asked.Load())
+	}
+}
+
+// A process start is read only for a process whose arguments keep takes.
+func TestMatchingReadsTheStartOfAKeptProcessAlone(t *testing.T) {
+	sleeper := exec.Command("sleep", "30.0418")
+	if err := sleeper.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = sleeper.Process.Kill(); _ = sleeper.Wait() })
+	defer func(f func(int) (string, error)) { startOf = f }(startOf)
+	var read, others atomic.Int32
+	startOf = func(pid int) (string, error) {
+		read.Add(1)
+		if pid != sleeper.Process.Pid {
+			others.Add(1)
+		}
+		return Start(pid)
+	}
+	found, err := Matching(func(args []string) bool { return slices.Contains(args, "30.0418") })
+	if err != nil || len(found) != 1 || read.Load() != 1 || others.Load() != 0 {
+		t.Fatalf("Matching = %d processes, %v, %d starts read, %d of them of other processes; want 1, nil, 1, 0", len(found), err, read.Load(), others.Load())
+	}
+}
 
 func TestListNamesAProcessWithItsArgumentsEnvironmentFolderAndFiles(t *testing.T) {
 	dir, err := filepath.EvalSymlinks(t.TempDir())
@@ -50,6 +86,11 @@ func TestListNamesAProcessWithItsArgumentsEnvironmentFolderAndFiles(t *testing.T
 	}
 	if began, err := StartedAt(all[at].Start); err != nil || began.Sub(before).Abs() > 3*time.Second {
 		t.Errorf("StartedAt(%q) = %s, %v; want about %s", all[at].Start, began, err, before)
+	}
+	wanted := func(args []string) bool { return slices.Equal(args, []string{"sleep", "30"}) }
+	some, err := Matching(wanted)
+	if err != nil || !slices.ContainsFunc(some, func(p Process) bool { return p.PID == pid && p.Start == all[at].Start }) || slices.ContainsFunc(some, func(p Process) bool { return !wanted(p.Args) }) {
+		t.Errorf("Matching(sleep 30) has %d processes, %v; want %d among them and no other command", len(some), err, pid)
 	}
 	env, err := Env(pid)
 	if err != nil || env["MARK"] != "a=b" || len(env) != 3 {

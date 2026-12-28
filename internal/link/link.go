@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/rezzminator/crosschat/internal/paths"
 )
 
 // Link is one linked machine: the ssh host and the crosschat path there ("" = crosschat on PATH).
@@ -55,14 +57,11 @@ func ValidateHost(host string) error {
 
 // Path is the links file: ${XDG_CONFIG_HOME:-$HOME/.config}/crosschat/links.json.
 func Path() (string, error) {
-	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
-		return filepath.Join(dir, "crosschat", "links.json"), nil
+	path, err := paths.ConfigFile("links.json")
+	if err != nil {
+		return "", fmt.Errorf("links file: %w", err)
 	}
-	home := os.Getenv("HOME")
-	if home == "" {
-		return "", errors.New("links file: HOME is unset and XDG_CONFIG_HOME is not set")
-	}
-	return filepath.Join(home, ".config", "crosschat", "links.json"), nil
+	return path, nil
 }
 
 // Load reads the links file; a missing file is an empty Config, an unreadable or malformed one an error.

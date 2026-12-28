@@ -15,9 +15,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/paths"
 	"github.com/rezzminator/crosschat/internal/proc"
@@ -46,8 +48,17 @@ type ClaudeSession struct {
 // wakeTimeout bounds one socket write.
 const wakeTimeout = 5 * time.Second
 
-// wakeLinger is how long Wake keeps the connection open after its frame.
-const wakeLinger = 2 * time.Second
+// wakeLinger is how long a connection stays open after its frame; tests
+// shorten it.
+var wakeLinger = 2 * time.Second
+
+// lingering counts the connections still open behind a written frame.
+var lingering sync.WaitGroup
+
+// Linger returns once every connection a written frame left open is closed,
+// after wakeLinger at most. A process that may have sent one calls it before it
+// exits: its end would hang up on the receiver.
+func Linger() { lingering.Wait() }
 
 func (Claude) Name() string { return "claude" }
 
@@ -165,7 +176,7 @@ func claudeState(status string) string {
 
 // Wake writes one user frame to the chat's messaging socket (fallback: this
 // process's CLAUDE_CODE_MESSAGING_SOCKET). The socket never answers: a
-// complete write is the delivery. It must run in the receiver's own MCP
+// complete write is the delivery, and Wake returns with it (Linger). It must run in the receiver's own MCP
 // child; a frame from another process waits behind a dialog.
 func (Claude) Wake(ctx context.Context, c registry.Chat, text string) error {
 	return claudeSend(ctx, c, "wake", text)
@@ -191,23 +202,30 @@ func claudeSend(ctx context.Context, c registry.Chat, what, text string) error {
 	if err != nil {
 		return fmt.Errorf("claude %s of chat %s: %w", what, c.ChatID, err)
 	}
-	defer conn.Close()
 	if deadline, ok := ctx.Deadline(); ok {
 		if err := conn.SetWriteDeadline(deadline); err != nil {
+			conn.Close()
 			return fmt.Errorf("claude %s of chat %s: %w", what, c.ChatID, err)
 		}
 	}
 	if _, err := conn.Write(append(frame, '\n')); err != nil {
+		conn.Close()
 		return fmt.Errorf("claude %s of chat %s: write %s: %w", what, c.ChatID, socket, err)
 	}
 	// Claude Code verifies the sender's pid on the open connection; a frame
 	// whose sender already hung up arrives "from an unidentified session" and
 	// a bypass-mode receiver holds it behind a dialog. Stay connected until
-	// Claude Code closes or wakeLinger passes; it never sends a byte.
+	// Claude Code closes or wakeLinger passes; it never sends a byte. The frame
+	// is delivered already, so the caller does not wait for that.
 	if err := conn.SetReadDeadline(time.Now().Add(wakeLinger)); err != nil {
-		return fmt.Errorf("claude %s of chat %s: %w", what, c.ChatID, err)
+		conn.Close()
+		jsonlog.Error("claude", "no linger after the frame went out", "chat", c.ChatID, "error", err.Error())
+		return nil // written: an error here would send it again
 	}
-	_, _ = io.Copy(io.Discard, conn) // ends on EOF or the deadline; neither is a delivery failure
+	lingering.Go(func() {
+		defer conn.Close()
+		_, _ = io.Copy(io.Discard, conn) // ends on EOF or the deadline; neither is a delivery failure
+	})
 	return nil
 }
 
@@ -410,10 +428,10 @@ func claudeModuleMarker(state, socket string) string {
 // written by the process that started at hostStart (seconds, as proc
 // records it; "" skips the age check).
 func claudeModuleLoaded(state, socket, hostStart string) bool {
-	if socket == "" {
-		return false
-	}
-	path := claudeModuleMarker(state, socket)
+	return socket != "" && claudeMarked(claudeModuleMarker(state, socket), socket, hostStart)
+}
+
+func claudeMarked(path, socket, hostStart string) bool {
 	raw, err := os.ReadFile(path)
 	if err != nil || string(raw) != socket {
 		return false
@@ -427,6 +445,13 @@ func claudeModuleLoaded(state, socket, hostStart string) bool {
 	}
 	info, err := os.Stat(path)
 	return err == nil && float64(info.ModTime().UnixNano())/1e9 >= started
+}
+
+// claudeCommands is the marker of a module that takes op command, named and
+// aged as claudeModuleMarker's: an older module would let that frame through
+// to the model as a message.
+func claudeCommands(state, socket, hostStart string) bool {
+	return claudeMarked(filepath.Join(state, "claude-module", "command-"+filepath.Base(socket)), socket, hostStart)
 }
 
 // claudeOpPrefix opens an op frame; the module consumes a delivery that is
@@ -450,7 +475,7 @@ type claudeAck struct {
 	Error *string `json:"error"`
 }
 
-// Perform runs interrupt, rename, retune and stop through the function-hook
+// Perform runs interrupt, rename, retune, stop and a slash command through the function-hook
 // module: an op frame on the chat's own messaging socket that the module's
 // session.receive consumes before it becomes a turn, answered in a file
 // under the state directory. Without the module (function hooks off) every
@@ -459,7 +484,7 @@ type claudeAck struct {
 // through the chat's terminal and the rest to their callers' fallbacks.
 func (Claude) Perform(ctx context.Context, c registry.Chat, kind, arg string) error {
 	switch kind {
-	case "interrupt", "rename", "retune", "stop":
+	case "interrupt", "rename", "retune", "stop", "command":
 	default:
 		return &ErrNoRoute{Engine: "claude", What: "perform " + kind, Why: "no in-process route"}
 	}
@@ -473,6 +498,9 @@ func (Claude) Perform(ctx context.Context, c registry.Chat, kind, arg string) er
 	}
 	if !claudeModuleLoaded(state, socket, c.HostStart) {
 		return &ErrNoRoute{Engine: "claude", What: "perform " + kind, Why: claudeModuleOff}
+	}
+	if kind == "command" && !claudeCommands(state, socket, c.HostStart) {
+		return &ErrNoRoute{Engine: "claude", What: "run " + arg, Why: "this chat's function-hook module is older than commands"}
 	}
 	dir := filepath.Join(state, "claude-module")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -490,7 +518,20 @@ func (Claude) Perform(ctx context.Context, c registry.Chat, kind, arg string) er
 	if err := claudeSend(ctx, c, "op "+kind, claudeOpPrefix+string(frame)); err != nil {
 		return err
 	}
-	return claudeAwaitAck(ctx, c, kind, ack)
+	err = claudeAwaitAck(ctx, c, kind, ack)
+	if refused := new(claudeRefusal); kind == "command" && errors.As(err, &refused) {
+		return &ErrNoRoute{Engine: "claude", What: "run " + arg, Why: refused.why} // it never ran
+	} else if kind == "command" && err != nil {
+		return fmt.Errorf("%w: %w", terminal.ErrUnconfirmed, err)
+	}
+	return err
+}
+
+// claudeRefusal is the module's own no to an op.
+type claudeRefusal struct{ kind, chatID, why string }
+
+func (e *claudeRefusal) Error() string {
+	return fmt.Sprintf("claude op %s of chat %s: %s", e.kind, e.chatID, e.why)
 }
 
 // claudeAwaitAck waits up to claudeAckWait for the module's answer at ack,
@@ -505,7 +546,7 @@ func claudeAwaitAck(ctx context.Context, c registry.Chat, kind, ack string) erro
 					return fmt.Errorf("claude op %s of chat %s: %w", kind, c.ChatID, err)
 				}
 				if *a.Error != "" {
-					return fmt.Errorf("claude op %s of chat %s: %s", kind, c.ChatID, *a.Error)
+					return &claudeRefusal{kind, c.ChatID, *a.Error}
 				}
 				return nil
 			}

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
@@ -91,8 +92,10 @@ func withHome(eng engine.Engine, s launch.Spec, home string) (launch.Spec, error
 }
 
 // prepare finishes an engine command for c: its folder, the launch
-// environment and CROSSCHAT_CHAT, which binds the process's first session to
-// c (rule 8).
+// environment, CROSSCHAT_CHAT, which binds the process's first session to
+// c (rule 8), and CROSSCHAT_ENV, the names of the variables of the launch
+// environment: a program that starts the engine (settings' bin) tells by it
+// what this chat was given from what its terminal merely inherited.
 func prepare(cmd terminal.Command, c registry.Chat, s launch.Spec) terminal.Command {
 	if cmd.Dir == "" {
 		cmd.Dir = s.Dir
@@ -104,8 +107,10 @@ func prepare(cmd terminal.Command, c registry.Chat, s launch.Spec) terminal.Comm
 	if env == nil {
 		env = map[string]string{}
 	}
+	given := slices.Sorted(maps.Keys(env))
 	maps.Copy(env, cmd.Env)
 	env["CROSSCHAT_CHAT"] = c.ChatID
+	env["CROSSCHAT_ENV"] = strings.Join(given, ",")
 	// The caller detection reads these first: one inherited from the chat
 	// that launched this one would name that chat as the caller.
 	for _, k := range callerEnv {
@@ -298,7 +303,14 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 			return Result{}, fmt.Errorf("new: the folder: %w", err)
 		}
 	}
-	spec, err := withHome(eng, launch.Spec{Bin: a.Bin, Args: a.Args, Env: a.Env, Dir: a.Directory, First: a.First}, a.Home)
+	set, _ := settingsOf(a.Engine) // homeNamed refuses a name a broken file leaves unknown
+	if a.Home, err = homeNamed(a.Engine, a.Home); err != nil {
+		return Result{}, fmt.Errorf("new: %w", err)
+	}
+	if a.Home == "" {
+		a.Home = birthHome(ctx, reg, eng, set, a.Env)
+	}
+	spec, err := withHome(eng, launch.Spec{Bin: cmp.Or(a.Bin, set.Bin), Args: a.Args, Env: a.Env, Dir: a.Directory, First: a.First}, a.Home)
 	if err != nil {
 		return Result{}, err
 	}
@@ -595,6 +607,9 @@ func branch(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		spec.Dir = from.Directory
 	}
 	spec = overlay(spec, a.Bin, a.Env, a.Args)
+	if a.Home, err = homeNamed(from.Engine, a.Home); err != nil {
+		return Result{}, fmt.Errorf("branch: %w", err)
+	}
 	home := from.Home
 	if hv, ok := eng.(engine.HomeVar); ok && a.Env[hv.HomeVar()] != "" {
 		home = a.Env[hv.HomeVar()]
@@ -708,6 +723,9 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if err != nil {
 		return Result{}, err
 	}
+	if a.Home, err = homeNamed(c.Engine, a.Home); err != nil {
+		return Result{}, fmt.Errorf("reload: %w", err)
+	}
 	tuneOnly := (a.Model != "" || a.Effort != "") && a.Home == "" && a.Bin == "" && a.Env == nil && a.Args == nil && a.Directory == "" && !a.New
 	if r, ok := eng.(engine.Retuner); ok && tuneOnly && c.Running() && c.Hosting == registry.HostingPane {
 		err := r.Retune(ctx, c, a.Model, a.Effort)
@@ -715,6 +733,9 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		if err == nil {
 			if c, err = reg.Set(ctx, c.ChatID, registry.Patch{Model: nonEmpty(a.Model), Effort: nonEmpty(a.Effort)}); err != nil {
 				return Result{}, err
+			}
+			if err := postChain(ctx, reg, c, caller, "", 0, a.Then); err != nil {
+				return Result{}, fmt.Errorf("reload: chat %s was retuned, but %w", c.ChatID, err)
 			}
 			return launchResult(ctx, reg, c, "retuned", launchData{})
 		}
@@ -736,7 +757,7 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	raw := spec.Encode()
 	p := registry.Patch{Launch: &raw, Model: nonEmpty(a.Model), Effort: nonEmpty(a.Effort)}
 	if !a.New { // --new gives the folder to the successor; the chat it replaces keeps its own
-		p.Directory = nonEmpty(a.Directory)
+		p.Directory, p.Home = nonEmpty(a.Directory), nonEmpty(a.Home)
 	}
 	if c.Hosting == registry.HostingPane && c.Running() {
 		b, ref, err := paneOf(c)

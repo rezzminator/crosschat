@@ -333,12 +333,14 @@ func fromLabel(ctx context.Context, reg *registry.Registry, caller *registry.Cha
 // With woken it also stops at a failed attempt: the one turn started for the
 // message is over then.
 func pollDelivery(ctx context.Context, reg *registry.Registry, id int64, deadline time.Time, woken bool) (registry.Message, error) {
+	pause := deliveryPoll / 32 // a waker at rest has it within a few ms
 	for {
 		m, err := reg.Message(ctx, id)
 		if err != nil || m.DeliveredAt != 0 || woken && m.FailedReason != "" || !time.Now().Before(deadline) {
 			return m, err
 		}
-		if err := sleep(ctx, deliveryPoll); err != nil {
+		pause = min(2*pause, deliveryPoll)
+		if err := sleep(ctx, pause); err != nil {
 			return m, err
 		}
 	}

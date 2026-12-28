@@ -103,6 +103,9 @@ func InputFree(ctx context.Context, eng Engine, b terminal.Backend, ref terminal
 	if err = errors.Join(sent, err); err != nil {
 		return false, err
 	}
+	if now == text { // not shown within echoWait: it may be either, so the next call asks again
+		return false, nil
+	}
 	if now != "/" {
 		looks.Store(ref, look{text: text, draft: true})
 		return false, nil
