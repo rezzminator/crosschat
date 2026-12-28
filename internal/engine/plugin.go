@@ -19,8 +19,11 @@ type PluginLister interface {
 	Plugin(ctx context.Context, home string) (string, error)
 }
 
-// ErrNoHome is a home the engine has not set up yet, so no plugin is there.
+// ErrNoHome is a home the engine has not set up yet.
 var ErrNoHome = errors.New("this home is not set up yet")
+
+// ErrUnopened is an ErrNoHome the engine was never asked about: a plugin may be on there.
+var ErrUnopened = fmt.Errorf("%w: never opened, so not asked", ErrNoHome)
 
 // Plugin asks Claude only of a home whose state it already keeps: asked of any
 // other, `claude` writes a new state file and a backups folder there.
@@ -45,7 +48,7 @@ func (Claude) Plugin(ctx context.Context, home string) (string, error) {
 }
 
 // claudeEnv is the environment in which `claude` reads home's own state,
-// ErrNoHome when it has none.
+// ErrUnopened when it has none.
 func claudeEnv(home string) ([]string, error) {
 	_, err := os.Stat(filepath.Join(home, ".claude.json"))
 	if err == nil {
@@ -57,10 +60,10 @@ func claudeEnv(home string) ([]string, error) {
 	// Without the variable Claude keeps the default home's state beside the folder.
 	user := os.Getenv("HOME")
 	if user == "" || filepath.Clean(home) != filepath.Join(user, ".claude") {
-		return nil, ErrNoHome
+		return nil, ErrUnopened
 	}
 	if _, err := os.Stat(filepath.Join(user, ".claude.json")); errors.Is(err, fs.ErrNotExist) {
-		return nil, ErrNoHome
+		return nil, ErrUnopened
 	} else if err != nil {
 		return nil, err
 	}

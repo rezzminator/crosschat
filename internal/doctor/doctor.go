@@ -329,11 +329,14 @@ func plugin(ctx context.Context, reg *registry.Registry, name string, running []
 		}
 	}
 	slices.Sort(homes)
-	var has, lacks, unasked, absent []string
+	var has, lacks, unasked, absent, unopened []string
 	for _, home := range slices.Compact(homes) {
 		asking, cancel := context.WithTimeout(ctx, queueTimeout)
 		found, err := lister.Plugin(asking, home)
 		cancel()
+		if errors.Is(err, engine.ErrUnopened) {
+			unopened = append(unopened, home)
+		}
 		if errors.Is(err, engine.ErrNoHome) {
 			absent = append(absent, home+" (not set up yet)")
 			continue
@@ -364,6 +367,9 @@ func plugin(ctx context.Context, reg *registry.Registry, name string, running []
 		} else {
 			lacks = append(lacks, home)
 		}
+	}
+	if len(has)+len(unasked)+len(lacks) == 0 && len(unopened) > 0 {
+		return Row{"ok", check, "not checked: " + name + " has not been opened yet in " + strings.Join(unopened, "; "), ""}
 	}
 	if len(has)+len(unasked) == 0 {
 		lacks = append(lacks, absent...)

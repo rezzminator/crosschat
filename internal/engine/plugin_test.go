@@ -99,8 +99,8 @@ echo '[{"id":"crosschat@shelf","version":"1","enabled":true}]'
 			}
 			switch row.want {
 			case none:
-				if found != "" || !errors.Is(err, ErrNoHome) || string(asked) != "" {
-					t.Errorf("Plugin = %q, %v, asked with %q; want ErrNoHome, not asked", found, err, asked)
+				if found != "" || !errors.Is(err, ErrUnopened) || !errors.Is(err, ErrNoHome) || string(asked) != "" {
+					t.Errorf("Plugin = %q, %v, asked with %q; want ErrUnopened, not asked", found, err, asked)
 				}
 				if after := tree(t, root); !slices.Equal(after, before) {
 					t.Errorf("files are %q; want %q", after, before)

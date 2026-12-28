@@ -111,6 +111,7 @@ func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
 	home["opencode"] = engine.Home("opencode")
 	other := t.TempDir()
 	second, bare := t.TempDir(), t.TempDir() // two Claude homes, bare with no state
+	bare2 := t.TempDir()
 	claudeState(t, home["claude"])
 	claudeState(t, second)
 	const fix = " — fix: install it there: https://github.com/rezzminator/crosschat#install"
@@ -144,7 +145,9 @@ func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
 		{"another's", "claude", `echo '[{"id":"notcrosschat@shelf","version":"1","enabled":true}]'`, "", nil, lacks("claude") + home["claude"] + fix},
 		{"in one home of two", "claude", `case $CLAUDE_CONFIG_DIR in ` + second + `) echo '[]';; *) echo '[{"id":"crosschat@shelf","version":"1","enabled":true}]';; esac`, `{"engines":{"claude":{"homes":{"w":"` + second + `"}}}}`, nil, lacks("claude") + second + fix},
 		{"a home without state", "claude", `echo '[{"id":"crosschat@shelf","version":"1","enabled":true}]'`, `{"engines":{"claude":{"homes":{"w":"` + bare + `"}}}}`, nil, "ok plugin.claude: " + home["claude"] + ": crosschat@shelf 1"},
-		{"no home with state", "claude", `echo '[]'`, "bare", nil, lacks("claude") + bare + " (not set up yet)" + fix},
+		{"no home with state", "claude", `echo '[]'`, "bare", nil, "ok plugin.claude: not checked: claude has not been opened yet in " + bare + "; " + bare2},
+		{"lacking beside a home without state", "claude", `echo '[]'`, `{"engines":{"claude":{"homes":{"w":"` + bare + `"}}}}`, nil, lacks("claude") + home["claude"] + "; " + bare + " (not set up yet)" + fix},
+		{"not answering beside a home without state", "claude", `exit 1`, `{"engines":{"claude":{"homes":{"w":"` + bare + `"}}}}`, nil, "WARN plugin.claude: could not ask claude for its plugins: " + home["claude"] + ": claude plugin list --json: exit status 1 "},
 		{"on", "codex", `[ "$*" = "mcp list --json" ] && echo '[{"name":"x"},{"name":"crosschat","enabled":true,"transport":{"command":"./x"}}]'`, "", nil, "ok plugin.codex: " + home["codex"] + ": MCP server ./x"},
 		{"off", "codex", `echo '[{"name":"crosschat","enabled":false}]'`, "", nil, lacks("codex") + home["codex"] + fix},
 		{"loaded by hand", "codex", `echo '[]'`, "", joined, "ok plugin.codex: " + home["codex"] + ": not in its list, loaded another way by 1 running chats; " + other + ": not in its list, loaded another way by 1 running chats"},
@@ -163,9 +166,12 @@ func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
 		os.Remove(settingsFile())
 		if row.settings == "gone" {
 			t.Setenv("CODEX_HOME", "/gone")
-		} else if row.settings == "bare" {
+		}
+		if row.settings == "bare" {
 			t.Setenv("CLAUDE_CONFIG_DIR", bare)
-		} else if row.settings != "" {
+			row.settings = `{"engines":{"claude":{"homes":{"w":"` + bare2 + `"}}}}`
+		}
+		if row.settings != "" && row.settings != "gone" {
 			if err := os.MkdirAll(filepath.Dir(settingsFile()), 0o700); err != nil {
 				t.Fatal(err)
 			}
