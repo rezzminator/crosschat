@@ -49,6 +49,14 @@ func fakeTmux(t *testing.T) string {
 	return dir
 }
 
+// claudeState makes home one Claude keeps state in.
+func claudeState(t *testing.T, home string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 var logSince = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 // logRows is the log checks' rows while nothing was ever logged.
@@ -102,6 +110,9 @@ func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
 	t.Setenv("CODEX_HOME", home["codex"])
 	home["opencode"] = engine.Home("opencode")
 	other := t.TempDir()
+	second, bare := t.TempDir(), t.TempDir() // two Claude homes, bare with no state
+	claudeState(t, home["claude"])
+	claudeState(t, second)
 	const fix = " — fix: install it there: https://github.com/rezzminator/crosschat#install"
 	lacks := func(name string) string {
 		return "WARN plugin." + name + ": " + name + " does not have the crosschat plugin on, so its chats take no messages: "
@@ -131,13 +142,15 @@ func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
 		{"on", "claude", `[ "$*" = "plugin list --json" ] && echo '[{"id":"x@y","enabled":true},{"id":"crosschat@shelf","version":"1.2.3","enabled":true}]'`, "", nil, "ok plugin.claude: " + home["claude"] + ": crosschat@shelf 1.2.3"},
 		{"off", "claude", `echo '[{"id":"crosschat@shelf","version":"1.2.3","enabled":false}]'`, "", nil, lacks("claude") + home["claude"] + fix},
 		{"another's", "claude", `echo '[{"id":"notcrosschat@shelf","version":"1","enabled":true}]'`, "", nil, lacks("claude") + home["claude"] + fix},
-		{"in one home of two", "claude", `case $CLAUDE_CONFIG_DIR in /w) echo '[]';; *) echo '[{"id":"crosschat@shelf","version":"1","enabled":true}]';; esac`, `{"engines":{"claude":{"homes":{"w":"/w"}}}}`, nil, lacks("claude") + "/w" + fix},
+		{"in one home of two", "claude", `case $CLAUDE_CONFIG_DIR in ` + second + `) echo '[]';; *) echo '[{"id":"crosschat@shelf","version":"1","enabled":true}]';; esac`, `{"engines":{"claude":{"homes":{"w":"` + second + `"}}}}`, nil, lacks("claude") + second + fix},
+		{"a home without state", "claude", `echo '[{"id":"crosschat@shelf","version":"1","enabled":true}]'`, `{"engines":{"claude":{"homes":{"w":"` + bare + `"}}}}`, nil, "ok plugin.claude: " + home["claude"] + ": crosschat@shelf 1"},
+		{"no home with state", "claude", `echo '[]'`, "bare", nil, lacks("claude") + bare + " (not set up yet)" + fix},
 		{"on", "codex", `[ "$*" = "mcp list --json" ] && echo '[{"name":"x"},{"name":"crosschat","enabled":true,"transport":{"command":"./x"}}]'`, "", nil, "ok plugin.codex: " + home["codex"] + ": MCP server ./x"},
 		{"off", "codex", `echo '[{"name":"crosschat","enabled":false}]'`, "", nil, lacks("codex") + home["codex"] + fix},
 		{"loaded by hand", "codex", `echo '[]'`, "", joined, "ok plugin.codex: " + home["codex"] + ": not in its list, loaded another way by 1 running chats; " + other + ": not in its list, loaded another way by 1 running chats"},
 		{"off in the home of a running chat", "codex", `[ "$CODEX_HOME" = ` + other + ` ] && echo '[]' || echo '[{"name":"crosschat","enabled":true}]'`, "", []registry.Chat{{Engine: "codex", Home: other}}, lacks("codex") + other + fix},
 		{"a home not made yet", "codex", refuses, `{"engines":{"codex":{"homes":{"w":"/w"}}}}`, joined[:1], "ok plugin.codex: " + home["codex"] + ": not in its list, loaded another way by 1 running chats"},
-		{"no home made yet", "codex", refuses, "gone", nil, lacks("codex") + "/gone (not made yet)" + fix},
+		{"no home made yet", "codex", refuses, "gone", nil, lacks("codex") + "/gone (not set up yet)" + fix},
 		{"by a path and by one with options", "opencode", `[ "$*" = "debug config" ] && echo '{"plugin":[["other",{}],["file:///c/crosschat",{"a":1}]]}'`, "", nil, "ok plugin.opencode: " + home["opencode"] + ": file:///c/crosschat"},
 		{"no plugin key", "opencode", `echo '{}'`, "", nil, lacks("opencode") + home["opencode"] + fix},
 		{"no answer to read", "opencode", `echo sorry`, "", nil, "WARN plugin.opencode: could not ask opencode for its plugins: " + home["opencode"] + ": opencode debug config: invalid character 's' looking for beginning of value"},
@@ -150,6 +163,8 @@ func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
 		os.Remove(settingsFile())
 		if row.settings == "gone" {
 			t.Setenv("CODEX_HOME", "/gone")
+		} else if row.settings == "bare" {
+			t.Setenv("CLAUDE_CONFIG_DIR", bare)
 		} else if row.settings != "" {
 			if err := os.MkdirAll(filepath.Dir(settingsFile()), 0o700); err != nil {
 				t.Fatal(err)
@@ -162,6 +177,7 @@ func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
 			t.Errorf("%s, %s: %q\nwant %q", row.engine, row.name, got, row.want)
 		}
 		t.Setenv("CODEX_HOME", home["codex"])
+		t.Setenv("CLAUDE_CONFIG_DIR", home["claude"])
 	}
 	// An engine whose chats run is asked about even when this process's PATH lacks it.
 	t.Setenv("PATH", t.TempDir())
@@ -208,6 +224,7 @@ func TestRunReportsEachCheck(t *testing.T) {
 		codex := fakeCodex(t, 2)
 		home := t.TempDir()
 		t.Setenv("CLAUDE_CONFIG_DIR", home)
+		claudeState(t, home)
 		start, err := proc.Start(os.Getpid())
 		if err != nil {
 			t.Fatal(err)
@@ -241,7 +258,7 @@ func TestRunReportsEachCheck(t *testing.T) {
 			"ok missing-sessions.codex: not checked: codex keeps no list of running sessions crosschat can read\n" +
 			"ok missing-sessions.opencode: not checked: opencode keeps no list of running sessions crosschat can read\n" +
 			"WARN plugin.claude: could not ask claude for its plugins: " + home + `: claude plugin list --json: exec: "claude": executable file not found in $PATH ` + "\n" +
-			"WARN plugin.codex: codex does not have the crosschat plugin on, so its chats take no messages: " + engine.Home("codex") + " (not made yet) — fix: install it there: https://github.com/rezzminator/crosschat#install\n" +
+			"WARN plugin.codex: codex does not have the crosschat plugin on, so its chats take no messages: " + engine.Home("codex") + " (not set up yet) — fix: install it there: https://github.com/rezzminator/crosschat#install\n" +
 			"ok plugin.opencode: opencode is not on PATH; not needed unless you use it\n" +
 			"ok unclaimed-messages: none older than 60 s\n" + newRows +
 			"WARN codex-queue: " + codex + " queue --help failed: exit status 2: unknown subcommand queue — fix: update Codex; crosschat wakes Codex chats with codex queue\n" + logRows()

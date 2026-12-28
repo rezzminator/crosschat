@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -17,15 +19,21 @@ type PluginLister interface {
 	Plugin(ctx context.Context, home string) (string, error)
 }
 
-// ErrNoHome is a home the engine has not made yet, so no plugin is there.
-var ErrNoHome = errors.New("this home is not made yet")
+// ErrNoHome is a home the engine has not set up yet, so no plugin is there.
+var ErrNoHome = errors.New("this home is not set up yet")
 
+// Plugin asks Claude only of a home whose state it already keeps: asked of any
+// other, `claude` writes a new state file and a backups folder there.
 func (Claude) Plugin(ctx context.Context, home string) (string, error) {
 	var list []struct {
 		ID, Version string
 		Enabled     bool
 	}
-	if err := says(ctx, &list, "CLAUDE_CONFIG_DIR="+home, "claude", "plugin", "list", "--json"); err != nil {
+	env, err := claudeEnv(home)
+	if err != nil {
+		return "", err
+	}
+	if err := says(ctx, &list, env, "claude", "plugin", "list", "--json"); err != nil {
 		return "", err
 	}
 	for _, p := range list {
@@ -34,6 +42,29 @@ func (Claude) Plugin(ctx context.Context, home string) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// claudeEnv is the environment in which `claude` reads home's own state,
+// ErrNoHome when it has none.
+func claudeEnv(home string) ([]string, error) {
+	_, err := os.Stat(filepath.Join(home, ".claude.json"))
+	if err == nil {
+		return append(os.Environ(), "CLAUDE_CONFIG_DIR="+home), nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	// Without the variable Claude keeps the default home's state beside the folder.
+	user := os.Getenv("HOME")
+	if user == "" || filepath.Clean(home) != filepath.Join(user, ".claude") {
+		return nil, ErrNoHome
+	}
+	if _, err := os.Stat(filepath.Join(user, ".claude.json")); errors.Is(err, fs.ErrNotExist) {
+		return nil, ErrNoHome
+	} else if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "CLAUDE_CONFIG_DIR=") }), nil
 }
 
 // Plugin is told by the plugin's MCP server, which Codex lists for the plugin
@@ -48,7 +79,7 @@ func (Codex) Plugin(ctx context.Context, home string) (string, error) {
 		Enabled   bool
 		Transport struct{ Command string }
 	}
-	if err := says(ctx, &list, "CODEX_HOME="+home, "codex", "mcp", "list", "--json"); err != nil {
+	if err := says(ctx, &list, append(os.Environ(), "CODEX_HOME="+home), "codex", "mcp", "list", "--json"); err != nil {
 		return "", err
 	}
 	for _, s := range list {
@@ -65,7 +96,7 @@ func (OpenCode) Plugin(ctx context.Context, _ string) (string, error) {
 	var cfg struct {
 		Plugin []json.RawMessage // a path, or [path, options]
 	}
-	if err := says(ctx, &cfg, "CROSSCHAT_OFF=1", "opencode", "debug", "config"); err != nil {
+	if err := says(ctx, &cfg, append(os.Environ(), "CROSSCHAT_OFF=1"), "opencode", "debug", "config"); err != nil {
 		return "", err
 	}
 	for _, raw := range cfg.Plugin {
@@ -84,9 +115,9 @@ func (OpenCode) Plugin(ctx context.Context, _ string) (string, error) {
 }
 
 // says decodes the JSON an engine's own command prints, run outside any
-// project with env added. Its output goes to a file: OpenCode exits before a
+// project in env. Its output goes to a file: OpenCode exits before a
 // pipe has taken the whole of it.
-func says(ctx context.Context, into any, env string, argv ...string) error {
+func says(ctx context.Context, into any, env []string, argv ...string) error {
 	out, err := os.CreateTemp("", "crosschat-says-")
 	if err != nil {
 		return err
@@ -95,7 +126,7 @@ func says(ctx context.Context, into any, env string, argv ...string) error {
 	defer out.Close()
 	var stderr strings.Builder
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = "/", append(os.Environ(), env), out, &stderr
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr = "/", env, out, &stderr
 	what := strings.Join(argv, " ")
 	if err := cmd.Run(); err != nil {
 		if ctx.Err() != nil {

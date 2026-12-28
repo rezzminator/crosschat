@@ -335,7 +335,7 @@ func plugin(ctx context.Context, reg *registry.Registry, name string, running []
 		found, err := lister.Plugin(asking, home)
 		cancel()
 		if errors.Is(err, engine.ErrNoHome) {
-			absent = append(absent, home+" (not made yet)")
+			absent = append(absent, home+" (not set up yet)")
 			continue
 		}
 		if err != nil {
