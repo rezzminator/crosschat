@@ -26,6 +26,8 @@ const exiting = 0x2000
 // kernelStrings name what the kernel hands a new program after its environment
 // (its "apple" strings), those that can come first: pads to a word boundary
 // alone part the two, so one environment in eight runs straight into them.
+// Each holds a 0x value, or none once the process's libraries have cleared it:
+// a user's variable that only shares the name is one of the environment.
 var kernelStrings = []string{"pfz", "stack_guard", "malloc_entropy", "ptr_munge", "main_stack"}
 
 // argArea is a process's kern.procargs2, a variable so a test gives one.
@@ -105,7 +107,8 @@ func procargs(pid int) (argv, env []string, err error) {
 		return words, nil, nil
 	}
 	for _, kv := range words[argc:] {
-		if name, _, _ := strings.Cut(kv, "="); kv == "" || slices.Contains(kernelStrings, name) {
+		name, value, _ := strings.Cut(kv, "=")
+		if kv == "" || slices.Contains(kernelStrings, name) && (value == "" || strings.HasPrefix(value, "0x")) {
 			break
 		}
 		env = append(env, kv)

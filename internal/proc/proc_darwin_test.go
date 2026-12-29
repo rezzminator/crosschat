@@ -41,6 +41,7 @@ func TestEnvEndsWhereTheKernelsStringsBegin(t *testing.T) {
 		{"none between", head + "MARK=here\x00stack_guard=0x1\x00malloc_entropy=0x1,0x2\x00" + kernel, map[string]string{"MARK": "here"}, false},
 		{"none between, the guard page first", head + "MARK=here\x00pfz=0x1\x00stack_guard=0x1\x00" + kernel, map[string]string{"MARK": "here"}, false},
 		{"none between, the pointer key first", head + "MARK=here\x00" + kernel, map[string]string{"MARK": "here"}, false},
+		{"user variables of the kernel's names", head + "main_stack=big\x00pfz=1\x00MARK=here\x00" + kernel, map[string]string{"main_stack": "big", "pfz": "1", "MARK": "here"}, false},
 		{"withheld", head, nil, true},
 		{"the kernel's strings alone", head + "stack_guard=0x1\x00" + kernel, nil, true},
 		{"malformed", "\x02\x00", nil, false},
