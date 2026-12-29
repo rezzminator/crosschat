@@ -1,0 +1,29 @@
+{
+  "name": "crosschat",
+  "description": "Records every chat of Claude Code, Codex and OpenCode and lets chats message each other across engines.",
+  "owner": {
+    "name": "rezzminator",
+    "url": "https://github.com/rezzminator/crosschat"
+  },
+  "plugins": [
+    {
+      "name": "crosschat",
+      "source": "./plugins/crosschat",
+      "description": "Records every chat of Claude Code, Codex and OpenCode and lets chats message each other across engines.",
+      "author": {
+        "name": "rezzminator · Professor",
+        "url": "https://github.com/rezzminator/professor"
+      },
+      "homepage": "https://github.com/rezzminator/crosschat",
+      "license": "MIT",
+      "keywords": [
+        "claude-code",
+        "codex",
+        "opencode",
+        "mcp",
+        "chat",
+        "professor"
+      ]
+    }
+  ]
+}

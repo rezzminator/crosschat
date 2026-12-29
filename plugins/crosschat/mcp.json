@@ -1,0 +1,23 @@
+{
+  "mcpServers": {
+    "crosschat": {
+      "command": "./libexec/crosschat",
+      "args": [
+        "mcp",
+        "--engine",
+        "codex"
+      ],
+      "cwd": "./",
+      "env_vars": [
+        "CROSSCHAT_STATE",
+        "CROSSCHAT_HOME",
+        "CROSSCHAT_BIN",
+        "CROSSCHAT_RELEASE_BASE",
+        "XDG_STATE_HOME",
+        "XDG_CONFIG_HOME",
+        "PLUGIN_LOG_DIR",
+        "CODEX_HOME"
+      ]
+    }
+  }
+}

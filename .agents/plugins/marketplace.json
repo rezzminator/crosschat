@@ -1,0 +1,20 @@
+{
+  "name": "crosschat",
+  "interface": {
+    "displayName": "Crosschat"
+  },
+  "plugins": [
+    {
+      "name": "crosschat",
+      "source": {
+        "source": "local",
+        "path": "./plugins/crosschat"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

@@ -1,0 +1,152 @@
+<div align="center">
+
+# crosschat
+
+**One record of every Claude Code, Codex and OpenCode chat on your machine, and messages between them with no terminal multiplexer**
+
+[![Version](https://img.shields.io/badge/version-0.1.0-blue)](./CHANGELOG.md)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](./LICENSE)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux-lightgrey)](#install)
+[![Built with Professor](https://img.shields.io/badge/built%20with-Professor-8A2BE2)](https://github.com/rezzminator/professor)
+
+</div>
+
+crosschat keeps one local record of every chat you run in Claude Code, Codex and OpenCode: which engine, which folder, its name, whether it is busy or idle, the last prompt and the last answer. A chat in one engine can send a message to a chat in any other: the text arrives in the receiving chat, which starts a turn on its own and can answer back. No terminal multiplexer or window manager is needed, and no message is typed into a window, with two exceptions, each typed into the chat's tmux or Herdr pane once its input is empty: a command the engine runs only from its own input (`/status` in Codex; `/compact` runs without typing in all three), and, in a Codex chat running under `--no-daemon`, a message that comes before the first prompt or after an interrupted turn, which no other process can hand to such a chat. A Codex chat crosschat starts avoids that second case: it runs on an app server of its own, in its own terminal, which ends with it. An argument that server does not take (`--add-dir`, `--profile`, a resume with `--dangerously-bypass-hook-trust`) starts the chat under plain `--no-daemon`.
+
+There is no daemon and no listening port; the network is used only to download the binary once and, between linked machines, over your own ssh. Every crosschat process is a child of an engine process and exits with it.
+
+## Tools
+
+The same 15 tools reach the model in every engine, and the `crosschat` command line runs them too.
+
+| Tool | What it does |
+|---|---|
+| `ls` | Lists running chats: address, engine, name, state, folder, last activity. `all` adds ended chats, `killed` the killed ones: the newest 100 of each, saying how many older ones are left out, unless `uncapped`. |
+| `status` | Shows one chat in full: ids, model, state, prompt count, last prompt, last answer time. |
+| `last` | Returns the last answer of a chat. |
+| `call` | Sends a message to another chat. With `wait`, returns its answer. |
+| `whoami` | Shows the calling chat's own row and address. |
+| `name` | Names a chat so others can address it. |
+| `resolve` | Turns a chat address into its ids, state and terminal. |
+| `new` | Starts a chat in a folder, in a new terminal window, in this very terminal (`--here`) or headless. |
+| `open` | Shows a chat in a terminal window; an ended chat resumes there. |
+| `kill` | Stops another chat once its current turn ends. |
+| `unkill` | Cancels a pending kill, or lists a killed chat again. |
+| `exit` | Stops the calling chat once its turn ends. |
+| `capture` | Shows a chat's terminal screen as text. |
+| `keys` | Types keys into a chat's terminal. |
+| `save` | Appends a chat's conversation to a file. |
+
+```sh
+crosschat ls
+crosschat call codex-review "Please check the migration in src/db" --wait 120
+crosschat schedule set --every 168h --in 5m --prompt "Weekly review" codex-review
+```
+
+`schedule set` takes one of `--every`, `--in` or `--at`; beside `--every`, `--in` or `--at` says when the first fire is.
+
+## Chats that were already open
+
+A chat that was open before crosschat was installed is listed at once, with its last prompt and answer. To take messages it must load crosschat:
+
+- **Claude Code** loads it without a restart: when a message waits for such a chat in tmux or Herdr, crosschat types `/reload-plugins` into it as soon as it is idle with an empty input. In any other terminal, type it yourself.
+- **Codex and OpenCode** load it only at a start: `crosschat join CHAT` restarts the chat in its own pane, on the same session, once its turn ends. crosschat never does that unasked; the waiting message says so.
+
+`crosschat join --all` does it for every such chat, and `crosschat doctor` names them.
+
+## Settings: accounts and launch command
+
+`${XDG_CONFIG_HOME:-~/.config}/crosschat/settings.json` is optional. You, or a program that manages your engines, write it; crosschat only reads it, at every start of a chat.
+
+```json
+{
+  "engines": {
+    "claude": {
+      "homes": { "personal": "~/.claude", "work": "~/.claude-work" },
+      "default": "work",
+      "bin": "~/bin/start-claude"
+    },
+    "codex": { "homes": { "work": "~/.codex-work" }, "default": "work" }
+  }
+}
+```
+
+- `homes`: configuration folders of Claude Code or Codex by name (letters, digits, `_ . @ -`). `new`, `reload` and `branch` take such a name, or a path, as `home`; the model sees the names in the `new` tool.
+- `default`: the home of a new chat whose caller names none. A caller of the same engine passes on its own home first.
+- `bin`: the program that starts the engine for every new chat, a command on `PATH` or an absolute path. It gets the engine's own arguments and the home in `CLAUDE_CONFIG_DIR` or `CODEX_HOME`, and must become the engine (`exec`). `CROSSCHAT_ENV` names, separated by commas, the variables this chat was given, so a program that cleans the environment knows which to keep.
+
+Every key may be left out. A path is absolute or starts with `~/`. A file that is malformed, or holds an unknown key, is not used at all: chats start as without it, a home given by name is refused, and `crosschat doctor` says why in its `settings` row.
+
+## Install
+
+```sh
+claude plugin install crosschat --marketplace rezzminator/professor
+```
+
+Or inside Claude Code: `/plugin install crosschat --marketplace rezzminator/professor`. Then start a new chat, or type `/reload-plugins`. It keeps itself up to date.
+
+- Needs Claude Code 2.1.292 or later, macOS or Linux on amd64 or arm64, and `curl`.
+- Update by hand: `claude plugin update crosschat@professor`. Remove: `claude plugin uninstall crosschat@professor`.
+- Sends nothing.
+
+crosschat is listed in Professor's marketplace from the first Professor release after 0.104.0; before it, the command answers that the plugin is not found.
+
+### Codex and OpenCode
+
+Codex:
+
+```sh
+codex plugin marketplace add rezzminator/professor
+codex plugin add crosschat@professor
+```
+
+`marketplace 'professor' is already added from a different source`: run `codex plugin marketplace remove professor`, then the two commands again; your installed plugins stay.
+
+Codex asks you to review and trust the plugin's hooks once.
+
+OpenCode: clone the repository, then install the plugin directory:
+
+```sh
+git clone https://github.com/rezzminator/crosschat
+cd crosschat
+opencode plugin --global "file://$PWD/plugins/crosschat"
+```
+
+The plugin's launcher downloads the `crosschat` binary for your platform on first use and checks it against the checksums shipped with the plugin. The binary lives in `${CROSSCHAT_HOME:-~/.local/share/crosschat}/bin/{version}/`.
+
+## Check it
+
+```sh
+plugins/crosschat/libexec/doctor
+```
+
+`doctor` runs `crosschat doctor`: one line per check, covering the record, each engine's hooks and tools, and the binary. A hook Codex has not yet trusted shows as never seen.
+
+## For agents
+
+- Install: `claude plugin install crosschat --marketplace rezzminator/professor`. It ends with `✔ Successfully installed plugin: crosschat@professor (scope: user)`. Every option is optional.
+- Version: `claude --version` must print 2.1.292 or later; `claude update` fixes an older one.
+- Runs: the `crosschat` binary on hook events and as an MCP server, each a child of the chat. The first run downloads it from the GitHub release and checks it against the plugin's checksums. Renaming, retuning and interrupting a running chat in place needs Claude Code 2.1.287 or later.
+- Writes: `~/.local/share/crosschat/` (the binary) and `~/.local/state/crosschat/` (the record of your chats with each last prompt and answer, logs). Once, in `~/.claude/settings.json`, it turns on Claude Code's auto-update for the marketplace it came from (with `FORCE_AUTOUPDATE_PLUGINS=1` when Claude Code's own updater is off; switch it off in `/plugin` → Marketplaces).
+- Sends: nothing; the messages between chats stay on the machine, or go over your own ssh to a machine you linked.
+- Check: `claude plugin list` shows `crosschat@professor` with `Status: ✔ enabled`; `~/.local/share/crosschat/bin/crosschat ls` lists the chat.
+- Remove: `claude plugin uninstall crosschat@professor`. Those two folders, your chat record included, stay until you delete them.
+- `Cannot add marketplace "professor"` or `Marketplace "professor" is already added from a different source`: another repository was added under that name. `claude plugin marketplace remove professor` removes it, its plugins and their saved options; then run the install command again for each plugin.
+
+## Development
+
+Build the binary with `make`, then point the launcher at it: `CROSSCHAT_BIN=/path/to/crosschat`. Load the plugin without installing it:
+
+- Claude Code: `claude --plugin-dir plugins/crosschat`
+- OpenCode: `OPENCODE_CONFIG_CONTENT='{"plugin":["file://'$PWD'/plugins/crosschat/opencode.js"]}' opencode`
+- Codex: a scratch `CODEX_HOME` whose `config.toml` holds an `[mcp_servers.crosschat]` entry.
+
+`scripts/release-check.sh` checks that the version agrees in every place; `scripts/build-release.sh` builds the four release binaries and their checksums; `scripts/leak-check.sh` scans for identifying content.
+
+## 🎓 Built with Professor
+
+crosschat is built and maintained with [Professor](https://github.com/rezzminator/professor), a fleet controller and discipline layer for Claude Code, Codex and OpenCode: chats that message each other, agents held to the project's rules, and gated releases. crosschat is the part of that messaging that works for any chat, whether or not Professor runs it.
+
+## License
+
+[MIT](./LICENSE)

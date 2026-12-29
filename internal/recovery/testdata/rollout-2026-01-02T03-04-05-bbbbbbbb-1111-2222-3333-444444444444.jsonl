@@ -1,0 +1,11 @@
+{"type":"session_meta","timestamp":"2026-01-02T03:04:05Z","payload":{"id":"bbbbbbbb-1111-2222-3333-444444444444"}}
+{"type":"response_item","timestamp":"2026-01-02T03:04:06Z","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"developer rules that are skipped"}]}}
+{"type":"response_item","timestamp":"2026-01-02T03:04:07Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions for the demo folder"}]}}
+{"type":"response_item","timestamp":"2026-01-02T03:04:08Z","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Please sketch the harbour lighthouse plan"}]}}
+{"type":"event_msg","timestamp":"2026-01-02T03:04:08Z","payload":{"type":"user_message","message":"Please sketch the harbour lighthouse plan"}}
+{"type":"future_row","timestamp":"2026-01-02T03:04:09Z","payload":{"type":"unknown"}}
+{"type":"response_item","timestamp":"2026-01-02T03:04:10Z","payload":{"type":"function_call","name":"shell","arguments":"{\"command\":[\"ls\"]}"}}
+{"type":"response_item","timestamp":"2026-01-02T03:04:11Z","payload":{"type":"custom_tool_call","name":"apply_patch","input":"*** Begin Patch"}}
+{"type":"response_item","timestamp":"2026-01-02T03:04:12Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The lighthouse plan is drafted"}]}}
+{"type":"compacted","timestamp":"2026-01-02T03:04:13Z","payload":{"replacement_history":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Carried harbour note"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"# AGENTS.md instructions skipped"}]}]}}
+not json either
