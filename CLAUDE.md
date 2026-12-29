@@ -47,7 +47,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 
 ## Local
 
-- Checks run on the host from the module root, testjail isolating every test package; narrowest: `go test ./internal/{package} -run {Test}`; while building: `go build ./... && go vet ./... && go test ./...`; done-gate: `make check`, the leak gate last.
+- Checks run on the host from the module root, testjail isolating every test package. One package: `go test ./internal/{package}`; one test: add `-run {Test}`; full check: `make check`, the leak gate last; release check: `git fetch origin main`, then `make release-check`.
 - Live tier, outside `make check`: `scripts/live-proof.sh {claude|codex|opencode|matrix|lifecycle|lifecycle-codex|lifecycle-herdr|lifecycle-opencode|messaging|module|join|delivery|delivery-claude|delivery-codex|delivery-opencode|full}`; `full` skips `lifecycle-herdr` and `delivery`; it leaves no session behind.
 - Herdr tier, outside `make check`, Linux only: `go test -count=1 -tags herdrlive -run Live ./internal/terminal`; it starts and stops its own private Herdr server.
 - Local build: `go build -o crosschat ./cmd/crosschat` (gitignored); the launcher runs it under `CROSSCHAT_BIN={repo}/crosschat`.
