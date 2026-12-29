@@ -121,7 +121,7 @@ func TestAReplacedChatsSchedulesFollowItsSuccessor(t *testing.T) {
 			fresh := res.Data.(launchData).ChatID
 			inPane := !row.headless && !row.stopped
 			if inPane {
-				if err := WorkReload(ctx, reg, old, true, fresh, row.hide, nil); err != nil {
+				if err := WorkReload(ctx, reg, old); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -175,7 +175,7 @@ func TestReloadSwitchAndBranchLeaveSchedulesAlone(t *testing.T) {
 	if _, err := run(t, reg, nil, "reload", `{"chat":"r","force":true}`); err != nil {
 		t.Fatal(err)
 	}
-	if err := WorkReload(ctx, reg, old, true, "", false, nil); err != nil {
+	if err := WorkReload(ctx, reg, old); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := run(t, reg, nil, "switch", `{"chat":"r"}`); err != nil {

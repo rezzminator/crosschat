@@ -2,6 +2,7 @@ package tools
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,23 +14,27 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/envelope"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
+	"github.com/rezzminator/crosschat/internal/waker"
 )
 
 // Limits of the workers: one headless turn, the finisher's wait for the
 // turn to end, the reload worker's.
 const (
-	turnLimit   = 2 * time.Hour
-	reloadLimit = time.Hour
-	workerPoll  = 2 * time.Second
-	signalPoll  = 500 * time.Millisecond
+	turnLimit  = 2 * time.Hour
+	workerPoll = 2 * time.Second
+	signalPoll = 500 * time.Millisecond
 )
 
 // finishLimit bounds the finisher's and the joiner's wait; tests shorten it.
 var finishLimit = 24 * time.Hour
+
+// reloadLimit bounds the reload worker's wait for an idle chat; tests shorten it.
+var reloadLimit = time.Hour
 
 // WorkTurn is `work turn`: this process takes the chat's runner slot and
 // runs one engine turn per batch of mail until none is left; a second
@@ -255,27 +260,170 @@ func WorkFinish(ctx context.Context, reg *registry.Registry, chatID string, now 
 	return err
 }
 
-// WorkReload is `work reload`: waits for the pane chat's turn to end (not
-// with force), then restarts its pane under the chat's stored launch
-// resuming its session, or, with newID, as that freshly minted chat (the
-// old one ends replaced, hidden with hide); the first then text is the
-// restarted process's first prompt, the others follow it turn by turn.
-func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, force bool, newID string, hide bool, then []string) error {
-	c, err := waitIdle(ctx, reg, chatID, workerPoll, reloadLimit, func(c registry.Chat) bool {
-		return force || !c.Running() || c.State == registry.StateIdle
+// liveReload is the chat's pending order. One whose worker is gone is dropped,
+// with the chat minted for it, so that nothing restarts the chat for it later.
+func liveReload(ctx context.Context, reg *registry.Registry, chatID string) (registry.ReloadOrder, bool, error) {
+	o, ok, err := reg.PendingReload(ctx, chatID)
+	if err != nil || !ok || o.Live(time.Now()) {
+		return o, ok, err
+	}
+	stale, claimed, err := reg.ClaimReload(ctx, chatID, o.At)
+	if err != nil {
+		return registry.ReloadOrder{}, false, err
+	}
+	if claimed {
+		jsonlog.Info("reload", "dropped the order of a worker that is gone", "chat", chatID, "successor", stale.New,
+			"outcome", "skipped", "cause", "worker-gone")
+		if stale.New != "" && !stale.Taken {
+			dropReplaced(ctx, reg, stale.New)
+		}
+	}
+	return registry.ReloadOrder{}, false, nil
+}
+
+// dropReplaced drops the chat minted for an order that no longer stands; what
+// fails is logged and returned as a sentence for the caller, the reload going on.
+func dropReplaced(ctx context.Context, reg *registry.Registry, chatID string) string {
+	if err := dropTarget(context.WithoutCancel(ctx), reg, chatID); err != nil {
+		jsonlog.Error("reload", "cannot end the chat minted for a replaced reload", "chat", chatID, "error", err.Error())
+		return fmt.Sprintf("; chat %s, minted for the replaced reload, could not be ended: %v", chatID, err)
+	}
+	return ""
+}
+
+// AdoptReload makes the order of a worker started by an older binary, which
+// wrote what it asks for on the chat's row and passed the rest as flags. A
+// worker with no flags takes the order already waiting.
+func AdoptReload(ctx context.Context, reg *registry.Registry, chatID string, o registry.ReloadOrder) error {
+	_, waits, err := liveReload(ctx, reg, chatID)
+	if err != nil || waits && !o.Force && !o.Hide && o.New == "" && len(o.Then) == 0 {
+		return err
+	}
+	o.At = time.Now().UnixMilli()
+	previous, err := reg.SetReload(ctx, chatID, o)
+	if err != nil {
+		return err
+	}
+	if previous != nil && previous.New != "" && previous.New != o.New && !previous.Taken {
+		dropReplaced(ctx, reg, previous.New)
+	}
+	return nil
+}
+
+// WorkReload is `work reload`: it waits for the pane chat's turn to end (not
+// when forced), asking the engine at each look, then claims the chat's pending
+// order and restarts the pane resuming its session or, for a new chat, as the
+// one minted for it (the old one ends replaced, hidden with hide). The row
+// takes the order's launch and home only once the pane restarted. The first
+// then text is the restarted process's first prompt, the others follow it turn
+// by turn. A worker whose order another one took does nothing.
+func WorkReload(ctx context.Context, reg *registry.Registry, chatID string) (err error) {
+	began := time.Now()
+	var order registry.ReloadOrder
+	claimed, restarted, cause := false, false, "error"
+	defer func() {
+		if claimed { // the order is spent, restarted or not; a newer one stays
+			if _, _, derr := reg.ClaimReload(context.WithoutCancel(ctx), chatID, order.At); derr != nil {
+				err = errors.Join(err, derr)
+			}
+		}
+		outcome := "done"
+		switch {
+		case err != nil:
+			outcome = "failed"
+			if claimed && !restarted && order.New != "" {
+				err = errors.Join(err, dropTarget(context.WithoutCancel(ctx), reg, order.New))
+			}
+		case !restarted:
+			outcome = "skipped"
+		}
+		jsonlog.Info("reload", "reload worker", "chat", chatID, "successor", order.New, "outcome", outcome, "cause", cause,
+			"ms", time.Since(began).Milliseconds())
+	}()
+	ready, pending, refused := false, false, ""
+	var lookErr error
+	pid := os.Getpid()
+	start, err := proc.Start(pid)
+	if err != nil {
+		return fmt.Errorf("work reload: %w", err)
+	}
+	_, err = waitIdle(ctx, reg, chatID, workerPoll, reloadLimit, func(c registry.Chat) bool {
+		order, pending, lookErr = reg.PendingReload(ctx, chatID)
+		if lookErr != nil || !pending || order.Taken {
+			ready = true
+			return true
+		}
+		if order.WorkerPID != pid && (order.WorkerPID == 0 || !proc.Alive(order.WorkerPID, order.WorkerStart)) {
+			if _, _, lookErr = reg.HoldReload(ctx, chatID, order.At, pid, start, false); lookErr != nil {
+				ready = true
+				return true
+			}
+		}
+		// Another worker's restart is in flight: the pane's old process is gone, the new one not recorded.
+		if c.Hosting == registry.HostingPane && c.Running() && c.Terminal == "" && c.HostPID == 0 {
+			ready = false
+			return false
+		}
+		if order.Force || !c.Running() {
+			ready = true
+			return true
+		}
+		eng, _, err := launcherOf(c.Engine)
+		if err == nil {
+			c, err = waker.Refresh(ctx, reg, eng, c)
+		}
+		if err != nil && err.Error() != refused {
+			refused = err.Error()
+			jsonlog.Error("reload", "cannot tell whether the chat's turn ended", "chat", chatID, "error", refused)
+		}
+		ready = c.State == registry.StateIdle
+		return ready
 	})
+	if err = errors.Join(err, lookErr); err != nil {
+		return err
+	}
+	if !pending || order.Taken {
+		cause = "superseded"
+		return nil
+	}
+	if !ready {
+		// A busy chat is never restarted; an order asked since is its own worker's.
+		if time.Since(time.UnixMilli(order.At)) < reloadLimit {
+			cause = "superseded"
+			return nil
+		}
+		cause = "busy-too-long"
+		if order, claimed, err = reg.ClaimReload(ctx, chatID, order.At); err != nil || !claimed {
+			return err
+		}
+		return fmt.Errorf("reload chat %s: still busy after %s, not restarted", chatID, reloadLimit)
+	}
+	if order, claimed, err = reg.HoldReload(ctx, chatID, order.At, pid, start, true); err != nil {
+		return err
+	}
+	if !claimed {
+		cause = "superseded"
+		return nil
+	}
+	c, err := reg.Get(ctx, chatID)
 	if err != nil {
 		return err
 	}
 	if !c.Running() {
+		cause = "not-running"
 		return fmt.Errorf("reload chat %s: %w", chatID, ErrNotRunning)
 	}
+	newID, hide, then := order.New, order.Hide, order.Then
 	b, ref, err := paneOf(c)
 	if err != nil {
 		return err
 	}
 	target := c
-	if newID != "" {
+	if newID == "" { // in memory alone until the pane restarted
+		target.Launch = cmp.Or(order.Launch, c.Launch)
+		target.Model, target.Effort = cmp.Or(order.Model, c.Model), cmp.Or(order.Effort, c.Effort)
+		target.Directory, target.Home = cmp.Or(order.Directory, c.Directory), cmp.Or(order.Home, c.Home)
+	} else {
 		if target, err = reg.Get(ctx, newID); err != nil {
 			return err
 		}
@@ -341,10 +489,19 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 	// messages are still queued.
 	ctx = context.WithoutCancel(ctx)
 	t := string(ref)
-	_, setErr := reg.Set(ctx, target.ChatID, registry.Patch{Terminal: &t, HostGone: c.HostPID})
+	moved := registry.Patch{Terminal: &t, HostGone: c.HostPID}
+	if newID == "" {
+		moved.Launch, moved.Model, moved.Effort = nonEmpty(order.Launch), nonEmpty(order.Model), nonEmpty(order.Effort)
+		moved.Directory, moved.Home = nonEmpty(order.Directory), nonEmpty(order.Home)
+	}
+	restarted, cause = true, "restarted"
+	_, setErr := reg.Set(ctx, target.ChatID, moved)
 	if newID != "" { // the old process is gone whatever the record of the new pane said
 		_, err := replaced(ctx, reg, c, newID, hide) // unmoved schedules are logged there
 		setErr = errors.Join(setErr, err)
+	}
+	if setErr != nil {
+		cause = "row-not-moved"
 	}
 	var after int64
 	if prompt != "" && len(then) > 1 { // the next one follows the turn of a prompt already given
@@ -359,4 +516,18 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string, forc
 		then = then[1:]
 	}
 	return errors.Join(setErr, postChain(ctx, reg, target, nil, "reload", after, then))
+}
+
+// dropTarget ends and hides the chat minted for a reload that will not happen.
+func dropTarget(ctx context.Context, reg *registry.Registry, chatID string) error {
+	c, err := reg.Get(ctx, chatID)
+	if err != nil {
+		return err
+	}
+	if _, err := reg.Record(ctx, registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "failed"}); err != nil {
+		return err
+	}
+	at := time.Now().UnixMilli()
+	_, err = reg.Set(ctx, chatID, registry.Patch{KilledAt: &at})
+	return err
 }

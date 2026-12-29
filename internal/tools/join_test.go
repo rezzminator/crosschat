@@ -60,10 +60,10 @@ func TestJoinStartsWhatEachEngineNeeds(t *testing.T) {
 	}
 	for _, row := range []struct{ args, text, err, workers string }{
 		{`{"chat":"old-claude"}`, `"old-claude" (` + old["claude"].ChatID + `): loads crosschat once it is idle and its input is empty`, "", "[join --chat " + old["claude"].ChatID + "]"},
-		{`{"chat":"old-codex"}`, `"old-codex" (` + old["codex"].ChatID + `): restarts in place once its turn ends`, "", "[reload --chat " + old["codex"].ChatID + "]"},
+		{`{"chat":"old-codex"}`, `"old-codex" (` + old["codex"].ChatID + `): restarts in place once its turn ends`, "", "[reload --chat " + old["codex"].ChatID + " --ordered]"},
 		{`{"chat":"old-opencode"}`, `"old-opencode" (` + old["opencode"].ChatID + `): crosschat reaches it already`, "", "[]"},
 		{`{"all":true}`, `"old-claude" (` + old["claude"].ChatID + `): loads crosschat once it is idle and its input is empty` + "\n" +
-			`"old-codex" (` + old["codex"].ChatID + `): restarts in place once its turn ends`, "", "[join --chat " + old["claude"].ChatID + " reload --chat " + old["codex"].ChatID + "]"},
+			`"old-codex" (` + old["codex"].ChatID + `): restarts in place once its turn ends`, "", "[join --chat " + old["claude"].ChatID + "]"}, // the codex restart already waits
 		{`{"chat":"gamma"}`, "", "join: chat " + chats["gamma"].ChatID + ": the chat is not running", "[]"},
 		{`{}`, "", "join: give chat or all, one of them", "[]"},
 		{`{"chat":"beta","all":true}`, "", "join: give chat or all, one of them", "[]"},

@@ -65,6 +65,18 @@ func TestOpenCreatesAPrivateDatabaseAndRefusesANewerSchema(t *testing.T) {
 			t.Fatalf("mode of %s = %v, %v; want %v", p, info.Mode().Perm(), err, want)
 		}
 	}
+	// A database an older binary made has no reload table: an open adds it, the schema number as it was.
+	if _, err := r.db.Exec("DROP TABLE reload"); err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	if r, err = Open(ctx, path); err != nil {
+		t.Fatal(err)
+	}
+	_, waits, err := r.PendingReload(ctx, "none")
+	if n, schemaErr := r.Schema(ctx); err != nil || waits || schemaErr != nil || n != 5 {
+		t.Fatalf("an older database reopened: pending = %v, %v, schema %d, %v; want false, schema 5", waits, err, n, schemaErr)
+	}
 	if _, err := r.db.Exec("UPDATE meta SET value = '6' WHERE key = 'schema'"); err != nil {
 		t.Fatal(err)
 	}

@@ -219,6 +219,7 @@ func TestLifecycleVerbsRefuseWhatTheyCannotRun(t *testing.T) {
 		{[]string{"new", "--wait", "-1", "x"}, 1, "crosschat: new: timeout and settle are seconds, not negative\n"},
 		{[]string{"new", "--wait", "soon", "x"}, 2, "crosschat new: --wait \"soon\" is not a number of seconds\n"},
 		{[]string{"reload", "--chat", "x", "--directory", "/no/such/folder"}, 1, "crosschat: reload: directory: stat /no/such/folder: no such file or directory\n"},
+		{[]string{"work", "reload", "--chat", "nobody", "--ordered", "--force", "--new", "x", "--hide", "--then", "a"}, 4, "crosschat: chat nobody: no such chat\n"},
 		{[]string{"reload", "--chat", "x", "--hide"}, 1, "crosschat: reload: hide needs new: it hides the chat left behind\n"},
 		{[]string{"reload", "--chat", "x", "--then", "a", "--then", ""}, 1, "crosschat: reload: a then message is empty\n"},
 		{[]string{"join"}, 1, "crosschat: join: give chat or all, one of them\n"},

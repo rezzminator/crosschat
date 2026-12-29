@@ -431,6 +431,21 @@ func TestInterruptReadsTheChatAgainBeforeJudgingItIdle(t *testing.T) {
 	}
 }
 
+// A chat whose host process is unknown, as on Codex's shared server, is still
+// asked what it does.
+func TestRefreshRecordsAChatWithNoHostProcess(t *testing.T) {
+	ctx := context.Background()
+	reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+	c, err := reg.Record(ctx, registry.Event{Kind: registry.Prompt, Engine: "codex", SessionID: "shared"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Refresh(ctx, reg, fakeEngine{name: "codex", refresh: registry.Event{Kind: registry.Stop, Engine: "codex", SessionID: "shared"}}, c)
+	if err != nil || c.State != registry.StateBusy || got.State != registry.StateIdle {
+		t.Fatalf("Refresh of a %q chat = %q, %v; want busy made idle", c.State, got.State, err)
+	}
+}
+
 // paneBackend is a pane that shows screen and records what is typed.
 type paneBackend struct {
 	terminal.Backend // every other act panics

@@ -128,7 +128,19 @@ func joinOne(ctx context.Context, reg *registry.Registry, c registry.Chat) (stri
 	if c.Engine == "claude" {
 		return "joining", startWorker(ctx, "join", "--chat", c.ChatID)
 	}
-	return "restarting", startWorker(ctx, "reload", "--chat", c.ChatID)
+	_, waits, err := liveReload(ctx, reg, c.ChatID)
+	if err != nil || waits { // a restart already waiting brings crosschat in too
+		return "restarting", err
+	}
+	at := time.Now().UnixMilli()
+	if _, err := reg.SetReload(ctx, c.ChatID, registry.ReloadOrder{At: at}); err != nil {
+		return "", err
+	}
+	if err := startWorker(ctx, "reload", "--chat", c.ChatID, "--ordered"); err != nil {
+		_, restoreErr := reg.RestoreReload(context.WithoutCancel(ctx), c.ChatID, at, nil)
+		return "", errors.Join(err, restoreErr)
+	}
+	return "restarting", nil
 }
 
 // WorkJoin is `work join`, started for a chat with mail and no crosschat in

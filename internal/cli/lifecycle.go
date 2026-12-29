@@ -41,7 +41,7 @@ func lifecycleVerbs() []verb {
 		{"join", "CHAT|--all [--json]", map[string]bool{"all": false, "json": false}, -1, runJoin},
 		{"space", "[NAME] [--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, -1, runSpace},
 		{"resolve", "ADDRESS [--json]", js, 1, chatTool("resolve")},
-		{"work", "turn|finish|reload|join --chat ID [--now] [--force] [--new ID] [--hide] [--then TEXT]... | schedule", map[string]bool{"chat": true, "now": false, "force": false, "new": true, "hide": false, "then": true}, 1, runWork},
+		{"work", "turn|finish|reload|join --chat ID [--now] | schedule", map[string]bool{"chat": true, "now": false, "ordered": false, "force": false, "new": true, "hide": false, "then": true}, 1, runWork},
 	}
 }
 
@@ -421,7 +421,13 @@ func runWork(ctx context.Context, e env, c command) int {
 		case "join":
 			err = tools.WorkJoin(ctx, reg, chat)
 		case "reload":
-			err = tools.WorkReload(ctx, reg, chat, c.has("force"), c.flags["new"], c.has("hide"), c.multi["then"])
+			// Without --ordered an older binary started this worker.
+			if !c.has("ordered") {
+				err = tools.AdoptReload(ctx, reg, chat, registry.ReloadOrder{Force: c.has("force"), New: c.flags["new"], Hide: c.has("hide"), Then: c.multi["then"]})
+			}
+			if err == nil {
+				err = tools.WorkReload(ctx, reg, chat)
+			}
 		default:
 			return usageError(e, "work", "unknown worker %q", kind)
 		}

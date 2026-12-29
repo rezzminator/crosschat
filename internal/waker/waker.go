@@ -319,10 +319,8 @@ func interrupt(ctx context.Context, reg *registry.Registry, eng engine.Engine, c
 	}
 	deadline := time.Now().Add(interruptWait)
 	for time.Now().Before(deadline) {
-		if e, err := eng.Refresh(ctx, c); err == nil && e.Kind != 0 {
-			if got, err := reg.Record(ctx, e); err == nil {
-				c = got
-			}
+		if got, err := Refresh(ctx, reg, eng, c); err == nil {
+			c = got
 		}
 		// A plugin-hosted engine reports idle through its own event lines,
 		// so the row is re-read for what they recorded.
@@ -339,6 +337,20 @@ func interrupt(ctx context.Context, reg *registry.Registry, eng engine.Engine, c
 		}
 	}
 	return "still busy " + interruptWait.String() + " after the interrupt"
+}
+
+// Refresh records what the engine now says of c's process and returns the
+// chat as it then is; on an error c comes back unchanged.
+func Refresh(ctx context.Context, reg *registry.Registry, eng engine.Engine, c registry.Chat) (registry.Chat, error) {
+	e, err := eng.Refresh(ctx, c)
+	if err != nil || e.Kind == 0 {
+		return c, err
+	}
+	got, err := reg.Record(ctx, e)
+	if err != nil {
+		return c, err
+	}
+	return got, nil
 }
 
 // Command runs an engine's own command through perform; one the engine runs

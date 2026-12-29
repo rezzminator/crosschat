@@ -493,9 +493,9 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 	term.took()
 	res, err := run(t, reg, nil, "reload", `{"chat":"r1","model":"opus","env":{"A":"1"},"then":["go on"]}`)
 	expect(t, "reload", fmt.Sprint(res.Text, err), `reloading "r1" (`+r1.ChatID+`) in fake:1 once its turn ends<nil>`)
-	expect(t, "reload worker", *workers, []string{"reload --chat " + r1.ChatID + " --then go on"})
+	expect(t, "reload worker", *workers, []string{"reload --chat " + r1.ChatID + " --ordered"})
 	term.took()
-	if err := WorkReload(ctx, reg, r1.ChatID, false, "", false, []string{"go on"}); err != nil {
+	if err := WorkReload(ctx, reg, r1.ChatID); err != nil {
 		t.Fatal(err)
 	}
 	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + r1.ChatID + " CROSSCHAT_ENV=A CROSSCHAT_SESSION=] /opt/claude --resume s-r1 --model opus -- go on"})
@@ -510,16 +510,31 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 	if _, err := run(t, reg, nil, "reload", `{"chat":"r1","directory":"`+moved+`","force":true}`); err != nil {
 		t.Fatal(err)
 	}
+	expect(t, "folder of the record while the restart waits", byName(t, reg, "r1").Directory, "/work/r")
+	if err := WorkReload(ctx, reg, r1.ChatID); err != nil {
+		t.Fatal(err)
+	}
 	expect(t, "folder of the record after reload --directory", byName(t, reg, "r1").Directory, moved)
 
 	// --new: a fresh chat in the same pane; the old one ends replaced.
-	*workers = nil
-	res, err = run(t, reg, nil, "reload", `{"chat":"r1","new":true,"force":true}`)
-	if err != nil {
-		t.Fatal(err)
+	var fresh string
+	order := func() {
+		t.Helper()
+		*workers = nil
+		res, err := run(t, reg, nil, "reload", `{"chat":"r1","new":true,"force":true}`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fresh = res.Data.(launchData).ChatID
+		expect(t, "reload --new worker", *workers, []string{"reload --chat " + r1.ChatID + " --ordered"})
 	}
-	fresh := res.Data.(launchData).ChatID
-	expect(t, "reload --new worker", *workers, []string{"reload --chat " + r1.ChatID + " --force --new " + fresh})
+	// A chat minted for a restart that fails is ended and hidden.
+	dropped := func() {
+		t.Helper()
+		n, err := reg.Get(ctx, fresh)
+		expect(t, "the chat minted for the failed restart", []any{n.State, n.EndReason, n.KilledAt != 0, err}, []any{"ended", "failed", true, nil})
+	}
+	order()
 	// The old chat ends before its process does, so what runs beside that process reads it replaced; a
 	// respawn that fails leaves it running.
 	oldNow := func() string {
@@ -532,32 +547,36 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 		atRespawn = oldNow()
 		return noRoom
 	}
-	if err := WorkReload(ctx, reg, r1.ChatID, true, fresh, false, nil); !errors.Is(err, noRoom) {
+	if err := WorkReload(ctx, reg, r1.ChatID); !errors.Is(err, noRoom) {
 		t.Fatalf("reload --new over a failing respawn = %v", err)
 	}
 	expect(t, "old at the respawn", atRespawn, "ended replaced r1 <nil>")
 	expect(t, "old after a failed respawn", oldNow(), "idle  r1 <nil>")
+	dropped()
+	order()
 	// a caller that gives up mid-respawn leaves the old chat running all the same
 	cancelled, cancel := context.WithCancel(ctx)
 	term.respawn = func() error {
 		cancel()
 		return cancelled.Err()
 	}
-	if err := WorkReload(cancelled, reg, r1.ChatID, true, fresh, false, nil); !errors.Is(err, context.Canceled) {
+	if err := WorkReload(cancelled, reg, r1.ChatID); !errors.Is(err, context.Canceled) {
 		t.Fatalf("reload --new over a cancelled respawn = %v", err)
 	}
 	expect(t, "old after a cancelled respawn", oldNow(), "idle  r1 <nil>")
+	dropped()
 	term.respawn = nil
+	order()
 	term.took()
-	if err := WorkReload(ctx, reg, r1.ChatID, true, fresh, false, nil); err != nil {
+	if err := WorkReload(ctx, reg, r1.ChatID); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "respawn new", term.took(), []string{"respawn fake:1r env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_ENV=A CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " -n r1 --model opus"})
+	expect(t, "respawn new", term.took(), []string{"respawn fake:1rr env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_ENV=A CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " -n r1 --model opus"})
 	// The name goes with the pane: every by-name call reaches the chat that runs.
 	old, err := reg.Get(ctx, r1.ChatID)
 	expect(t, "old after --new", fmt.Sprint(old.State, " ", old.EndReason, " ", old.Name, " ", err), "ended replaced r1 (before --new) <nil>")
 	n, err := reg.Get(ctx, fresh)
-	expect(t, "new after --new", fmt.Sprint(n.Hosting, " ", n.Terminal, " ", n.State, " ", n.Name, " ", err), "pane fake:1rr idle r1 <nil>")
+	expect(t, "new after --new", fmt.Sprint(n.Hosting, " ", n.Terminal, " ", n.State, " ", n.Name, " ", err), "pane fake:1rrr idle r1 <nil>")
 }
 
 // Every then message runs as a turn of its own, in order, and --hide takes the
@@ -589,9 +608,9 @@ func TestReloadQueuesEveryThenAndHidesTheOldChat(t *testing.T) {
 		t.Fatal(err)
 	}
 	fresh := res.Data.(launchData).ChatID
-	expect(t, "worker", *workers, []string{"reload --chat " + old.ChatID + " --new " + fresh + " --hide --then one --then two --then three"})
+	expect(t, "worker", *workers, []string{"reload --chat " + old.ChatID + " --ordered"})
 	term.took()
-	if err := WorkReload(ctx, reg, old.ChatID, false, fresh, true, []string{"one", "two", "three"}); err != nil {
+	if err := WorkReload(ctx, reg, old.ChatID); err != nil {
 		t.Fatal(err)
 	}
 	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_ENV= CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " -n r2 -- one"})
@@ -987,6 +1006,9 @@ func TestReloadKeepsTheChatAReaderLooksAtMidway(t *testing.T) {
 			if _, err := run(t, reg, nil, "new", `{"name":"w1","directory":"/work/q","bin":"/opt/claude"}`); err != nil {
 				t.Fatal(err)
 			}
+			if _, err := run(t, reg, nil, "reload", `{"chat":"w1","force":true}`); err != nil {
+				t.Fatal(err)
+			}
 			if row.hosted {
 				if _, err := reg.Set(ctx, byName(t, reg, "w1").ChatID, registry.Patch{Host: &gone}); err != nil {
 					t.Fatal(err)
@@ -999,7 +1021,7 @@ func TestReloadKeepsTheChatAReaderLooksAtMidway(t *testing.T) {
 				term.dead = false
 				return errors.Join(err, row.fails)
 			}
-			if err := WorkReload(ctx, reg, byName(t, reg, "w1").ChatID, true, "", false, nil); !errors.Is(err, row.fails) {
+			if err := WorkReload(ctx, reg, byName(t, reg, "w1").ChatID); !errors.Is(err, row.fails) {
 				t.Fatal(err)
 			}
 			if c := byName(t, reg, "w1"); !looked || c.State != "idle" || c.Terminal != row.terminal || c.HostPID != row.host {
@@ -1021,11 +1043,14 @@ func TestReloadCancelledAfterTheRespawnKeepsEveryThen(t *testing.T) {
 		t.Fatal(err)
 	}
 	id := byName(t, reg, "w1").ChatID
+	if _, err := run(t, reg, nil, "reload", `{"chat":"w1","force":true,"then":["one","two","three"]}`); err != nil {
+		t.Fatal(err)
+	}
 	term.respawn = func() error {
 		cancel()
 		return nil
 	}
-	if err := WorkReload(ctx, reg, id, true, "", false, []string{"one", "two", "three"}); err != nil {
+	if err := WorkReload(ctx, reg, id); err != nil {
 		t.Fatal(err)
 	}
 	var bodies []string
@@ -1124,9 +1149,16 @@ func TestReloadBinIsStoredAndUsed(t *testing.T) {
 	if _, err := run(t, reg, nil, "reload", `{"chat":"b2","model":"p/m","bin":"/opt/oc2","force":true}`); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "reload worker", *workers, []string{"reload --chat " + b2.ChatID + " --force"})
-	spec, err := launch.Decode(byName(t, reg, "b2").Launch)
+	expect(t, "reload worker", *workers, []string{"reload --chat " + b2.ChatID + " --ordered"})
+	order, _, err := reg.PendingReload(context.Background(), b2.ChatID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := launch.Decode(order.Launch)
 	expect(t, "stored binary", fmt.Sprint(spec.Bin, err), "/opt/oc2<nil>")
+	// With a restart waiting, a retune it would undo joins the restart instead.
+	res, err = run(t, reg, nil, "reload", `{"chat":"b2","model":"p/k","force":true}`)
+	expect(t, "reload over a waiting restart", fmt.Sprint(res.Text, err), `reloading "b2" (`+b2.ChatID+`) in fake:4<nil>`)
 }
 
 func TestBranchTakesALaunchLineOfItsOwn(t *testing.T) {
@@ -1270,6 +1302,8 @@ func TestReloadThatStartsNoWorkerKeepsTheRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	expect(t, "the record", []any{c.Launch, c.Model, c.Directory}, []any{old, "m1", "/work/one"})
+	_, waits, err := reg.PendingReload(ctx, before.ChatID)
+	expect(t, "no restart left waiting", []any{waits, err}, []any{false, nil})
 }
 
 // A then message that cannot be queued is reported with the chat that took the reloaded one's place.

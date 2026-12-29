@@ -729,7 +729,12 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		return Result{}, fmt.Errorf("reload: %w", err)
 	}
 	tuneOnly := (a.Model != "" || a.Effort != "") && a.Home == "" && a.Bin == "" && a.Env == nil && a.Args == nil && a.Directory == "" && !a.New
-	if r, ok := eng.(engine.Retuner); ok && tuneOnly && c.Running() && c.Hosting == registry.HostingPane {
+	// A restart already waiting would undo a retune, so the newest order restarts.
+	old, pending, err := liveReload(ctx, reg, c.ChatID)
+	if err != nil {
+		return Result{}, fmt.Errorf("reload: %w", err)
+	}
+	if r, ok := eng.(engine.Retuner); ok && tuneOnly && !pending && c.Running() && c.Hosting == registry.HostingPane {
 		err := r.Retune(ctx, c, a.Model, a.Effort)
 		var noRoute *engine.ErrNoRoute
 		if err == nil {
@@ -745,7 +750,20 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 			return Result{}, err
 		}
 	}
-	spec, err := launchOf(ctx, reg, c)
+	// The newest order wins field by field; what it does not name is kept from the one still waiting.
+	if pending {
+		a.Home, a.Directory = cmp.Or(a.Home, old.Home), cmp.Or(a.Directory, old.Directory)
+		a.Model, a.Effort = cmp.Or(a.Model, old.Model), cmp.Or(a.Effort, old.Effort)
+		if len(a.Then) == 0 && !old.Taken { // a taken order's messages are on their way
+			a.Then = old.Then
+		}
+	}
+	var spec launch.Spec
+	if pending && old.Launch != "" {
+		spec, err = launch.Decode(old.Launch)
+	} else {
+		spec, err = launchOf(ctx, reg, c)
+	}
 	if err != nil {
 		return Result{}, err
 	}
@@ -761,7 +779,9 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if !a.New { // --new gives the folder to the successor; the chat it replaces keeps its own
 		p.Directory, p.Home = nonEmpty(a.Directory), nonEmpty(a.Home)
 	}
-	if c.Hosting == registry.HostingPane && c.Running() {
+	// A running pane chat is restarted by the worker, and its row keeps naming the running process until then.
+	deferred := c.Hosting == registry.HostingPane && c.Running()
+	if deferred {
 		b, ref, err := paneOf(c)
 		if err != nil {
 			return Result{}, err
@@ -772,9 +792,10 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 			}
 		}
 	}
-	before := c
-	if c, err = reg.Set(ctx, c.ChatID, p); err != nil {
-		return Result{}, err
+	if !deferred {
+		if c, err = reg.Set(ctx, c.ChatID, p); err != nil {
+			return Result{}, err
+		}
 	}
 	target := c
 	if a.New {
@@ -782,11 +803,20 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		if a.Home != "" {
 			home = a.Home
 		}
-		if target, err = reg.Mint(ctx, registry.Chat{Engine: c.Engine, Directory: cmp.Or(a.Directory, c.Directory), Model: c.Model, Effort: c.Effort, Home: home, Hosting: c.Hosting, Terminal: c.Terminal, Launch: raw, Space: c.Space}); err != nil {
+		if target, err = reg.Mint(ctx, registry.Chat{Engine: c.Engine, Directory: cmp.Or(a.Directory, c.Directory), Model: cmp.Or(a.Model, c.Model), Effort: cmp.Or(a.Effort, c.Effort), Home: home, Hosting: c.Hosting, Terminal: c.Terminal, Launch: raw, Space: c.Space}); err != nil {
 			return Result{}, err
 		}
 	}
-	if c.Hosting == registry.HostingHeadless || !c.Running() {
+	if !deferred {
+		// What is done here replaces a restart still waiting.
+		waited, ok, err := reg.ClaimReload(ctx, c.ChatID, 0)
+		if err != nil {
+			return Result{}, err
+		}
+		left := ""
+		if ok && waited.New != "" && !waited.Taken {
+			left = dropReplaced(ctx, reg, waited.New)
+		}
 		unmoved := ""
 		var replaceErr error
 		if a.New {
@@ -804,34 +834,55 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		if err == nil && unmoved != "" {
 			res.Text += "; " + unmoved
 		}
+		if err == nil {
+			res.Text += left
+		}
 		return res, err
 	}
-	w := []string{"--chat", c.ChatID}
-	if a.Force {
-		w = append(w, "--force")
-	}
+	order := registry.ReloadOrder{Launch: raw, Model: a.Model, Effort: a.Effort, Directory: a.Directory, Home: a.Home,
+		Force: a.Force, Hide: a.Hide, Then: a.Then, At: time.Now().UnixMilli()}
 	if a.New {
-		w = append(w, "--new", target.ChatID)
+		order.New = target.ChatID
 	}
-	if a.Hide {
-		w = append(w, "--hide")
-	}
-	for _, t := range a.Then {
-		w = append(w, "--then", t)
-	}
-	if err := startWorker(ctx, "reload", w...); err != nil {
-		// No restart happens: the record goes back to what the running process was started with.
-		back := context.WithoutCancel(ctx)
-		_, restoreErr := reg.Set(back, before.ChatID, registry.Patch{Launch: &before.Launch, Model: &before.Model, Effort: &before.Effort, Directory: &before.Directory})
-		var endErr error
-		if a.New {
-			_, endErr = reg.Record(back, registry.Event{Kind: registry.End, Engine: target.Engine, SessionID: target.SessionID, Source: "failed"})
+	var previous *registry.ReloadOrder
+	// A worker may have restarted the chat since it was read: what was built from that reading is then stale.
+	if c.HostPID != 0 {
+		var now registry.Chat
+		if now, err = reg.Get(ctx, c.ChatID); err == nil && now.HostPID != c.HostPID {
+			err = fmt.Errorf("reload: chat %s was restarted meanwhile, run reload again", c.ChatID)
 		}
-		return Result{}, errors.Join(err, restoreErr, endErr)
+	}
+	if err == nil {
+		previous, err = reg.SetReload(ctx, c.ChatID, order)
+	}
+	if err == nil {
+		err = startWorker(ctx, "reload", "--chat", c.ChatID, "--ordered")
+		if err != nil { // no restart happens for this order: what waited before it waits on
+			held, restoreErr := reg.RestoreReload(context.WithoutCancel(ctx), c.ChatID, order.At, previous)
+			if restoreErr == nil && !held { // an earlier order's worker took this one: it is restarting
+				jsonlog.Error("reload", "no worker started; a waiting one took the order", "chat", c.ChatID, "error", err.Error())
+				err = nil
+			} else {
+				err = errors.Join(err, restoreErr)
+			}
+		}
+	}
+	if err != nil {
+		if a.New {
+			err = errors.Join(err, dropTarget(context.WithoutCancel(ctx), reg, target.ChatID))
+		}
+		return Result{}, err
+	}
+	left := ""
+	if previous != nil && previous.New != "" && !previous.Taken {
+		left = dropReplaced(ctx, reg, previous.New)
 	}
 	res, err := launchResult(ctx, reg, target, "reloading", launchData{})
-	if err == nil && !a.Force {
-		res.Text += " once its turn ends"
+	if err == nil {
+		if !a.Force {
+			res.Text += " once its turn ends"
+		}
+		res.Text += left
 	}
 	return res, err
 }
