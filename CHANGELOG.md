@@ -2,7 +2,7 @@
 
 Every release of crosschat. Versions follow [semantic versioning](https://semver.org); each release is the `main` commit tagged `v<version>`, with a GitHub release.
 
-## [0.1.0] — Unreleased
+## [0.1.0] — 2026-12-29
 
 ### Added
 
