@@ -5,7 +5,7 @@
 //   - Alive, Start, Args, Ancestors, Forked, Process: this file.
 //   - scan.go: List, every process of this user; Matching, those with the arguments asked for; Env, the environment one was started with.
 //   - signal.go: Signal, the checked signal door; WaitGone.
-//   - proc_darwin.go: the facts from sysctl (kern.proc.*, kern.procargs2); Dir, WrittenFiles, StartedAt.
+//   - proc_darwin.go: the facts from sysctl (kern.proc.*, kern.procargs2); Dir (proc_info), WrittenFiles, StartedAt.
 //   - proc_linux.go: the facts from /proc; Dir, WrittenFiles, StartedAt.
 //   - proc_exe_darwin.go, proc_exe_linux.go: Executable, the path of the program a pid runs.
 package proc
@@ -13,6 +13,7 @@ package proc
 import (
 	"errors"
 	"slices"
+	"time"
 )
 
 // Process is one process: its pid, start time and arguments.
@@ -89,6 +90,13 @@ func Forked(p Process) bool {
 	info, err := read(p.PID)
 	return err == nil && info.ppid > 1 && len(p.Args) > 0 && slices.Equal(args(info.ppid), p.Args)
 }
+
+// A process running its next program or on its way out answers wrongly for a
+// moment: a read of it tries settleReads times, settleWait apart.
+const (
+	settleReads = 20
+	settleWait  = 5 * time.Millisecond
+)
 
 type facts struct {
 	ppid  int

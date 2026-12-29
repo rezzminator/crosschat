@@ -21,7 +21,7 @@ func TestWakingMailRunsAClosedChatsTurn(t *testing.T) {
 	ctx := context.Background()
 	reg, chats := fleet(t)
 	workers := withFakes(t, nil)
-	t.Setenv("CROSSCHAT_WORKER_BIN", "/bin/true")
+	t.Setenv("CROSSCHAT_WORKER_BIN", "/usr/bin/true")
 	gamma := chats["gamma"]
 	took := func() []string {
 		out := *workers
@@ -91,7 +91,7 @@ func TestAWakingScheduleDeliversToAClosedChat(t *testing.T) {
 	ctx := context.Background()
 	reg, _ := fleet(t)
 	workers := withFakes(t, nil)
-	t.Setenv("CROSSCHAT_WORKER_BIN", "/bin/true")
+	t.Setenv("CROSSCHAT_WORKER_BIN", "/usr/bin/true")
 	bin, argvFile := fakeClaude(t, `{"result":"done","session_id":"s-wake","is_error":false}`)
 	if _, err := run(t, reg, nil, "new", `{"name":"z1","directory":"`+t.TempDir()+`","bin":"`+bin+`"}`); err != nil {
 		t.Fatal(err)

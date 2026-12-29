@@ -5,16 +5,22 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
 // zombie is SZOMB: an exited process its parent has not reaped is not alive.
 const zombie = 5
+
+// exiting is P_WEXIT in kinfo_proc's p_flag: the process is on its way out,
+// where one stuck in the kernel can stay for days.
+const exiting = 0x2000
 
 func read(pid int) (facts, error) {
 	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
@@ -40,22 +46,38 @@ func args(pid int) []string {
 	return argv
 }
 
+// environ is fs.ErrPermission where the kernel shows no environment: it keeps
+// that of macOS's own programs to itself and still answers, so an empty one
+// cannot be told from a withheld one.
 func environ(pid int) ([]string, error) {
 	_, env, err := procargs(pid)
+	if err == nil && len(env) == 0 {
+		return nil, fmt.Errorf("the kernel shows none: %w", fs.ErrPermission)
+	}
 	return env, err
 }
 
 // procargs reads kern.procargs2: argc, the executable path, padding, then argc
 // NUL-terminated arguments and the environment, ended by an empty string.
 func procargs(pid int) (argv, env []string, err error) {
-	raw, err := unix.SysctlRaw("kern.procargs2", pid)
-	if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.EIO) {
-		return nil, nil, ErrNoProcess
-	}
-	if errors.Is(err, unix.EINVAL) { // also XNU's answer for a pid it no longer holds
-		if _, gone := read(pid); errors.Is(gone, ErrNoProcess) {
+	var raw []byte
+	// XNU answers EINVAL for a pid it no longer holds, for one it is taking down
+	// and for one it is loading a program into, which settles within moments.
+	for try := 1; ; try++ {
+		raw, err = unix.SysctlRaw("kern.procargs2", pid)
+		if !errors.Is(err, unix.EINVAL) {
+			break
+		}
+		if leaving(pid) {
 			return nil, nil, ErrNoProcess
 		}
+		if try == settleReads {
+			break
+		}
+		time.Sleep(settleWait)
+	}
+	if errors.Is(err, unix.ESRCH) || errors.Is(err, unix.EIO) {
+		return nil, nil, ErrNoProcess
 	}
 	if err != nil {
 		return nil, nil, err
@@ -81,6 +103,16 @@ func procargs(pid int) (argv, env []string, err error) {
 	return words[:argc], env, nil
 }
 
+// leaving is whether pid is gone or on its way out. A process that cannot be
+// read is neither.
+func leaving(pid int) bool {
+	if _, err := read(pid); errors.Is(err, ErrNoProcess) {
+		return true
+	}
+	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	return err == nil && int(info.Proc.P_pid) == pid && info.Proc.P_flag&exiting != 0
+}
+
 // own is the pids of this user's processes.
 func own() ([]int, error) {
 	infos, err := unix.SysctlKinfoProcSlice("kern.proc.uid", os.Getuid())
@@ -96,17 +128,31 @@ func own() ([]int, error) {
 	return pids, nil
 }
 
-// Dir is the folder pid was started in, from its PWD: sysctl does not tell
-// where a process works now.
+// Dir is the folder pid works in, from proc_info(2): its PWD variable is what
+// whoever started it said, stale or absent.
 func Dir(pid int) (string, error) {
-	env, err := Env(pid)
-	if err != nil {
-		return "", err
+	const (
+		callPIDInfo  = 2    // PROC_INFO_CALL_PIDINFO
+		vnodePaths   = 9    // PROC_PIDVNODEPATHINFO
+		size         = 2352 // struct proc_vnodepathinfo
+		cwdPathStart = 152  // its pvi_cdir.vip_path
+		pathSize     = 1024 // MAXPATHLEN
+	)
+	buf := make([]byte, size)
+	n, _, errno := unix.Syscall6(unix.SYS_PROC_INFO, callPIDInfo, uintptr(pid), vnodePaths, 0, uintptr(unsafe.Pointer(&buf[0])), size)
+	switch {
+	case errno == unix.ESRCH:
+		return "", fmt.Errorf("read the folder of process %d: %w", pid, ErrNoProcess)
+	case errno != 0:
+		return "", fmt.Errorf("read the folder of process %d: %w", pid, errno)
+	case n != size:
+		return "", fmt.Errorf("read the folder of process %d: the kernel returned %d bytes, not %d", pid, n, size)
 	}
-	if env["PWD"] == "" {
-		return "", fmt.Errorf("the environment of process %d names no PWD", pid)
+	dir, _, _ := bytes.Cut(buf[cwdPathStart:cwdPathStart+pathSize], []byte{0})
+	if len(dir) == 0 {
+		return "", fmt.Errorf("read the folder of process %d: the kernel names none", pid)
 	}
-	return env["PWD"], nil
+	return string(dir), nil
 }
 
 // WrittenFiles has no source in sysctl: always errors.ErrUnsupported.

@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
 func TestMatchingDropsAProcessThatStopsFittingWhileRead(t *testing.T) {
@@ -66,8 +68,9 @@ func TestListNamesAProcessWithItsArgumentsEnvironmentFolderAndFiles(t *testing.T
 		return f
 	}
 	appended, read := also("appended.jsonl", os.O_WRONLY|os.O_APPEND), also("read.jsonl", os.O_RDONLY)
-	child := exec.Command("sleep", "30")
-	child.Dir, child.Env, child.ExtraFiles = dir, []string{"MARK=a=b", "EMPTY=", "PWD=" + dir}, []*os.File{held, appended, read}
+	// PWD is stale: the folder is what the kernel says, never that variable.
+	child := &exec.Cmd{Path: testjail.Unrestricted(t, "/bin/sleep"), Args: []string{"sleep", "30"}}
+	child.Dir, child.Env, child.ExtraFiles = dir, []string{"MARK=a=b", "EMPTY=", "PWD=/invented/elsewhere"}, []*os.File{held, appended, read}
 	before := time.Now()
 	if err := child.Start(); err != nil {
 		t.Fatal(err)
@@ -115,6 +118,9 @@ func TestListNamesAProcessWithItsArgumentsEnvironmentFolderAndFiles(t *testing.T
 	}
 	if _, err := Env(pid); !errors.Is(err, ErrNoProcess) {
 		t.Errorf("Env of an ended process = %v; want ErrNoProcess", err)
+	}
+	if got, err := Dir(pid); got != "" || err == nil {
+		t.Errorf("Dir of an ended process = %q, %v; want an error and no folder", got, err)
 	}
 	if _, err := StartedAt("no time"); err == nil {
 		t.Error("StartedAt(no time) = nil error")

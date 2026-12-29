@@ -38,7 +38,7 @@ func openTemp(t *testing.T) *registry.Registry {
 // to this process's: to a reader of the process table it is that engine.
 func engineProcess(t *testing.T, env []string, argv ...string) proc.Process {
 	t.Helper()
-	return shellProcess(t, "/bin/sh", env, argv...)
+	return shellProcess(t, testjail.Unrestricted(t, "/bin/sh"), env, argv...)
 }
 
 // shellProcess is engineProcess run by the shell at path.
@@ -318,7 +318,7 @@ func TestScanTiesACodexWithNoPromptYetToItsProcess(t *testing.T) {
 			argv := append([]string{"codex", "--no-daemon"}, row.args...)
 			var p proc.Process
 			if row.forked {
-				p = scriptProcess(t, "/bin/sh", forkedScript, env, argv...)
+				p = scriptProcess(t, testjail.Unrestricted(t, "/bin/sh"), forkedScript, env, argv...)
 				childOf(t, p)
 			} else {
 				p = engineProcess(t, env, argv...)

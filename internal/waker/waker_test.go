@@ -190,7 +190,7 @@ func TestRunRecordsTheResumedSessionAndDeliversItsQueuedMail(t *testing.T) {
 	if _, err := reg.Send(ctx, chat, nil, "tester", "queued while ended", false); err != nil {
 		t.Fatal(err)
 	}
-	resumed := exec.Command("sleep", "600")
+	resumed := exec.Command(testjail.Unrestricted(t, "/bin/sleep"), "600")
 	resumed.Env = []string{"PATH=" + os.Getenv("PATH"), "TMUX=/work/new.sock,1,0", "TMUX_PANE=%7"}
 	if err := resumed.Start(); err != nil {
 		t.Fatal(err)

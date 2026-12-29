@@ -163,9 +163,9 @@ func TestScheduleVerbSetListRemove(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &row); code != 0 || err != nil || row.ID != 1 || row.To != "gamma" || row.Every != "2h0m0s" || row.Body != "check in" {
 		t.Fatalf("schedule set = %d, %v, %q, %q; want schedule 1 to gamma every 2h0m0s", code, err, out, errOut)
 	}
-	code, out, _ = runCLI(t, "", "schedule", "ls")
+	code, out, errOut = runCLI(t, "", "schedule", "ls")
 	if fields := strings.Split(strings.TrimSpace(out), "\t"); code != 0 || len(fields) != 5 || fields[0] != "1" || fields[1] != "gamma" || fields[3] != "2h0m0s" || fields[4] != "check in" {
-		t.Errorf("schedule ls = %d, %q; want one row: 1, gamma, time, 2h0m0s, check in", code, out)
+		t.Errorf("schedule ls = %d, %q, %q; want one row: 1, gamma, time, 2h0m0s, check in", code, out, errOut)
 	}
 	if code, out, _ = runCLI(t, "", "schedule", "rm", "1"); code != 0 || out != "removed schedule 1\n" {
 		t.Errorf("schedule rm = %d, %q", code, out)
@@ -177,7 +177,7 @@ func TestScheduleVerbSetListRemove(t *testing.T) {
 
 func TestScheduleAndCallTakeWake(t *testing.T) {
 	seedEnded(t, "gamma")
-	t.Setenv("CROSSCHAT_WORKER_BIN", "/bin/true")
+	t.Setenv("CROSSCHAT_WORKER_BIN", "/usr/bin/true")
 	code, out, errOut := runCLI(t, "", "schedule", "set", "--in", "1h", "--wake", "--prompt", "x", "gamma", "--json")
 	var row struct {
 		Wake bool `json:"wake"`

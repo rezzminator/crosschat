@@ -3,6 +3,8 @@
 //
 //   - Run: TestMain's body; jails the environment, then runs the tests.
 //   - executable.go: WriteExecutable, a fake program written safely under fork.
+//   - unrestricted.go: Unrestricted, a system program whose environment a test may read on macOS.
+//   - hosttable.go: HostTable, the process table held by one test at a time.
 package testjail
 
 import (

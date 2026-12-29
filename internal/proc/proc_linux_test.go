@@ -7,11 +7,97 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
+
+// execsUntil makes this test binary run itself over and over, from a thread that
+// is not its first, until the Unix time it names.
+const execsUntil = "CROSSCHAT_TEST_EXECS_UNTIL"
+
+func init() {
+	until, err := strconv.ParseInt(os.Getenv(execsUntil), 10, 64)
+	if err != nil {
+		return
+	}
+	if time.Now().Unix() >= until {
+		os.Exit(0)
+	}
+	failed := make(chan error)
+	go func() { // init holds the first thread, so this runs on another
+		runtime.LockOSThread()
+		failed <- syscall.Exec("/proc/self/exe", os.Args, os.Environ())
+	}()
+	fmt.Fprintln(os.Stderr, <-failed)
+	os.Exit(1)
+}
+
+func TestEnvNeverTakesAProcessRunningItsNextProgramForGone(t *testing.T) {
+	child := exec.Command(os.Args[0])
+	child.Env = append(os.Environ(), execsUntil+"="+strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10))
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Process.Kill(); _ = child.Wait() })
+	reads := 0
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
+		_, err := Env(child.Process.Pid)
+		if errors.Is(err, ErrNoProcess) {
+			t.Fatalf("Env of a live process, after %d reads = %v", reads, err)
+		}
+		if err == nil {
+			reads++
+		}
+	}
+	if reads == 0 || !Alive(child.Process.Pid, "") {
+		t.Fatalf("%d reads of the process, alive %v; want reads of a live one", reads, Alive(child.Process.Pid, ""))
+	}
+}
+
+func TestEnvOfAnotherUsersProcessIsRefusedNotGone(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every environment")
+	}
+	_, err := Env(1)
+	if !errors.Is(err, os.ErrPermission) || errors.Is(err, ErrNoProcess) {
+		t.Fatalf("Env(1) = %v; want permission denied and a process that is there", err)
+	}
+}
+
+func TestLeavingTellsADeniedProcessThatIsGoneFromOneThatIsNot(t *testing.T) {
+	line := func(state, threads, vsize string) string {
+		return fmt.Sprintf("4390 (a) %s 12"+strings.Repeat(" 0", 15)+" %s 0 77 %s\n", state, threads, vsize)
+	}
+	read := readStat
+	t.Cleanup(func() { readStat = read })
+	for _, row := range []struct {
+		name           string
+		stat           string // "" is no process
+		gone, changing bool
+	}{
+		{"running, another user's", line("S", "1", "4096"), false, false},
+		{"ended, not reaped", line("Z", "1", "0"), true, false},
+		{"last thread on its way out", line("R", "1", "0"), true, false},
+		{"first thread let go while others run", line("Z", "3", "0"), false, true},
+		{"reaped", "", true, false},
+		{"cut short", "4390 (a) S 12 1\n", false, false},
+	} {
+		readStat = func(string) ([]byte, error) {
+			if row.stat == "" {
+				return nil, os.ErrNotExist
+			}
+			return []byte(row.stat), nil
+		}
+		if gone, changing := leaving(4390); gone != row.gone || changing != row.changing {
+			t.Errorf("%s: leaving = %v, %v; want %v, %v", row.name, gone, changing, row.gone, row.changing)
+		}
+	}
+}
 
 func TestListLeavesOutAProcessThatEndsBetweenOpenAndRead(t *testing.T) {
 	child := exec.Command("sleep", "30")

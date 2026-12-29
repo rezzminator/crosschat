@@ -404,7 +404,12 @@ func TestReapEndsAChatWhoseTerminalWentBeforeAnyProcessReported(t *testing.T) {
 		}
 		return real(ref, owner)
 	}
-	dir := t.TempDir()
+	// Short: a unix socket path has little room, and macOS's temp folder is long.
+	dir, err := os.MkdirTemp("", "rp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
 	rows := []struct {
 		name, hosting, terminal string
 		hosted, reported        bool

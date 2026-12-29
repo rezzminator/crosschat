@@ -41,6 +41,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - name: install Claude Code
         run: npm install -g "@anthropic-ai/claude-code@${{ env.CLAUDE_CODE_VERSION }}"
+      - name: install tmux
+        if: runner.os == 'macOS'
+        run: brew install tmux
       - name: leak scan, gofmt, vet, test, validate the plugin
         # The private leak terms reach only a pull request from this repository; a fork's gets
         # no secrets, so its leak scan has no terms and fails rather than passing.

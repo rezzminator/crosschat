@@ -1,6 +1,7 @@
 package proc
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -126,5 +127,38 @@ func TestForkedIsACopyOfItsParent(t *testing.T) {
 	}
 	if got[true] != 1 || got[false] != 1 {
 		t.Fatalf("children of the shell by Forked = %v; want one subshell and one command", got)
+	}
+}
+
+// A scan reads processes that end under it: one on its way out is gone, never a
+// failed read.
+func TestEnvOfAProcessOnItsWayOutNeverFails(t *testing.T) {
+	path := testjail.Unrestricted(t, "/usr/bin/true")
+	reads := 0
+	for range 400 {
+		child := exec.Command(path)
+		if err := child.Start(); err != nil {
+			t.Fatal(err)
+		}
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+			_, err := Env(child.Process.Pid)
+			if errors.Is(err, ErrNoProcess) {
+				break
+			}
+			if err != nil {
+				_ = child.Wait()
+				t.Fatalf("Env of a process on its way out, after %d reads: %v", reads, err)
+			}
+			reads++
+			if !Alive(child.Process.Pid, "") {
+				break
+			}
+		}
+		if err := child.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if reads == 0 {
+		t.Fatal("no process was read while it ran")
 	}
 }

@@ -357,7 +357,7 @@ func TestRunNamesTheProcessesWhoseChatCannotBeTold(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := &exec.Cmd{Path: "/bin/sh", Args: []string{"codex", "-c", "read x"}, Env: append(os.Environ(), "CODEX_HOME="+t.TempDir()), Dir: dir}
+	cmd := &exec.Cmd{Path: testjail.Unrestricted(t, "/bin/sh"), Args: []string{"codex", "-c", "read x"}, Env: append(os.Environ(), "CODEX_HOME="+t.TempDir()), Dir: dir}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

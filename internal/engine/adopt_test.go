@@ -16,6 +16,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
 func TestReadArgsNeverKeepsAPrompt(t *testing.T) {
@@ -219,7 +220,7 @@ func idleScreen(t *testing.T, name, dir string, env ...string) {
 // screenHolding is idleScreen with files open in it.
 func screenHolding(t *testing.T, name, dir string, files []*os.File, env ...string) {
 	t.Helper()
-	cmd := &exec.Cmd{Path: "/bin/cat", Args: []string{name}, Dir: dir, Env: env, ExtraFiles: files}
+	cmd := &exec.Cmd{Path: testjail.Unrestricted(t, "/bin/cat"), Args: []string{name}, Dir: dir, Env: env, ExtraFiles: files}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
@@ -248,7 +249,12 @@ func screenHolding(t *testing.T, name, dir string, files []*os.File, env ...stri
 // A store names no process: a second screen of the folder makes its newest session anyone's.
 func TestAdoptGuessesNoSessionBesideAnotherScreenOfTheFolder(t *testing.T) {
 	const thread = "01a29999-e416-70e2-ac69-01475838b635"
-	home, dir := t.TempDir(), t.TempDir()
+	home := t.TempDir()
+	// Resolved, as the kernel names a process's folder.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	data := filepath.Join(home, ".config", "opencode")
 	if err := os.MkdirAll(data, 0o700); err != nil {
 		t.Fatal(err)
@@ -288,9 +294,12 @@ func TestAdoptGuessesNoSessionBesideAnotherScreenOfTheFolder(t *testing.T) {
 		return []*os.File{f}
 	}
 	// Under --no-daemon the threads are the process's own, and Linux tells which it writes: none means none.
+	// Elsewhere a screen beside it could hold the thread: what it writes is not told.
 	ownDaemon, ownErr := thread, error(nil)
+	besideWriter, besideWriterErr := "", ErrNoSession
 	if runtime.GOOS == "linux" {
 		ownDaemon, ownErr = "", ErrNoSession
+		besideWriter, besideWriterErr = thread, nil
 	}
 	for _, row := range []struct {
 		name  string
@@ -304,7 +313,7 @@ func TestAdoptGuessesNoSessionBesideAnotherScreenOfTheFolder(t *testing.T) {
 		{"codex alone that told of no thread it writes", Codex{}, func() {}, ownDaemon, ownErr, []string{"--no-daemon"}},
 		{"codex beside one of another folder", Codex{}, func() { idleScreen(t, "codex", t.TempDir(), "HOME="+home) }, thread, nil, nil},
 		{"codex beside one of another home", Codex{}, func() { idleScreen(t, "codex", dir, "HOME="+t.TempDir()) }, thread, nil, nil},
-		{"codex beside one of its folder writing its own rollout", Codex{}, func() { screenHolding(t, "codex", dir, rollout(os.O_RDWR|os.O_APPEND), "HOME="+home) }, thread, nil, nil},
+		{"codex beside one of its folder writing its own rollout", Codex{}, func() { screenHolding(t, "codex", dir, rollout(os.O_RDWR|os.O_APPEND), "HOME="+home) }, besideWriter, besideWriterErr, nil},
 		{"codex beside one of its folder only reading a rollout", Codex{}, func() { screenHolding(t, "codex", dir, rollout(os.O_RDONLY), "HOME="+home) }, "", ErrNoSession, nil},
 		{"codex beside another of its folder", Codex{}, func() { idleScreen(t, "codex", dir, "HOME="+home) }, "", ErrNoSession, nil},
 		{"opencode alone", OpenCode{}, func() {}, "ses_pier", nil, nil},

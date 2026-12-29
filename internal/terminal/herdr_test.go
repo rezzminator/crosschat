@@ -332,7 +332,12 @@ func expect(t *testing.T, what string, got, want any) {
 func TestHerdrSpawnsShowsDrivesPlacesAndCloses(t *testing.T) {
 	f := startHerdr(t)
 	ctx := context.Background()
-	project := filepath.Join(t.TempDir(), "shop")
+	// Resolved, as a shell's PWD names it.
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := filepath.Join(root, "shop")
 	sub := filepath.Join(project, "src")
 	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o755); err != nil {
 		t.Fatal(err)

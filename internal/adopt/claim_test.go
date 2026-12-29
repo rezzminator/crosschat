@@ -14,6 +14,7 @@ import (
 
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
 // waiting is the script of an engine that runs until the test ends.
@@ -23,7 +24,7 @@ const waiting = "sleep 600 & read x; kill $!"
 func engineBin(t *testing.T, engine string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), engine)
-	if err := os.Symlink("/bin/sh", path); err != nil {
+	if err := os.Symlink(testjail.Unrestricted(t, "/bin/sh"), path); err != nil {
 		t.Fatal(err)
 	}
 	return path
@@ -59,7 +60,7 @@ func fifo(t *testing.T) (path string, open func()) {
 // seatHost runs a shell that is no engine over script until the test ends, as pfm's seat host runs one.
 func seatHost(t *testing.T, env []string, script string) proc.Process {
 	t.Helper()
-	cmd := &exec.Cmd{Path: "/bin/sh", Args: []string{"pfm", "-c", script}, Env: append(os.Environ(), env...), Dir: t.TempDir()}
+	cmd := &exec.Cmd{Path: testjail.Unrestricted(t, "/bin/sh"), Args: []string{"pfm", "-c", script}, Env: append(os.Environ(), env...), Dir: t.TempDir()}
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)

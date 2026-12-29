@@ -63,6 +63,8 @@ before(async () => {
   fs.mkdirSync(path.join(dir, "config", "node_modules", "zod"), { recursive: true });
   fs.writeFileSync(path.join(dir, "config", "node_modules", "zod", "package.json"), '{"name":"zod","main":"index.js"}');
   fs.writeFileSync(path.join(dir, "config", "node_modules", "zod", "index.js"), FAKE_ZOD);
+  // A run from inside a chat carries that chat's identity: a test sets what it needs.
+  for (const name of ["CROSSCHAT_CHAT", "CROSSCHAT_ENV", "CROSSCHAT_SESSION", "CROSSCHAT_OFF"]) delete process.env[name];
   Object.assign(process.env, { CROSSCHAT_BIN: path.join(dir, "fake-crosschat"), FAKE_LOG: logFile, FAKE_SPECS: JSON.stringify(SPECS), OPENCODE_CONFIG_DIR: path.join(dir, "config"), CROSSCHAT_STATE: path.join(dir, "state"), PLUGIN_LOG_DIR: path.join(dir, "logs") });
   ({ CrosschatPlugin: plugin } = await import("./opencode.js"));
 });

@@ -100,14 +100,42 @@ func own() ([]int, error) {
 }
 
 func environ(pid int) ([]string, error) {
-	raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
-		return nil, ErrNoProcess
+	for try := 1; ; try++ {
+		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
+		// A live process running its next program answers any of these too.
+		missing := errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+		if missing || errors.Is(err, os.ErrPermission) {
+			gone, changing := leaving(pid)
+			if gone {
+				return nil, ErrNoProcess
+			}
+			if (missing || changing) && try < settleReads {
+				time.Sleep(settleWait)
+				continue
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		return strings.Split(string(raw), "\x00"), nil
 	}
+}
+
+// leaving reads why the kernel refused pid's environment. gone: nobody holds the
+// pid, or its last thread has let go of its memory. changing: it shows no memory
+// while it has other threads, as a live process does while it runs its next
+// program (execve) and one with several does as it exits. Neither: a process
+// this user may not read, or a stat that cannot be read.
+func leaving(pid int) (gone, changing bool) {
+	fields, err := statFields(pid)
 	if err != nil {
-		return nil, err
+		return errors.Is(err, ErrNoProcess), false
 	}
-	return strings.Split(string(raw), "\x00"), nil
+	if len(fields) <= 20 || fields[20] != "0" { // vsize, field 23
+		return false, false
+	}
+	last := fields[17] == "1"
+	return last, !last
 }
 
 // Dir is the folder pid works in now.
