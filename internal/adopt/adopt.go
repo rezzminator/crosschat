@@ -13,7 +13,9 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -81,6 +83,7 @@ func scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err err
 		case errors.Is(err, engine.ErrNoSession):
 			unnamed = append(unnamed, fmt.Errorf("%s process %d: %w", name, p.PID, err))
 		case err == nil || errors.Is(err, proc.ErrNoProcess) || !proc.Alive(p.PID, p.Start): // one that ended meanwhile is no chat
+		case errors.Is(err, errHidden) && systemProgram(p.PID): // a script in a .claude folder, say
 		case errors.Is(err, errHidden):
 			unnamed = append(unnamed, fmt.Errorf("%s process %d: %w", name, p.PID, err))
 		default:
@@ -88,6 +91,18 @@ func scan(ctx context.Context, reg *registry.Registry) (unnamed []error, err err
 		}
 	}
 	return unnamed, errs
+}
+
+// systemProgram reports whether pid runs one of macOS's own programs, whose
+// environment it withholds and none of which is an engine. An engine a script
+// starts is a process of its own.
+func systemProgram(pid int) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	path, err := proc.Executable(pid)
+	return err == nil && slices.ContainsFunc([]string{"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/System/"},
+		func(dir string) bool { return strings.HasPrefix(path, dir) })
 }
 
 // Host records the chat of the one engine process host, as Scan does of all.

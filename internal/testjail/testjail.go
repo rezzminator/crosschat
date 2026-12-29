@@ -3,7 +3,7 @@
 //
 //   - Run: TestMain's body; jails the environment, then runs the tests.
 //   - executable.go: WriteExecutable, a fake program written safely under fork.
-//   - unrestricted.go: Unrestricted, a system program whose environment a test may read on macOS.
+//   - unrestricted.go: Unrestricted, a program whose environment a test may read on macOS too; testdata holds its sources.
 //   - hosttable.go: HostTable, the process table held by one test at a time.
 package testjail
 
@@ -61,9 +61,12 @@ func Run(m *testing.M) int {
 	}
 	// A test that reaches an engine binary by its bare name fails loudly
 	// instead of starting a real session.
-	if err := os.MkdirAll(filepath.Join(root, "bin"), 0o700); err != nil {
-		fmt.Fprintln(os.Stderr, "testjail:", err)
-		return 1
+	built.dir = filepath.Join(root, "built")
+	for _, dir := range []string{filepath.Join(root, "bin"), built.dir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			fmt.Fprintln(os.Stderr, "testjail:", err)
+			return 1
+		}
 	}
 	for _, eng := range []string{"claude"} { // the doctor reads codex on PATH as installed
 		if err := WriteExecutable(filepath.Join(root, "bin", eng), []byte("#!/bin/sh\necho \"testjail: a test ran the real "+eng+" binary\" >&2\nexit 97\n"), 0o755); err != nil {

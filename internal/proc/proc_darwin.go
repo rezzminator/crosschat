@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,14 @@ const zombie = 5
 // exiting is P_WEXIT in kinfo_proc's p_flag: the process is on its way out,
 // where one stuck in the kernel can stay for days.
 const exiting = 0x2000
+
+// kernelStrings name what the kernel hands a new program after its environment
+// (its "apple" strings), those that can come first: pads to a word boundary
+// alone part the two, so one environment in eight runs straight into them.
+var kernelStrings = []string{"pfz", "stack_guard", "malloc_entropy", "ptr_munge", "main_stack"}
+
+// argArea is a process's kern.procargs2, a variable so a test gives one.
+var argArea = func(pid int) ([]byte, error) { return unix.SysctlRaw("kern.procargs2", pid) }
 
 func read(pid int) (facts, error) {
 	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
@@ -47,8 +56,8 @@ func args(pid int) []string {
 }
 
 // environ is fs.ErrPermission where the kernel shows no environment: it keeps
-// that of macOS's own programs to itself and still answers, so an empty one
-// cannot be told from a withheld one.
+// that of macOS's own programs to itself (System Integrity Protection) and
+// still answers, so an empty one cannot be told from a withheld one.
 func environ(pid int) ([]string, error) {
 	_, env, err := procargs(pid)
 	if err == nil && len(env) == 0 {
@@ -58,13 +67,14 @@ func environ(pid int) ([]string, error) {
 }
 
 // procargs reads kern.procargs2: argc, the executable path, padding, then argc
-// NUL-terminated arguments and the environment, ended by an empty string.
+// NUL-terminated arguments and the environment, ended by an empty string or,
+// where macOS 15 leaves none, by the kernel's own strings.
 func procargs(pid int) (argv, env []string, err error) {
 	var raw []byte
 	// XNU answers EINVAL for a pid it no longer holds, for one it is taking down
 	// and for one it is loading a program into, which settles within moments.
 	for try := 1; ; try++ {
-		raw, err = unix.SysctlRaw("kern.procargs2", pid)
+		raw, err = argArea(pid)
 		if !errors.Is(err, unix.EINVAL) {
 			break
 		}
@@ -95,7 +105,7 @@ func procargs(pid int) (argv, env []string, err error) {
 		return words, nil, nil
 	}
 	for _, kv := range words[argc:] {
-		if kv == "" {
+		if name, _, _ := strings.Cut(kv, "="); kv == "" || slices.Contains(kernelStrings, name) {
 			break
 		}
 		env = append(env, kv)
