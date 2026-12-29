@@ -120,6 +120,13 @@ func Run(ctx context.Context, reg *registry.Registry, caller *registry.Chat, nam
 	if len(bytes.TrimSpace(args)) == 0 {
 		args = json.RawMessage(`{}`)
 	}
+	if healRestarts(ctx, reg) && caller != nil {
+		now, err := reg.Get(ctx, caller.ChatID)
+		if err != nil {
+			return Result{}, err
+		}
+		caller = &now
+	}
 	return tool(ctx, reg, caller, args)
 }
 

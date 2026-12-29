@@ -7,7 +7,7 @@
 //   - record.go: Event, Kind and Record, the one door every chat write goes through.
 //   - reap.go: Reap, closing chats whose host process, or terminal when no process is known, is gone, freeing dead headless runners, releasing expired claims; ReapShared, the wakers' turn at it.
 //   - lookup.go: reads by chat id, session id, name, host and state.
-//   - mailbox.go: Message, Mail, Post, Send, Claim, Delivered, Release, MailWaits, Unclaimed and the Message reader.
+//   - mailbox.go: Message, Mail, Post, Send, Claim, Delivered, HandOver, Release, MailWaits, Unclaimed and the Message reader.
 //   - control.go: Mint, Set, ClaimKill, ClaimRunner, ReleaseRunner, Runnable: crosschat's own columns.
 //   - adapter.go: Load, Adapter, Unjoined: which engine processes have crosschat loaded.
 //   - schedule.go: Schedule, AddSchedule, Schedules, RemoveSchedule, FireDue, NextDue.

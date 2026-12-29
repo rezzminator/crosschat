@@ -21,7 +21,10 @@ var TerminalFor = terminal.For
 const terminalLimit = 5 * time.Second
 
 // ClaimLease is how long a claim may stay undelivered before Reap releases it.
-const ClaimLease = 30_000 // ms
+// It outlasts the slowest delivery, 35 s for a busy Codex chat (interrupt,
+// server, queue), and markLimit after it: released sooner, the message is
+// claimed again and goes in twice. A dead waker's mail waits this long.
+const ClaimLease = 90_000 // ms
 
 // Reap is ReapHosts, and closes as lost too every running pane chat with no
 // recorded host whose recorded terminal is gone: its engine ended before it

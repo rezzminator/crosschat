@@ -189,31 +189,40 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	woken := false
 	if !to.Running() {
 		d.Reason = "the receiver is not running; it gets the message when it is resumed"
-		resumed := false // opened by someone else since the look above
-		if a.Wake && to.KilledAt == 0 {
-			started, err := wakeClosed(ctx, reg, to.ChatID)
-			if err != nil {
+		started, wake := false, a.Wake && to.KilledAt == 0
+		if wake {
+			var err error
+			if started, err = wakeClosed(ctx, reg, to.ChatID); err != nil {
 				return d, fmt.Errorf("call: message %d queued, but its turn did not start: %w", id, err)
 			}
-			if !started { // no turn of this call's: another's may be at it
-				c, err := reg.Get(ctx, to.ChatID)
-				if err != nil {
-					return d, err
-				}
+		}
+		resumed := false // opened by someone else since the look above
+		if !started {
+			c, err := reg.Get(ctx, to.ChatID)
+			if err != nil && !wake { // queued all the same: a second send would bring it twice
+				jsonlog.Error("call", "cannot tell whether the receiver was opened meanwhile", "chat", to.ChatID, "message", id, "error", err.Error())
+				return d, nil
+			}
+			if err != nil {
+				return d, err
+			}
+			if wake { // no turn of this call's: another's may be at it
 				m, err := reg.Message(ctx, id)
 				if err != nil {
 					return d, err
 				}
 				started = runnerLive(c) || m.DeliveredAt != 0
-				resumed = !started && c.Running()
 			}
-			if started {
-				woken, d.Reason = true, "the receiver is not running; one headless turn delivers it"
+			// A pane chat in a waking turn runs for that turn only.
+			waking := runnerLive(c) && c.Hosting != registry.HostingHeadless
+			if resumed = !started && c.Running() && !waking; resumed {
+				to, d.ToState, d.Reason = c, c.State, ""
 			}
 		}
-		if resumed {
-			d.Reason = ""
-		} else if !woken || a.Wait == 0 {
+		if started {
+			woken, d.Reason = true, "the receiver is not running; one headless turn delivers it"
+		}
+		if !resumed && (!woken || a.Wait == 0) {
 			return d, nil
 		}
 	}

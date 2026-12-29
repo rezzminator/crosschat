@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"time"
 
 	"github.com/rezzminator/crosschat/internal/autoupdate"
 	"github.com/rezzminator/crosschat/internal/envelope"
@@ -115,40 +116,65 @@ func fromProcess(ctx context.Context, e *registry.Event, getenv func(string) str
 	}
 }
 
-// drain claims the chat's pending mail for the hook, marks it delivered, then
-// writes it in the event's output form. Marking first: a mark that fails after
-// the output went out would leave the claim to expire and the mail to arrive
-// twice; a failed mark releases the mail and prints nothing.
+// handLimit bounds the write of a hook's output, made under the database's
+// write lock: other writers wait 5 s for it.
+var handLimit = 2 * time.Second
+
+// drain claims the chat's pending mail for the hook and writes it in the
+// event's output form. It is marked before the output, since a mark that fails
+// after it would bring the mail twice, and the marks stand only after the
+// output: a hook killed as it writes was never read, so its mail waits again.
+// One killed between its output and the commit brings the mail twice, never
+// loses it.
 func drain(ctx context.Context, reg *registry.Registry, chat registry.Chat, in HookInput, stdout io.Writer) error {
 	msgs, err := reg.Claim(ctx, chat.ChatID, registry.ByHook)
 	if err != nil || len(msgs) == 0 {
 		return err
-	}
-	ids := make([]int64, len(msgs))
-	for i, m := range msgs {
-		ids[i] = m.ID
 	}
 	var out []byte
 	text, err := envelope.Messages(ctx, reg, msgs)
 	if err == nil {
 		out, err = HookOutput(in.Event.Kind, in.HookEvent, text)
 	}
+	handed := false
 	if err == nil {
-		err = reg.Delivered(ctx, ids...)
+		// A hook told to stop as it writes still commits what it handed out.
+		err = reg.HandOver(context.WithoutCancel(ctx), msgs, func() error {
+			err := writeWithin(handLimit, stdout, append(out, '\n'))
+			handed = err == nil
+			return err
+		})
 	}
-	if err != nil {
-		reason := "hook drain: " + err.Error()
-		for _, id := range ids {
-			err = errors.Join(err, reg.Release(ctx, id, reason))
+	if err == nil {
+		return nil
+	}
+	reason := "hook drain: " + err.Error()
+	for _, m := range msgs {
+		// Mail that went out and whose marks did not stand keeps its claim, which expires.
+		if !handed {
+			err = errors.Join(err, reg.Release(context.WithoutCancel(ctx), m.ID, m.ClaimedAt, reason))
 		}
-		return fmt.Errorf("hook drain of chat %s: %w", chat.ChatID, err)
 	}
-	if _, err := stdout.Write(append(out, '\n')); err != nil {
-		// Never shown: a cut output is no JSON the engine reads.
-		err = errors.Join(err, reg.Undeliver(context.WithoutCancel(ctx), "hook drain: "+err.Error(), ids...))
-		return fmt.Errorf("hook drain of chat %s: write the hook output of messages %v: %w", chat.ChatID, ids, err)
+	return fmt.Errorf("hook drain of chat %s: %w", chat.ChatID, err)
+}
+
+// writeWithin writes p to w, giving up after limit: the hook then ends, and
+// its cut output is no JSON the engine reads.
+func writeWithin(limit time.Duration, w io.Writer, p []byte) error {
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := w.Write(p)
+		wrote <- err
+	}()
+	select {
+	case err := <-wrote:
+		if err != nil {
+			return fmt.Errorf("write the hook output: %w", err)
+		}
+		return nil
+	case <-time.After(limit):
+		return fmt.Errorf("write the hook output: not read within %s", limit)
 	}
-	return nil
 }
 
 // HookOutput is the hook output carrying text: added context at a

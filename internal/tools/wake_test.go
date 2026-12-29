@@ -155,7 +155,7 @@ func TestCallSaysWhyAWokenTurnDidNotDeliver(t *testing.T) {
 		if err != nil || len(msgs) != 1 {
 			return fmt.Errorf("claimed %v: %w", msgs, err)
 		}
-		if err := reg.Release(ctx, msgs[0].ID, "no binary"); err != nil {
+		if err := reg.Release(ctx, msgs[0].ID, msgs[0].ClaimedAt, "no binary"); err != nil {
 			return err
 		}
 		if _, err := reg.Record(ctx, registry.Event{Kind: registry.Refresh, Engine: gamma.Engine, SessionID: gamma.SessionID, Error: "no binary"}); err != nil {

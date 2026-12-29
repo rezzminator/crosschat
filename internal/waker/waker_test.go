@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -974,5 +975,102 @@ func TestPassServesPastAReapThatFails(t *testing.T) {
 				t.Fatalf("Pass = %v with %d messages written; want the stuck runner named and %d", err, wrote, row.wrote)
 			}
 		})
+	}
+}
+
+// A message that went in and could not be marked at once is marked by the
+// same waker, so it never goes in again.
+func TestAMarkThatFailsOnceIsMadeAgainNotTheInjection(t *testing.T) {
+	ctx := context.Background()
+	reg, host := openAt(t, filepath.Join(t.TempDir(), "crosschat.db")), self(t)
+	db, err := sql.Open("sqlite", reg.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := reg.Send(ctx, chat, nil, "tester", "hi", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"CREATE TABLE gate (n INTEGER)", "INSERT INTO gate VALUES (2)", // FAIL keeps what the trigger wrote: it refuses twice
+		"CREATE TRIGGER stuck BEFORE UPDATE OF delivered_at ON message WHEN (SELECT n FROM gate) > 0 BEGIN UPDATE gate SET n = n - 1; SELECT RAISE(FAIL, 'stuck'); END",
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sent := 0
+	for look := range 3 {
+		if _, err := Pass(ctx, reg, fakeEngine{name: "claude"}, host, func(context.Context, registry.Chat, string) error { sent++; return nil }, noPerform, false); err != nil {
+			t.Logf("look %d: %v", look, err)
+		}
+		// every claim's lease runs out before the next look
+		if _, err := db.Exec("UPDATE message SET claimed_at = claimed_at - ? WHERE claimed_at > 0", registry.ClaimLease+1000); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.ReapHosts(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var left int
+	if err := db.QueryRow("SELECT n FROM gate").Scan(&left); err != nil || left != 0 {
+		t.Fatalf("refusals left = %d, %v; want both used", left, err)
+	}
+	if m, err := reg.Message(ctx, id); err != nil || sent != 1 || m.DeliveredAt == 0 {
+		t.Fatalf("message went in %d times, delivered at %d, %v; want once, delivered", sent, m.DeliveredAt, err)
+	}
+}
+
+// Claude's message is marked while its connection still lingers, so a chat
+// ended within that time does not get it again when it is reopened.
+func TestAClaudeMessageIsMarkedBeforeItsConnectionCloses(t *testing.T) {
+	ctx := context.Background()
+	reg, host := openAt(t, filepath.Join(t.TempDir(), "crosschat.db")), self(t)
+	dir, err := os.MkdirTemp("", "ccl") // a socket's path is short on macOS
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	ln, err := net.Listen("unix", filepath.Join(dir, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "s", HostPID: host.PID, HostStart: host.Start, Wake: ln.Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := reg.Send(ctx, chat, nil, "tester", "hi", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Deliver(ctx, reg, engine.Claude{}, chat, engine.Claude{}.Wake, nil, noPerform); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if m, err := reg.Message(ctx, id); err != nil || m.DeliveredAt == 0 {
+		t.Fatalf("message = %+v, %v; want delivered", m, err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	read := 0
+	buf := make([]byte, 4096)
+	for err == nil {
+		var n int
+		n, err = conn.Read(buf)
+		read += n
+	}
+	if read == 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("receiver read %d bytes, then %v; want the frame and the connection still open", read, err)
 	}
 }

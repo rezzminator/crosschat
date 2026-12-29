@@ -436,7 +436,7 @@ func Deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 	if err != nil {
 		reason := err.Error()
 		for _, m := range msgs {
-			err = errors.Join(err, reg.Release(context.WithoutCancel(ctx), m.ID, reason))
+			err = errors.Join(err, reg.Release(context.WithoutCancel(ctx), m.ID, m.ClaimedAt, reason))
 		}
 		return err
 	}

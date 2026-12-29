@@ -3,11 +3,17 @@ package capture
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
@@ -94,6 +100,11 @@ func TestClaudeHookMapsEachRecordedFixture(t *testing.T) {
 	}
 }
 
+// letter is body as a chat gets it from the shell of "tester".
+func letter(body string) string {
+	return body + "\n\n— crosschat message from a shell (tester); it has no reply address."
+}
+
 func TestHookDrainsPendingMailIntoTheHookOutput(t *testing.T) {
 	ctx := context.Background()
 	const sid = "3b15550b-698d-4a07-af1f-fc06ff5cfe6c"
@@ -104,26 +115,27 @@ func TestHookDrainsPendingMailIntoTheHookOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reg.Close()
-	letter := "hi\n\n— crosschat message from a shell (tester); it has no reply address."
 	for _, tc := range []struct {
 		file, mail, want string
 	}{
 		{"session-start-startup.json", "", ""},
-		{"stop-failure.json", "hi", ""}, // Claude Code reads no answer of this hook: left for the waker
-		{"stop.json", "", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
-		{"stop-blocked.json", "hi", ""}, // Claude Code can drop this answer: left for the waker
-		{"user-prompt-submit.json", "", `{"hookSpecificOutput":{"additionalContext":` + quote(letter) + `,"hookEventName":"UserPromptSubmit"}}` + "\n"},
-		{"stop.json", "hi", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
-		{"session-start-startup.json", "hi", ""}, // left for the waker, whose injection starts a turn
-		{"stop.json", "", `{"decision":"block","reason":` + quote(letter) + `}` + "\n"},
+		{"stop-failure.json", "one", ""}, // Claude Code reads no answer of this hook: left for the waker
+		{"stop.json", "", `{"decision":"block","reason":` + quote(letter("one")) + `}` + "\n"},
+		{"stop-blocked.json", "two|three", ""}, // Claude Code can drop this answer: left for the waker
+		{"user-prompt-submit.json", "", `{"hookSpecificOutput":{"additionalContext":` + quote(letter("two")+"\n-----\n"+letter("three")) + `,"hookEventName":"UserPromptSubmit"}}` + "\n"},
+		{"stop.json", "four", `{"decision":"block","reason":` + quote(letter("four")) + `}` + "\n"},
+		{"session-start-startup.json", "five", ""}, // left for the waker, whose injection starts a turn
+		{"stop.json", "", `{"decision":"block","reason":` + quote(letter("five")) + `}` + "\n"},
 	} {
 		if tc.mail != "" {
 			c, found, err := reg.BySession(ctx, "claude", sid)
 			if err != nil || !found {
 				t.Fatalf("%s: chat of %s = %v, %v", tc.file, sid, found, err)
 			}
-			if _, err := reg.Send(ctx, c, nil, "tester", tc.mail, false); err != nil {
-				t.Fatal(err)
+			for _, body := range strings.Split(tc.mail, "|") {
+				if _, err := reg.Send(ctx, c, nil, "tester", body, false); err != nil {
+					t.Fatal(err)
+				}
 			}
 		}
 		var out bytes.Buffer
@@ -196,30 +208,181 @@ type refusingWriter struct{}
 
 func (refusingWriter) Write([]byte) (int, error) { return 0, errors.New("broken pipe") }
 
-// Mail whose hook output could not be written was never shown.
-func TestHookLeavesMailPendingWhenItsOutputCannotBeWritten(t *testing.T) {
+const drainSession = "3b15550b-698d-4a07-af1f-fc06ff5cfe6c"
+
+// drainStop runs the hook of a turn's end of drainSession, its output going to out.
+func drainStop(t *testing.T, reg *registry.Registry, out io.Writer) error {
+	t.Helper()
+	claudeHome(t, 4242, `{"sessionId":"`+drainSession+`"}`)
+	return Hook(context.Background(), reg, "claude", bytes.NewReader(fixture(t, "stop.json")), out, []proc.Process{{PID: 4242, Start: "b"}})
+}
+
+// waiting is a database whose chat drainSession holds bodies as its mail, and
+// a connection to it beside the registry's.
+func waiting(t *testing.T, bodies ...string) (*registry.Registry, *sql.DB, []int64) {
+	t.Helper()
 	ctx := context.Background()
-	const sid = "3b15550b-698d-4a07-af1f-fc06ff5cfe6c"
-	claudeHome(t, 4242, `{"sessionId":"`+sid+`"}`)
-	ancestors := []proc.Process{{PID: 4242, Start: "b"}}
 	reg, err := registry.Open(ctx, filepath.Join(t.TempDir(), "crosschat.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reg.Close()
-	c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: sid})
+	t.Cleanup(func() { reg.Close() })
+	db, err := sql.Open("sqlite", reg.Path())
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := reg.Send(ctx, c, nil, "tester", "hi", false)
+	t.Cleanup(func() { db.Close() })
+	c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: drainSession})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Hook(ctx, reg, "claude", bytes.NewReader(fixture(t, "stop.json")), refusingWriter{}, ancestors); err == nil {
-		t.Fatal("Hook = nil; want the write's error")
+	var ids []int64
+	for _, body := range bodies {
+		id, err := reg.Send(ctx, c, nil, "tester", body, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
 	}
-	m, err := reg.Message(ctx, id)
-	if err != nil || m.DeliveredAt != 0 || m.ClaimedAt != 0 {
-		t.Fatalf("message %+v, %v; want pending", m, err)
+	return reg, db, ids
+}
+
+// Mail whose hook output could not be written was never shown: all of it
+// waits again, whatever the database refuses meanwhile.
+func TestHookLeavesMailPendingWhenItsOutputCannotBeWritten(t *testing.T) {
+	reg, db, ids := waiting(t, "one", "two", "three")
+	if _, err := db.Exec("CREATE TRIGGER stuck BEFORE UPDATE OF delivered_at ON message WHEN OLD.body = 'two' AND OLD.delivered_at > 0 AND NEW.delivered_at = 0 BEGIN SELECT RAISE(FAIL, 'stuck'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := drainStop(t, reg, refusingWriter{}); err == nil || !strings.Contains(err.Error(), "broken pipe") {
+		t.Fatalf("Hook = %v; want the write's error", err)
+	}
+	for _, id := range ids {
+		m, err := reg.Message(context.Background(), id)
+		if err != nil || m.DeliveredAt != 0 || m.ClaimedAt != 0 || !strings.Contains(m.FailedReason, "broken pipe") {
+			t.Errorf("message %q: delivered %d, claimed %d, reason %q, %v; want pending, the write's error noted", m.Body, m.DeliveredAt, m.ClaimedAt, m.FailedReason, err)
+		}
+	}
+}
+
+// stoppingWriter takes the output as the hook is told to stop.
+type stoppingWriter context.CancelFunc
+
+func (w stoppingWriter) Write(p []byte) (int, error) {
+	w()
+	return len(p), nil
+}
+
+// Mail that went out is marked delivered, though the hook was told to stop.
+func TestAHookToldToStopAsItWritesStillMarksItsMail(t *testing.T) {
+	reg, _, ids := waiting(t, "hi")
+	claudeHome(t, 4242, `{"sessionId":"`+drainSession+`"}`)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	err := Hook(ctx, reg, "claude", bytes.NewReader(fixture(t, "stop.json")), stoppingWriter(cancel), []proc.Process{{PID: 4242, Start: "b"}})
+	if err != nil {
+		t.Fatalf("Hook = %v", err)
+	}
+	if m, err := reg.Message(context.Background(), ids[0]); err != nil || m.DeliveredAt == 0 {
+		t.Errorf("message delivered %d, %v; want delivered", m.DeliveredAt, err)
+	}
+}
+
+// stalledWriter is an engine that does not read its hook's output.
+type stalledWriter chan struct{}
+
+func (w stalledWriter) Write([]byte) (int, error) {
+	<-w
+	return 0, errors.New("closed")
+}
+
+// An engine that stops reading does not keep the database locked.
+func TestHookGivesUpOnAnOutputNobodyReads(t *testing.T) {
+	reg, _, ids := waiting(t, "hi")
+	defer func(d time.Duration) { handLimit = d }(handLimit)
+	handLimit = 20 * time.Millisecond
+	stalled := make(stalledWriter)
+	free := time.AfterFunc(10*time.Second, func() { close(stalled) })
+	defer func() {
+		if free.Stop() {
+			close(stalled)
+		}
+	}()
+	if err := drainStop(t, reg, stalled); err == nil || !strings.Contains(err.Error(), "not read within 20ms") {
+		t.Fatalf("Hook = %v; want it to give up on the output", err)
+	}
+	if m, err := reg.Message(context.Background(), ids[0]); err != nil || m.DeliveredAt != 0 || m.ClaimedAt != 0 {
+		t.Errorf("message delivered %d, claimed %d, %v; want pending", m.DeliveredAt, m.ClaimedAt, err)
+	}
+}
+
+// A hook held up past its claim's lease finds its mail delivered by another:
+// it neither shows it again nor takes that delivery back.
+func TestHookLeavesMailAnotherDeliveredMeanwhile(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		out  io.Writer
+	}{{"its output would be read", &bytes.Buffer{}}, {"its output cannot be written", refusingWriter{}}} {
+		t.Run(row.name, func(t *testing.T) {
+			reg, db, ids := waiting(t, "hi")
+			if _, err := db.Exec("CREATE TRIGGER late AFTER UPDATE OF claimed_by ON message WHEN NEW.claimed_by = 'hook' BEGIN UPDATE message SET claimed_by = 'wake', claimed_at = NEW.claimed_at + 40000, delivered_at = 77 WHERE message_id = NEW.message_id; END"); err != nil {
+				t.Fatal(err)
+			}
+			if err := drainStop(t, reg, row.out); err == nil {
+				t.Error("Hook = nil; want the lost claim's error")
+			}
+			if b, ok := row.out.(*bytes.Buffer); ok && b.Len() != 0 {
+				t.Errorf("hook output = %q; want none", b)
+			}
+			if m, err := reg.Message(context.Background(), ids[0]); err != nil || m.DeliveredAt != 77 || m.ClaimedBy != "wake" {
+				t.Errorf("message delivered %d by %q, %v; want the other's delivery kept", m.DeliveredAt, m.ClaimedBy, err)
+			}
+		})
+	}
+}
+
+// killingWriter is a hook killed, as by its engine's timeout, as it writes.
+type killingWriter struct{}
+
+func (killingWriter) Write([]byte) (int, error) {
+	if err := syscall.Kill(os.Getpid(), syscall.SIGKILL); err != nil {
+		return 0, err
+	}
+	select {}
+}
+
+// The mail of a hook killed before its output is out goes to the next one.
+func TestAHookKilledAsItWritesLosesNoMail(t *testing.T) {
+	ctx := context.Background()
+	const child = "CROSSCHAT_TEST_KILLED_HOOK"
+	if path := os.Getenv(child); path != "" {
+		reg, err := registry.Open(ctx, path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Fatal("the hook outlived its kill: ", drainStop(t, reg, killingWriter{}))
+	}
+	reg, db, ids := waiting(t, "hi")
+	limited, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(limited, os.Args[0], "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(os.Environ(), child+"="+reg.Path())
+	out, err := cmd.CombinedOutput()
+	if exit := new(exec.ExitError); !errors.As(err, &exit) || exit.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL || limited.Err() != nil {
+		t.Fatalf("the hook's process = %v, %s; want it killed by its own write", err, out)
+	}
+	m, err := reg.Message(ctx, ids[0])
+	if err != nil || m.ClaimedBy != "hook" || m.DeliveredAt != 0 {
+		t.Fatalf("message after the kill: delivered %d, claimed by %q, %v; want claimed by the hook, not delivered", m.DeliveredAt, m.ClaimedBy, err)
+	}
+	if _, err := db.Exec("UPDATE message SET claimed_at = claimed_at - ?", registry.ClaimLease+1000); err != nil { // its lease runs out
+		t.Fatal(err)
+	}
+	if err := reg.ReapHosts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var next bytes.Buffer
+	if err := drainStop(t, reg, &next); err != nil || next.String() != `{"decision":"block","reason":`+quote(letter("hi"))+"}\n" {
+		t.Fatalf("the next hook's output = %q, %v; want the message", next.String(), err)
 	}
 }

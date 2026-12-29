@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -496,15 +497,18 @@ func TestMailboxClaimsEachMessageOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The wake path gives up on a message after WakeAttempts releases; the hook drain still takes it.
+	held := got[1].ClaimedAt
 	for attempt := 1; attempt < WakeAttempts; attempt++ {
-		if err := r.Release(ctx, second, fmt.Sprintf("refused %d", attempt)); err != nil {
+		if err := r.Release(ctx, second, held, fmt.Sprintf("refused %d", attempt)); err != nil {
 			t.Fatal(err)
 		}
 		if again, err := r.Claim(ctx, to.ChatID, ByWake); err != nil || len(again) != 1 || again[0].Attempts != attempt+1 {
 			t.Fatalf("wake claim %d = %+v, %v; want the message at attempt %d", attempt+1, again, err, attempt+1)
+		} else {
+			held = again[0].ClaimedAt
 		}
 	}
-	if err := r.Release(ctx, second, "refused 5"); err != nil {
+	if err := r.Release(ctx, second, held, "refused 5"); err != nil {
 		t.Fatal(err)
 	}
 	if again, err := r.Claim(ctx, to.ChatID, ByWake); err != nil || len(again) != 0 {
@@ -547,7 +551,7 @@ func TestReapReleasesAnExpiredClaimAndUnclaimedListsOldMail(t *testing.T) {
 	}{
 		{ClaimLease * time.Millisecond, true, 0},
 		{ClaimLease*time.Millisecond + time.Millisecond, false, 0},
-		{60*time.Second + time.Millisecond, false, 1},
+		{2*ClaimLease*time.Millisecond + time.Millisecond, false, 1},
 	} {
 		now = base.Add(step.after)
 		if err := r.Reap(ctx); err != nil {
@@ -557,7 +561,7 @@ func TestReapReleasesAnExpiredClaimAndUnclaimedListsOldMail(t *testing.T) {
 		if err != nil || (m.ClaimedAt != 0) != step.claimed {
 			t.Fatalf("after %v: message %+v, %v; want claimed=%v", step.after, m, err, step.claimed)
 		}
-		old, err := r.Unclaimed(ctx, 60_000)
+		old, err := r.Unclaimed(ctx, 2*ClaimLease)
 		if err != nil || len(old) != step.unclaimed {
 			t.Fatalf("after %v: Unclaimed = %+v, %v; want %d", step.after, old, err, step.unclaimed)
 		}
@@ -770,10 +774,11 @@ func TestClaimTakesACommandAloneIntoAnIdleChat(t *testing.T) {
 					if err := r.Defer(ctx, id, m.ClaimedAt, "not yet"); err != nil {
 						t.Fatal(err)
 					}
-					if got, err := r.Claim(ctx, c.ChatID, ByWake); err != nil || len(got) != 1 || got[0].Attempts != n+1 || got[0].FailedReason != "not yet" {
+					got, err := r.Claim(ctx, c.ChatID, ByWake)
+					if err != nil || len(got) != 1 || got[0].Attempts != n+1 || got[0].FailedReason != "not yet" {
 						t.Fatalf("claim after Defer = %+v, %v; want attempt %d", got, err, n+1)
 					}
-					if err := r.Release(ctx, id, "no"); err != nil {
+					if err := r.Release(ctx, id, got[0].ClaimedAt, "no"); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -989,8 +994,11 @@ func TestAClaimAndItsReturnCheckTheRowAsItIsNow(t *testing.T) {
 	if err := r.Defer(ctx, id, got[0].ClaimedAt-1, "late"); err != nil {
 		t.Fatal(err)
 	}
+	if err := r.Release(ctx, id, got[0].ClaimedAt-1, "late"); err != nil {
+		t.Fatal(err)
+	}
 	if m, err := r.Message(ctx, id); err != nil || m.ClaimedAt != got[0].ClaimedAt {
-		t.Fatalf("message after an expired claimer's Defer = %+v, %v; want the claim kept", m, err)
+		t.Fatalf("message after an expired claimer's Defer and Release = %+v, %v; want the claim kept", m, err)
 	}
 }
 
@@ -1086,5 +1094,79 @@ func TestReapGoesOnPastAChatItCannotClose(t *testing.T) {
 	c, err := r.Get(ctx, ids[3])
 	if err != nil || c.State+" "+c.EndReason != "ended lost" {
 		t.Errorf("the free chat after Reap = %q, %v; want %q", c.State+" "+c.EndReason, err, "ended lost")
+	}
+}
+
+// A restart a worker is making is no pending order: a claim leaves it, and one
+// asked behind it is claimed alone.
+func TestClaimReloadLeavesTheRestartInFlight(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	c, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	flying := func() []int64 {
+		t.Helper()
+		found, err := r.InFlight(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var at []int64
+		for _, o := range found {
+			at = append(at, o.At)
+		}
+		return at
+	}
+	claim := func(want bool) {
+		t.Helper()
+		if _, claimed, err := r.ClaimReload(ctx, c.ChatID, 0); err != nil || claimed != want {
+			t.Fatalf("ClaimReload = %v, %v; want %v", claimed, err, want)
+		}
+	}
+	if _, err := r.SetReload(ctx, c.ChatID, ReloadOrder{At: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := r.HoldReload(ctx, c.ChatID, 1, 1, "s", &OldPane{Terminal: "t"}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	claim(false)
+	if got := flying(); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("in flight = %v; want the first", got)
+	}
+	if _, err := r.SetReload(ctx, c.ChatID, ReloadOrder{At: 2}); err != nil {
+		t.Fatal(err)
+	}
+	claim(true)
+	if got := flying(); !slices.Equal(got, []int64{1}) {
+		t.Fatalf("in flight = %v; want the first still", got)
+	}
+}
+
+// A then message no row may hold is named and passed over: the restart ends and
+// the others are stored.
+func TestFinishRestartPassesOverAMessageItCannotStore(t *testing.T) {
+	ctx := context.Background()
+	r := openTemp(t)
+	c, err := r.Record(ctx, Event{Kind: Start, Engine: "claude", SessionID: "s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.SetReload(ctx, c.ChatID, ReloadOrder{At: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := r.HoldReload(ctx, c.ChatID, 1, 1, "s", &OldPane{Terminal: "t"}); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	err = r.FinishRestart(ctx, c.ChatID, 1, nil, []Mail{{To: c, Body: ""}, {To: c, Body: "two"}})
+	if err == nil || !strings.Contains(err.Error(), "then message 1 of 2: message is empty") {
+		t.Fatalf("FinishRestart = %v; want the refused message named", err)
+	}
+	msgs, err := r.Claim(ctx, c.ChatID, ByHook)
+	if err != nil || len(msgs) != 1 || msgs[0].Body != "two" {
+		t.Fatalf("stored %d messages, %v; want the other one", len(msgs), err)
+	}
+	if _, ok, err := r.PendingReload(ctx, c.ChatID); err != nil || ok {
+		t.Fatalf("order left = %v, %v; want none", ok, err)
 	}
 }

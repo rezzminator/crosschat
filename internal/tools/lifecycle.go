@@ -721,6 +721,12 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 	if c, err = begun(ctx, reg, c); err != nil {
 		return Result{}, err
 	}
+	var half registry.ReloadOrder // an earlier --new of this chat that failed halfway
+	if a.New {
+		if c, half, err = halfReplaced(ctx, reg, c); err != nil {
+			return Result{}, fmt.Errorf("reload: %w", err)
+		}
+	}
 	eng, _, err := launcherOf(c.Engine)
 	if err != nil {
 		return Result{}, err
@@ -803,9 +809,17 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		if a.Home != "" {
 			home = a.Home
 		}
-		if target, err = reg.Mint(ctx, registry.Chat{Engine: c.Engine, Directory: cmp.Or(a.Directory, c.Directory), Model: cmp.Or(a.Model, c.Model), Effort: cmp.Or(a.Effort, c.Effort), Home: home, Hosting: c.Hosting, Terminal: c.Terminal, Launch: raw, Space: c.Space}); err != nil {
+		if half.New != "" {
+			target, err = reg.Set(ctx, half.New, registry.Patch{Launch: &raw, Model: nonEmpty(a.Model), Effort: nonEmpty(a.Effort), Directory: nonEmpty(a.Directory), Home: nonEmpty(a.Home)})
+		} else {
+			target, err = reg.Mint(ctx, registry.Chat{Engine: c.Engine, Directory: cmp.Or(a.Directory, c.Directory), Model: cmp.Or(a.Model, c.Model), Effort: cmp.Or(a.Effort, c.Effort), Home: home, Hosting: c.Hosting, Terminal: c.Terminal, Launch: raw, Space: c.Space})
+		}
+		if err != nil {
 			return Result{}, err
 		}
+	}
+	if !deferred && a.New {
+		return replaceNow(ctx, reg, c, target, caller, half, a.Hide, a.Then)
 	}
 	if !deferred {
 		// What is done here replaces a restart still waiting.
@@ -817,23 +831,10 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		if ok && waited.New != "" && !waited.Taken {
 			left = dropReplaced(ctx, reg, waited.New)
 		}
-		unmoved := ""
-		var replaceErr error
-		if a.New {
-			unmoved, replaceErr = replaced(ctx, reg, c, target.ChatID, a.Hide)
-		}
-		// The then messages are queued whatever replacing the old chat said.
-		postErr := postChain(ctx, reg, target, caller, "", 0, a.Then)
-		if a.New && replaceErr == nil && postErr != nil {
-			return Result{}, fmt.Errorf("reload: chat %s was reloaded as %s, but %w", c.ChatID, target.ChatID, postErr)
-		}
-		if err := errors.Join(replaceErr, postErr); err != nil {
+		if err := postChain(ctx, reg, target, caller, "", 0, a.Then); err != nil {
 			return Result{}, err
 		}
 		res, err := launchResult(ctx, reg, target, "reloaded", launchData{})
-		if err == nil && unmoved != "" {
-			res.Text += "; " + unmoved
-		}
 		if err == nil {
 			res.Text += left
 		}
@@ -883,8 +884,108 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 			res.Text += " once its turn ends"
 		}
 		res.Text += left
+	} else if a.New { // the restart comes all the same
+		err = fmt.Errorf("reload: chat %s is being reloaded as %s, but %w", c.ChatID, target.ChatID, err)
 	}
 	return res, err
+}
+
+// halfReplaced finds the reload --new that failed after it made the chat to
+// take c's place: the chat it replaces, c itself or, when c is the one made, the
+// chat before it. A made chat that ended or got a prompt of another's went its
+// own way: c is then reloaded as any chat is.
+func halfReplaced(ctx context.Context, reg *registry.Registry, c registry.Chat) (registry.Chat, registry.ReloadOrder, error) {
+	oldID, half, err := reg.HalfReload(ctx, c.ChatID)
+	if err != nil || oldID == "" {
+		return c, registry.ReloadOrder{}, err
+	}
+	made, err := reg.Get(ctx, half.New)
+	if err != nil {
+		return c, registry.ReloadOrder{}, err
+	}
+	if !made.Running() || made.PromptCount > len(half.Then) {
+		return c, registry.ReloadOrder{}, nil
+	}
+	old := c
+	if oldID != c.ChatID {
+		if old, err = reg.Get(ctx, oldID); err != nil {
+			return c, registry.ReloadOrder{}, err
+		}
+	}
+	// One opened in a pane again went its own way too.
+	if old.Hosting == registry.HostingPane && old.Running() {
+		return c, registry.ReloadOrder{}, nil
+	}
+	return old, half, nil
+}
+
+// replaceNow gives the place of c, which no process in a pane holds, to target
+// at once. Until all of it is done the chat's order says how far it came, so
+// that the same reload again finishes with target instead of making another.
+func replaceNow(ctx context.Context, reg *registry.Registry, c, target registry.Chat, caller *registry.Chat, half registry.ReloadOrder, hide bool, then []string) (_ Result, err error) {
+	began, again := time.Now(), half.New != ""
+	defer func() {
+		outcome := "done"
+		if err != nil {
+			outcome = "failed"
+		}
+		jsonlog.Info("reload", "chat replaced without a restart", "chat", c.ChatID, "successor", target.ChatID, "outcome", outcome,
+			"cause", map[bool]string{false: "asked", true: "asked-again"}[again], "thens", len(then), "ms", time.Since(began).Milliseconds())
+	}()
+	half.New, half.At, half.Half, half.Taken = target.ChatID, began.UnixMilli(), true, true
+	waited, err := reg.SetReload(ctx, c.ChatID, half) // replaces a restart still waiting
+	if err != nil {
+		if !again {
+			err = errors.Join(err, dropTarget(context.WithoutCancel(ctx), reg, target.ChatID))
+		}
+		return Result{}, err
+	}
+	left := ""
+	if waited != nil && waited.New != "" && !waited.Taken {
+		left = dropReplaced(ctx, reg, waited.New)
+	}
+	unmoved, replaceErr := replaced(ctx, reg, c, target.ChatID, hide)
+	if unmoved != "" {
+		left = "; " + unmoved + left
+	}
+	// The then messages are queued whatever replacing the old chat said.
+	rest := then
+	if n := len(half.Then); len(then) >= n && slices.Equal(then[:n], half.Then) {
+		rest = then[n:]
+	}
+	half, postErr := queueThen(ctx, reg, c.ChatID, target, caller, half, rest)
+	var res Result
+	if err = errors.Join(replaceErr, postErr); err == nil {
+		res, err = launchResult(ctx, reg, target, "reloaded", launchData{})
+	}
+	if err != nil {
+		return Result{}, fmt.Errorf("reload: chat %s was reloaded as %s, but %w%s", c.ChatID, target.ChatID, err, left)
+	}
+	if _, _, err := reg.ClaimReload(context.WithoutCancel(ctx), c.ChatID, half.At); err != nil {
+		// Done all the same; what stays is passed over once the new chat is prompted.
+		jsonlog.Error("reload", "cannot drop the order of a finished reload", "chat", c.ChatID, "successor", target.ChatID, "error", err.Error())
+	}
+	res.Text += left
+	return res, nil
+}
+
+// queueThen queues rest for target, which takes chatID's place, noting in the
+// same write how far the reload came, and starts its turn when it holds any of
+// the reload's messages, one an earlier run could not start among them.
+func queueThen(ctx context.Context, reg *registry.Registry, chatID string, target registry.Chat, caller *registry.Chat, half registry.ReloadOrder, rest []string) (registry.ReloadOrder, error) {
+	label, err := fromLabel(ctx, reg, caller)
+	if err != nil {
+		return half, err
+	}
+	mails := make([]registry.Mail, len(rest))
+	for i, body := range rest {
+		mails[i] = registry.Mail{To: target, From: caller, FromLabel: label, Body: body}
+	}
+	half, err = reg.QueueForReload(context.WithoutCancel(ctx), chatID, half, mails)
+	if len(half.Then) > 0 {
+		err = errors.Join(err, worker.StartTurns(ctx, reg, target.ChatID))
+	}
+	return half, err
 }
 
 // inputClear refuses a reload that would lose what a person typed: two looks,
@@ -930,7 +1031,8 @@ func keepsName(c registry.Chat) bool { return c.Name != "" && c.NameSource == "u
 // is named as the one left behind. Its engine's own title follows; one that
 // cannot be set is logged, as the reload itself is done. The schedules still to
 // fire for c go to newID too; a move that fails is logged and returned as
-// unmoved, a sentence for the caller, never as the reload's failure.
+// unmoved, a sentence for the caller, never as the reload's failure. Run again
+// after a failure it does what is left.
 func replaced(ctx context.Context, reg *registry.Registry, c registry.Chat, newID string, hide bool) (unmoved string, _ error) {
 	if err := reg.MoveSchedules(ctx, c.ChatID, newID); err != nil {
 		unmoved = fmt.Sprintf("the schedules of chat %s did NOT move to chat %s: %v", c.ChatID, newID, err)
@@ -938,6 +1040,9 @@ func replaced(ctx context.Context, reg *registry.Registry, c registry.Chat, newI
 	}
 	end := registry.Event{Kind: registry.End, Engine: c.Engine, SessionID: c.SessionID, Source: "replaced"}
 	name := c.Name
+	if c.EndReason == "replaced" { // an earlier run marked it already
+		name = strings.TrimSuffix(name, leftSuffix)
+	}
 	named := keepsName(c)
 	if named {
 		end.Name, end.NameSource = name+leftSuffix, "user"

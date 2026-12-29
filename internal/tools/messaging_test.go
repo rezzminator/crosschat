@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -92,6 +93,39 @@ func TestCallFullForm(t *testing.T) {
 		if _, err := run(t, reg, &alpha, "call", bad.args); err == nil || err.Error() != bad.want {
 			t.Errorf("call %s: error %v; want %q", bad.args, err, bad.want)
 		}
+	}
+}
+
+// A chat read as ended and opened before its message is stored is told as
+// running; one that only a waking turn of another call holds is still closed.
+func TestCallToAChatOpenedMeanwhile(t *testing.T) {
+	for _, row := range []struct {
+		name, opened, delivery, state, reason string
+	}{
+		{"opened, and it took the message", "", "delivered", "idle", ""},
+		{"held by a waking turn", ", runner_pid = host_pid, runner_start = host_start", "queued", "ended", "the receiver is not running; it gets the message when it is resumed"},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			reg, chats := fleet(t)
+			alpha, gamma := chats["alpha"], chats["gamma"]
+			db, err := sql.Open("sqlite", reg.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec("UPDATE chat SET host_pid = ?, host_start = ? WHERE chat_id = ?", alpha.HostPID, alpha.HostStart, gamma.ChatID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec("CREATE TRIGGER opened AFTER INSERT ON message BEGIN UPDATE chat SET state = 'idle'" + row.opened + " WHERE chat_id = NEW.to_chat; UPDATE message SET delivered_at = NEW.created_at WHERE message_id = NEW.message_id AND '" + row.delivery + "' = 'delivered'; END"); err != nil {
+				t.Fatal(err)
+			}
+			res, err := run(t, reg, nil, "call", `{"to":"gamma","message":"hi"}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := res.Data.(callData)
+			expect(t, "call", []any{d.Delivery, d.ToState, d.Reason}, []any{row.delivery, row.state, row.reason})
+		})
 	}
 }
 

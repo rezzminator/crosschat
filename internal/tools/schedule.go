@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/address"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/schedule"
 )
@@ -18,9 +19,11 @@ type scheduleRow struct {
 	ID     int64  `json:"schedule_id"`
 	To     string `json:"to"`
 	ToChat string `json:"to_chat"` // the chat's stable id; To can go dead
-	Next   string `json:"next"`
-	Every  string `json:"every,omitempty"`
-	Body   string `json:"body"`
+	// Why To is the chat's id: its address cannot be told.
+	ToError string `json:"to_error,omitempty"`
+	Next    string `json:"next"`
+	Every   string `json:"every,omitempty"`
+	Body    string `json:"body"`
 	// The last time it fired, and why that message is not delivered.
 	LastAt    string `json:"last_at,omitempty"`
 	LastError string `json:"last_error,omitempty"`
@@ -138,15 +141,22 @@ func scheduleList(ctx context.Context, reg *registry.Registry, fired bool) (Resu
 	rows := []scheduleRow{}
 	var lines []string
 	for _, s := range all {
+		if err := ctx.Err(); err != nil { // else every row left reads as one that cannot be told
+			return Result{}, err
+		}
+		addr, unknown := s.ToChat, ""
 		to, err := reg.Get(ctx, s.ToChat)
-		if err != nil {
-			return Result{}, err
+		if err == nil {
+			var formed string
+			if formed, err = address.Of(ctx, reg, to); err == nil {
+				addr = formed
+			}
 		}
-		addr, err := address.Of(ctx, reg, to)
 		if err != nil {
-			return Result{}, err
+			unknown = err.Error()
+			jsonlog.Error("schedule", "cannot form the address of a schedule's chat", "schedule", s.ID, "chat", s.ToChat, "error", unknown)
 		}
-		row := scheduleRow{ID: s.ID, To: addr, ToChat: s.ToChat, Next: "-", Body: s.Body, Wake: s.Wake}
+		row := scheduleRow{ID: s.ID, To: addr, ToError: unknown, ToChat: s.ToChat, Next: "-", Body: s.Body, Wake: s.Wake}
 		if s.NextAt > 0 {
 			row.Next = when(s.NextAt)
 		}
@@ -155,9 +165,9 @@ func scheduleList(ctx context.Context, reg *registry.Registry, fired bool) (Resu
 		}
 		m, fired, err := reg.LastFired(ctx, s.ID)
 		if err != nil {
-			return Result{}, err
-		}
-		if fired {
+			row.LastError = "cannot tell: " + err.Error()
+			jsonlog.Error("schedule", "cannot tell when a schedule last fired", "schedule", s.ID, "chat", s.ToChat, "error", err.Error())
+		} else if fired {
 			row.LastAt = when(m.CreatedAt)
 			if m.DeliveredAt == 0 {
 				row.LastError = m.FailedReason
@@ -165,7 +175,12 @@ func scheduleList(ctx context.Context, reg *registry.Registry, fired bool) (Resu
 		}
 		rows = append(rows, row)
 		line := fmt.Sprintf("%d\t%s\t%s\t%s\t%s", row.ID, row.To, row.Next, dash(row.Every), strings.Join(strings.Fields(row.Body), " "))
-		if row.LastError != "" {
+		if row.ToError != "" {
+			line += "\taddress unknown: " + row.ToError
+		}
+		if row.LastAt == "" && row.LastError != "" {
+			line += "\tlast fired: " + row.LastError
+		} else if row.LastError != "" {
 			line += "\tlast fired " + row.LastAt + ", not delivered: " + row.LastError
 		}
 		lines = append(lines, line)

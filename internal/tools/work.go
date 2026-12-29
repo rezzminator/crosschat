@@ -20,6 +20,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
 	"github.com/rezzminator/crosschat/internal/waker"
+	"github.com/rezzminator/crosschat/internal/worker"
 )
 
 // Limits of the workers: one headless turn, the finisher's wait for the
@@ -110,8 +111,8 @@ func turn(ctx context.Context, reg *registry.Registry, c registry.Chat, msgs []r
 	}
 	release := func(why error) error {
 		var errs error
-		for _, id := range ids {
-			errs = errors.Join(errs, reg.Release(context.WithoutCancel(ctx), id, why.Error()))
+		for _, m := range msgs {
+			errs = errors.Join(errs, reg.Release(context.WithoutCancel(ctx), m.ID, m.ClaimedAt, why.Error()))
 		}
 		_, rerr := reg.Record(context.WithoutCancel(ctx), registry.Event{Kind: registry.Refresh, Engine: c.Engine, SessionID: c.SessionID, Error: why.Error()})
 		return errors.Join(why, errs, rerr)
@@ -264,8 +265,11 @@ func WorkFinish(ctx context.Context, reg *registry.Registry, chatID string, now 
 // with the chat minted for it, so that nothing restarts the chat for it later.
 func liveReload(ctx context.Context, reg *registry.Registry, chatID string) (registry.ReloadOrder, bool, error) {
 	o, ok, err := reg.PendingReload(ctx, chatID)
-	if err != nil || !ok || o.Live(time.Now()) {
-		return o, ok, err
+	if err != nil || !ok || o.Half { // a half done --new waits for nothing and is no worker's
+		return registry.ReloadOrder{}, false, err
+	}
+	if o.Live(time.Now()) {
+		return o, true, nil
 	}
 	stale, claimed, err := reg.ClaimReload(ctx, chatID, o.At)
 	if err != nil {
@@ -310,23 +314,81 @@ func AdoptReload(ctx context.Context, reg *registry.Registry, chatID string, o r
 	return nil
 }
 
+// restart is a pane restart made ready: all that can fail before the old
+// process is touched.
+type restart struct {
+	c, target registry.Chat // the chat, and the one the new process runs as
+	b         terminal.Backend
+	ref       terminal.Ref
+	cmd       terminal.Command
+	prompted  bool // cmd gives the first then text as its prompt
+}
+
+func planRestart(ctx context.Context, reg *registry.Registry, chatID string, order registry.ReloadOrder) (restart, error) {
+	c, err := reg.Get(ctx, chatID)
+	if err != nil {
+		return restart{}, err
+	}
+	if !c.Running() {
+		return restart{}, fmt.Errorf("reload chat %s: %w", chatID, ErrNotRunning)
+	}
+	p := restart{c: c, target: c}
+	if p.b, p.ref, err = paneOf(c); err != nil {
+		return p, err
+	}
+	if order.New == "" { // in memory alone until the pane restarted
+		p.target.Launch = cmp.Or(order.Launch, c.Launch)
+		p.target.Model, p.target.Effort = cmp.Or(order.Model, c.Model), cmp.Or(order.Effort, c.Effort)
+		p.target.Directory, p.target.Home = cmp.Or(order.Directory, c.Directory), cmp.Or(order.Home, c.Home)
+	} else {
+		if p.target, err = reg.Get(ctx, order.New); err != nil {
+			return p, err
+		}
+		if keepsName(c) {
+			p.target.Name = c.Name
+		}
+	}
+	_, launcher, err := launcherOf(p.target.Engine)
+	if err != nil {
+		return p, err
+	}
+	spec, err := launch.Decode(p.target.Launch)
+	if err != nil {
+		return p, err
+	}
+	// The then text is the restarted process's first prompt, so its turn starts
+	// at once, waiting for no adapter to load. An engine that cannot resume with a prompt gets it as mail.
+	prompt := ""
+	if len(order.Then) > 0 {
+		prompt = order.Then[0]
+	}
+	tc, err := launcher.Interactive(p.target, spec, prompt)
+	var noRoute *engine.ErrNoRoute
+	if errors.As(err, &noRoute) && prompt != "" {
+		prompt = ""
+		tc, err = launcher.Interactive(p.target, spec, "")
+	}
+	if err != nil {
+		return p, err
+	}
+	p.cmd, p.prompted = prepare(tc, p.target, spec), prompt != ""
+	return p, nil
+}
+
 // WorkReload is `work reload`: it waits for the pane chat's turn to end (not
-// when forced), asking the engine at each look, then claims the chat's pending
-// order and restarts the pane resuming its session or, for a new chat, as the
-// one minted for it (the old one ends replaced, hidden with hide). The row
-// takes the order's launch and home only once the pane restarted. The first
-// then text is the restarted process's first prompt, the others follow it turn
-// by turn. A worker whose order another one took does nothing.
+// when forced), asking the engine at each look and once more when the restart
+// is ready, then takes the chat's pending order and restarts the pane resuming
+// its session or, for a new chat, as the one minted for it (the old one ends
+// replaced, hidden with hide). The row takes the order's launch and home only
+// once the pane restarted. The first then text is the restarted process's first
+// prompt, the others follow it turn by turn. A worker whose order another one
+// took does nothing.
 func WorkReload(ctx context.Context, reg *registry.Registry, chatID string) (err error) {
 	began := time.Now()
 	var order registry.ReloadOrder
 	claimed, restarted, cause := false, false, "error"
+	owed := false // the record is not made good: the restart stays for the next look
 	defer func() {
-		if claimed { // the order is spent, restarted or not; a newer one stays
-			if _, _, derr := reg.ClaimReload(context.WithoutCancel(ctx), chatID, order.At); derr != nil {
-				err = errors.Join(err, derr)
-			}
-		}
 		outcome := "done"
 		switch {
 		case err != nil:
@@ -336,6 +398,11 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string) (err
 			}
 		case !restarted:
 			outcome = "skipped"
+		}
+		if claimed && !restarted && !owed { // the order is spent; a newer one stays
+			_, _, derr := reg.ClaimReload(context.WithoutCancel(ctx), chatID, order.At)
+			_, eerr := reg.EndRestart(context.WithoutCancel(ctx), chatID, order.At)
+			err = errors.Join(err, derr, eerr)
 		}
 		jsonlog.Info("reload", "reload worker", "chat", chatID, "successor", order.New, "outcome", outcome, "cause", cause,
 			"ms", time.Since(began).Milliseconds())
@@ -347,27 +414,7 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string) (err
 	if err != nil {
 		return fmt.Errorf("work reload: %w", err)
 	}
-	_, err = waitIdle(ctx, reg, chatID, workerPoll, reloadLimit, func(c registry.Chat) bool {
-		order, pending, lookErr = reg.PendingReload(ctx, chatID)
-		if lookErr != nil || !pending || order.Taken {
-			ready = true
-			return true
-		}
-		if order.WorkerPID != pid && (order.WorkerPID == 0 || !proc.Alive(order.WorkerPID, order.WorkerStart)) {
-			if _, _, lookErr = reg.HoldReload(ctx, chatID, order.At, pid, start, false); lookErr != nil {
-				ready = true
-				return true
-			}
-		}
-		// Another worker's restart is in flight: the pane's old process is gone, the new one not recorded.
-		if c.Hosting == registry.HostingPane && c.Running() && c.Terminal == "" && c.HostPID == 0 {
-			ready = false
-			return false
-		}
-		if order.Force || !c.Running() {
-			ready = true
-			return true
-		}
+	idle := func(c registry.Chat) bool {
 		eng, _, err := launcherOf(c.Engine)
 		if err == nil {
 			c, err = waker.Refresh(ctx, reg, eng, c)
@@ -376,17 +423,52 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string) (err
 			refused = err.Error()
 			jsonlog.Error("reload", "cannot tell whether the chat's turn ended", "chat", chatID, "error", refused)
 		}
-		ready = c.State == registry.StateIdle
-		return ready
-	})
-	if err = errors.Join(err, lookErr); err != nil {
-		return err
+		return c.State == registry.StateIdle
 	}
-	if !pending || order.Taken {
-		cause = "superseded"
-		return nil
-	}
-	if !ready {
+	var plan restart
+	var planErr error
+	for {
+		_, err = waitIdle(ctx, reg, chatID, workerPoll, time.Until(began.Add(reloadLimit)), func(c registry.Chat) bool {
+			ready = true
+			order, pending, lookErr = reg.PendingReload(ctx, chatID)
+			if lookErr != nil || !pending || order.Taken {
+				return true
+			}
+			if order.WorkerPID != pid && (order.WorkerPID == 0 || !proc.Alive(order.WorkerPID, order.WorkerStart)) {
+				if _, _, lookErr = reg.HoldReload(ctx, chatID, order.At, pid, start, nil); lookErr != nil {
+					return true
+				}
+			}
+			// Another worker's restart is in flight: the pane's old process is gone, the new one not
+			// recorded. One whose worker died is made good here.
+			if order.Behind != nil || c.Hosting == registry.HostingPane && c.Running() && c.Terminal == "" && c.HostPID == 0 {
+				healRestarts(ctx, reg)
+				ready = false
+				return false
+			}
+			ready = order.Force || !c.Running() || idle(c)
+			return ready
+		})
+		if err = errors.Join(err, lookErr); err != nil {
+			return err
+		}
+		if !pending || order.Taken {
+			cause = "superseded"
+			return nil
+		}
+		if ready {
+			if plan, planErr = planRestart(ctx, reg, chatID, order); planErr != nil || order.Force {
+				break
+			}
+			// A turn may have started since the look: the last one is right before the restart.
+			var now registry.Chat
+			if now, planErr = reg.Get(ctx, chatID); planErr != nil || idle(now) {
+				break
+			}
+			if time.Since(began) < reloadLimit {
+				continue
+			}
+		}
 		// A busy chat is never restarted; an order asked since is its own worker's.
 		if time.Since(time.UnixMilli(order.At)) < reloadLimit {
 			cause = "superseded"
@@ -398,70 +480,26 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string) (err
 		}
 		return fmt.Errorf("reload chat %s: still busy after %s, not restarted", chatID, reloadLimit)
 	}
-	if order, claimed, err = reg.HoldReload(ctx, chatID, order.At, pid, start, true); err != nil {
+	old := registry.OldPane{Terminal: string(plan.ref), PID: plan.c.HostPID, Start: plan.c.HostStart, Prompted: plan.prompted}
+	if order, claimed, err = reg.HoldReload(ctx, chatID, order.At, pid, start, &old); err != nil {
 		return err
 	}
 	if !claimed {
 		cause = "superseded"
 		return nil
 	}
-	c, err := reg.Get(ctx, chatID)
-	if err != nil {
-		return err
-	}
-	if !c.Running() {
-		cause = "not-running"
-		return fmt.Errorf("reload chat %s: %w", chatID, ErrNotRunning)
-	}
-	newID, hide, then := order.New, order.Hide, order.Then
-	b, ref, err := paneOf(c)
-	if err != nil {
-		return err
-	}
-	target := c
-	if newID == "" { // in memory alone until the pane restarted
-		target.Launch = cmp.Or(order.Launch, c.Launch)
-		target.Model, target.Effort = cmp.Or(order.Model, c.Model), cmp.Or(order.Effort, c.Effort)
-		target.Directory, target.Home = cmp.Or(order.Directory, c.Directory), cmp.Or(order.Home, c.Home)
-	} else {
-		if target, err = reg.Get(ctx, newID); err != nil {
-			return err
+	if planErr != nil {
+		if errors.Is(planErr, ErrNotRunning) {
+			cause = "not-running"
 		}
-		if keepsName(c) {
-			target.Name = c.Name
-		}
-	}
-	_, launcher, err := launcherOf(target.Engine)
-	if err != nil {
-		return err
-	}
-	spec, err := launch.Decode(target.Launch)
-	if err != nil {
-		return err
-	}
-	// The then text is the restarted process's first prompt, so its turn starts
-	// at once, waiting for no adapter to load. An engine that cannot resume with a prompt gets it as mail.
-	prompt := ""
-	if len(then) > 0 {
-		prompt = then[0]
-	}
-	tc, err := launcher.Interactive(target, spec, prompt)
-	var noRoute *engine.ErrNoRoute
-	if errors.As(err, &noRoute) && prompt != "" {
-		prompt = ""
-		tc, err = launcher.Interactive(target, spec, "")
-	}
-	if err != nil {
-		return err
+		return planErr
 	}
 	// Respawn replaces the running process in place: stopping it first
 	// would close the pane.
-	// With newID the chat ends before its process does: what runs beside that process then reads a replaced
+	// With a new chat the old one ends before its process does: what runs beside that process then reads a replaced
 	// chat, never one whose terminal merely went.
-	old := registry.Event{Engine: c.Engine, SessionID: c.SessionID}
-	if newID != "" {
-		end := old
-		end.Kind, end.Source = registry.End, "replaced"
+	if order.New != "" {
+		end := registry.Event{Kind: registry.End, Engine: plan.c.Engine, SessionID: plan.c.SessionID, Source: "replaced"}
 		if _, err := reg.Record(ctx, end); err != nil {
 			return err
 		}
@@ -469,53 +507,153 @@ func WorkReload(ctx context.Context, reg *registry.Registry, chatID string) (err
 	// The old process dies before the new one reports, and the old pane goes before its successor is recorded:
 	// neither is recorded meanwhile, or a reader would find one gone and end the chat.
 	none := ""
-	_, err = reg.Set(ctx, target.ChatID, registry.Patch{Terminal: &none, Host: &proc.Process{}})
+	ref := plan.ref
+	_, err = reg.Set(ctx, plan.target.ChatID, registry.Patch{Terminal: &none, Host: &proc.Process{}})
 	if err == nil {
-		ref, err = b.Respawn(ctx, ref, prepare(tc, target, spec))
+		ref, err = plan.b.Respawn(ctx, ref, plan.cmd)
 	}
 	if err != nil {
-		_, restored := reg.Set(context.WithoutCancel(ctx), target.ChatID, registry.Patch{Terminal: &target.Terminal,
-			Host: &proc.Process{PID: target.HostPID, Start: target.HostStart}})
-		err = errors.Join(err, restored)
-		if newID != "" { // nothing was replaced: the chat runs on
-			old.Kind = registry.Start
-			// the caller's cancel may be what failed the respawn: the rollback still runs
-			_, revived := reg.Record(context.WithoutCancel(ctx), old)
-			err = errors.Join(err, revived)
+		// the caller's cancel may be what failed the respawn: the rollback still runs
+		undo := undoRestart(context.WithoutCancel(ctx), reg, chatID, order)
+		owed = undo != nil
+		return errors.Join(err, undo)
+	}
+	restarted, cause = true, "restarted"
+	moved, err := finishRestart(ctx, reg, plan.c, plan.target, order, ref)
+	if !moved {
+		cause = "row-not-moved"
+	}
+	return err
+}
+
+// undoRestart puts back what a restart that replaced nothing took off the
+// record: the chat runs on in its pane. The chat minted for it stays to be dropped.
+func undoRestart(ctx context.Context, reg *registry.Registry, chatID string, order registry.ReloadOrder) error {
+	c, err := reg.Get(ctx, chatID)
+	if err != nil {
+		return err
+	}
+	if order.New == "" {
+		if c.Terminal == "" && c.HostPID == 0 {
+			_, err = reg.Set(ctx, chatID, registry.Patch{Terminal: &order.Old.Terminal, Host: &proc.Process{PID: order.Old.PID, Start: order.Old.Start}})
 		}
 		return err
 	}
-	// The process restarted: the caller's cancel stops nothing from here on, what fails is reported, and the then
-	// messages are still queued.
+	if !c.Running() && c.EndReason == "replaced" {
+		_, err = reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: c.Engine, SessionID: c.SessionID})
+	}
+	return err
+}
+
+// finishRestart records that the pane ref runs target in c's stead, then ends
+// the restart and queues the then messages in one write; moved is false when
+// the record could not be written. A pane the row could not take leaves the
+// restart in flight, for the next look to finish. The process restarted: the
+// caller's cancel stops nothing here, and what fails is reported.
+func finishRestart(ctx context.Context, reg *registry.Registry, c, target registry.Chat, order registry.ReloadOrder, ref terminal.Ref) (moved bool, _ error) {
 	ctx = context.WithoutCancel(ctx)
 	t := string(ref)
-	moved := registry.Patch{Terminal: &t, HostGone: c.HostPID}
-	if newID == "" {
-		moved.Launch, moved.Model, moved.Effort = nonEmpty(order.Launch), nonEmpty(order.Model), nonEmpty(order.Effort)
-		moved.Directory, moved.Home = nonEmpty(order.Directory), nonEmpty(order.Home)
+	row := registry.Patch{Terminal: &t, HostGone: order.Old.PID}
+	if order.New == "" {
+		row.Launch, row.Model, row.Effort = nonEmpty(order.Launch), nonEmpty(order.Model), nonEmpty(order.Effort)
+		row.Directory, row.Home = nonEmpty(order.Directory), nonEmpty(order.Home)
 	}
-	restarted, cause = true, "restarted"
-	_, setErr := reg.Set(ctx, target.ChatID, moved)
-	if newID != "" { // the old process is gone whatever the record of the new pane said
-		_, err := replaced(ctx, reg, c, newID, hide) // unmoved schedules are logged there
+	_, rowErr := reg.Set(ctx, target.ChatID, row)
+	setErr := rowErr
+	if order.New != "" { // the old process is gone whatever the record of the new pane said
+		_, err := replaced(ctx, reg, c, order.New, order.Hide) // unmoved schedules are logged there
 		setErr = errors.Join(setErr, err)
 	}
-	if setErr != nil {
-		cause = "row-not-moved"
+	if rowErr != nil {
+		return false, setErr
 	}
-	var after int64
-	if prompt != "" && len(then) > 1 { // the next one follows the turn of a prompt already given
-		if after, err = reg.Post(ctx, registry.Mail{To: target, Body: prompt, FromLabel: "reload"}); err != nil {
-			return errors.Join(setErr, err)
+	moved = setErr == nil
+	then := order.Then
+	var prompt *registry.Mail
+	if order.Old.Prompted {
+		if len(then) > 1 { // the next one follows the turn of a prompt already given
+			prompt = &registry.Mail{To: target, Body: then[0], FromLabel: "reload"}
 		}
-		if err := reg.Delivered(ctx, after); err != nil {
-			return errors.Join(setErr, err)
-		}
-	}
-	if prompt != "" {
 		then = then[1:]
 	}
-	return errors.Join(setErr, postChain(ctx, reg, target, nil, "reload", after, then))
+	mails := make([]registry.Mail, len(then))
+	for i, body := range then {
+		mails[i] = registry.Mail{To: target, Body: body, FromLabel: "reload"}
+	}
+	err := reg.FinishRestart(ctx, c.ChatID, order.At, prompt, mails)
+	if len(mails) > 0 {
+		err = errors.Join(err, worker.StartTurns(ctx, reg, target.ChatID))
+	}
+	return moved, errors.Join(setErr, err)
+}
+
+// healRestarts makes good the restarts whose worker died in the middle, which
+// left a chat with no terminal on its record: one that had not replaced the
+// pane's old process is undone, any other finished. What fails is logged and
+// tried again by the next one to look. It reports whether it changed a chat.
+func healRestarts(ctx context.Context, reg *registry.Registry) (healed bool) {
+	flying, err := reg.InFlight(ctx)
+	if err != nil {
+		jsonlog.Error("reload", "cannot read every restart in flight", "error", err.Error())
+	}
+	for chatID, order := range flying {
+		if proc.Alive(order.WorkerPID, order.WorkerStart) {
+			continue
+		}
+		began := time.Now()
+		took, cause, err := healRestart(context.WithoutCancel(ctx), reg, chatID, order)
+		outcome, why := "done", ""
+		switch {
+		case err != nil:
+			outcome, why = "failed", err.Error()
+		case !took:
+			outcome = "skipped"
+		}
+		healed = healed || took
+		jsonlog.Info("reload", "restart of a worker that is gone", "chat", chatID, "successor", order.New, "worker", order.WorkerPID,
+			"outcome", outcome, "cause", cause, "error", why, "ms", time.Since(began).Milliseconds())
+	}
+	return healed
+}
+
+func healRestart(ctx context.Context, reg *registry.Registry, chatID string, order registry.ReloadOrder) (took bool, cause string, err error) {
+	me := proc.Process{PID: os.Getpid()}
+	if me.Start, err = proc.Start(me.PID); err != nil {
+		return false, "error", err
+	}
+	if took, err = reg.PassRestart(ctx, chatID, order, me); err != nil || !took {
+		return took, "superseded", err
+	}
+	gone := proc.Process{PID: order.WorkerPID, Start: order.WorkerStart}
+	order.WorkerPID, order.WorkerStart = me.PID, me.Start
+	defer func() {
+		if err != nil { // the next one to look tries again; a restart already ended has nothing to pass
+			_, perr := reg.PassRestart(ctx, chatID, order, gone)
+			err = errors.Join(err, perr)
+		}
+	}()
+	c, err := reg.Get(ctx, chatID)
+	if err != nil {
+		return true, "error", err
+	}
+	target := c
+	if order.New != "" {
+		if target, err = reg.Get(ctx, order.New); err != nil {
+			return true, "error", err
+		}
+	}
+	if proc.Alive(order.Old.PID, order.Old.Start) {
+		if err = undoRestart(ctx, reg, chatID, order); err == nil && order.New != "" {
+			err = dropTarget(ctx, reg, order.New)
+		}
+		if err == nil {
+			_, err = reg.EndRestart(ctx, chatID, order.At)
+		}
+		return true, "undone", err
+	}
+	// The new process may have told its own terminal already.
+	_, err = finishRestart(ctx, reg, c, target, order, terminal.Ref(cmp.Or(target.Terminal, order.Old.Terminal)))
+	return true, "finished", err
 }
 
 // dropTarget ends and hides the chat minted for a reload that will not happen.

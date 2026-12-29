@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 )
 
 // Message is one row of the mailbox.
@@ -109,11 +111,8 @@ type execer interface {
 
 func post(ctx context.Context, db execer, m Mail, ms int64) (int64, error) {
 	to := m.To
-	if len(m.Body) > MaxBody {
-		return 0, fmt.Errorf("message is %d bytes; the limit is %d", len(m.Body), MaxBody)
-	}
-	if m.Body == "" {
-		return 0, errors.New("message is empty")
+	if err := checkBody(m.Body); err != nil {
+		return 0, err
 	}
 	fromChat := ""
 	if m.From != nil {
@@ -128,6 +127,37 @@ func post(ctx context.Context, db execer, m Mail, ms int64) (int64, error) {
 		return 0, fmt.Errorf("send to chat %s: %w", to.ChatID, err)
 	}
 	return id, nil
+}
+
+// checkBody refuses a body no message row may hold.
+func checkBody(body string) error {
+	if len(body) > MaxBody {
+		return fmt.Errorf("message is %d bytes; the limit is %d", len(body), MaxBody)
+	}
+	if body == "" {
+		return errors.New("message is empty")
+	}
+	return nil
+}
+
+// queueChain stores mails in tx, each held until the turn of the one before it
+// ended, the first following after, 0 none; last is the id of the last stored,
+// after when none was. A body no row may hold is named in refused and passed over.
+func queueChain(ctx context.Context, tx *sql.Tx, after int64, mails []Mail) (last int64, refused, err error) {
+	last = after
+	for i, m := range mails {
+		if bad := checkBody(m.Body); bad != nil {
+			refused = errors.Join(refused, fmt.Errorf("then message %d of %d: %w", i+1, len(mails), bad))
+			continue
+		}
+		m.AfterID = last
+		id, err := post(ctx, tx, m, clock().UnixMilli())
+		if err != nil {
+			return after, refused, fmt.Errorf("then message %d of %d: %w", i+1, len(mails), err)
+		}
+		last = id
+	}
+	return last, refused, nil
 }
 
 // Claim marks what one delivery by by takes of chatID's pending mail and
@@ -214,8 +244,15 @@ func (r *Registry) Delivered(ctx context.Context, ids ...int64) error {
 	return r.DeliveredAt(ctx, clock(), ids...)
 }
 
+// markPause is how long DeliveredAt waits before it tries a refused mark again.
+const markPause = 250 * time.Millisecond
+
+// markLimit is how long DeliveredAt keeps trying a refused mark.
+const markLimit = 30 * time.Second
+
 // DeliveredAt marks claimed messages delivered at a moment already past, all
-// of them or none: one statement.
+// of them or none: one statement. They are in their chat, and unmarked they
+// would go in again: a refused mark is tried again for markLimit.
 func (r *Registry) DeliveredAt(ctx context.Context, at time.Time, ids ...int64) error {
 	if len(ids) == 0 {
 		return nil
@@ -225,26 +262,62 @@ func (r *Registry) DeliveredAt(ctx context.Context, at time.Time, ids ...int64) 
 		args = append(args, id)
 	}
 	query := "UPDATE message SET delivered_at = ?, failed_reason = '' WHERE message_id IN (?" + strings.Repeat(", ?", len(ids)-1) + ")"
-	if _, err := r.db.ExecContext(ctx, query, args...); err != nil {
+	start, tries, outcome := time.Now(), 1, "done"
+	_, err := r.db.ExecContext(ctx, query, args...)
+	for ; err != nil && ctx.Err() == nil && time.Since(start) < markLimit; tries++ {
+		select {
+		case <-ctx.Done():
+		case <-time.After(markPause):
+		}
+		_, err = r.db.ExecContext(ctx, query, args...)
+	}
+	if err != nil {
+		outcome = "failed"
+	}
+	if tries > 1 {
+		jsonlog.Info("registry", "delivery mark tried again", "messages", ids, "tries", tries, "ms", time.Since(start).Milliseconds(), "outcome", outcome)
+	}
+	if err != nil {
 		return fmt.Errorf("mark messages %v delivered: %w", ids, err)
 	}
 	return nil
 }
 
-// Undeliver takes back the delivery marks of ids: what was marked never
-// reached its chat.
-func (r *Registry) Undeliver(ctx context.Context, reason string, ids ...int64) error {
-	for _, id := range ids {
-		if _, err := r.db.ExecContext(ctx, "UPDATE message SET delivered_at = 0, claimed_at = 0, claimed_by = '', failed_reason = ? WHERE message_id = ?", reason, id); err != nil {
-			return fmt.Errorf("take back the delivery of message %d: %w", id, err)
+// stillClaimed holds while a claim is its claimer's own: one that expired and
+// was taken again has another claimed_at.
+const stillClaimed = "message_id = ? AND delivered_at = 0 AND claimed_at = ?"
+
+// ErrClaimLost is a claim that expired and was taken again, or whose message
+// was delivered meanwhile.
+var ErrClaimLost = errors.New("its claim is another's by now")
+
+// HandOver marks claimed messages delivered and runs put, which hands them to
+// their chat: all of it or none. The marks stand only once put is through, so
+// a process killed in it leaves the claims to expire. put must not use the
+// registry, whose one connection is taken.
+func (r *Registry) HandOver(ctx context.Context, msgs []Message, put func() error) error {
+	return r.write(ctx, func(tx *sql.Tx) error {
+		for _, m := range msgs {
+			res, err := tx.ExecContext(ctx, "UPDATE message SET delivered_at = ?, failed_reason = '' WHERE "+stillClaimed, clock().UnixMilli(), m.ID, m.ClaimedAt)
+			if err != nil {
+				return fmt.Errorf("mark message %d delivered: %w", m.ID, err)
+			}
+			n, err := res.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("mark message %d delivered: %w", m.ID, err)
+			}
+			if n == 0 {
+				return fmt.Errorf("message %d: %w", m.ID, ErrClaimLost)
+			}
 		}
-	}
-	return nil
+		return put()
+	})
 }
 
 // Release clears a message's claim and stores why its delivery failed.
-func (r *Registry) Release(ctx context.Context, id int64, reason string) error {
-	if _, err := r.db.ExecContext(ctx, "UPDATE message SET claimed_at = 0, claimed_by = '', failed_reason = ? WHERE message_id = ? AND delivered_at = 0", reason, id); err != nil {
+// claimedAt is the claim's own time, as for Defer.
+func (r *Registry) Release(ctx context.Context, id, claimedAt int64, reason string) error {
+	if _, err := r.db.ExecContext(ctx, "UPDATE message SET claimed_at = 0, claimed_by = '', failed_reason = ? WHERE "+stillClaimed, reason, id, claimedAt); err != nil {
 		return fmt.Errorf("release message %d: %w", id, err)
 	}
 	return nil
@@ -254,7 +327,7 @@ func (r *Registry) Release(ctx context.Context, id int64, reason string) error {
 // cannot take it yet, reason says why. claimedAt is the claim's own time: one
 // that expired and was taken again is left to its new claimer.
 func (r *Registry) Defer(ctx context.Context, id, claimedAt int64, reason string) error {
-	if _, err := r.db.ExecContext(ctx, "UPDATE message SET claimed_at = 0, claimed_by = '', attempts = max(attempts - 1, 0), failed_reason = ? WHERE message_id = ? AND delivered_at = 0 AND claimed_at = ?", reason, id, claimedAt); err != nil {
+	if _, err := r.db.ExecContext(ctx, "UPDATE message SET claimed_at = 0, claimed_by = '', attempts = max(attempts - 1, 0), failed_reason = ? WHERE "+stillClaimed, reason, id, claimedAt); err != nil {
 		return fmt.Errorf("put message %d back: %w", id, err)
 	}
 	return nil

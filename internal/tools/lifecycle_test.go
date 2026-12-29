@@ -37,6 +37,7 @@ type fakeTerminal struct {
 	looked  func()              // runs when Alive is asked
 	seen    func()              // runs when the screen is captured
 	spawned func(chatID string) // runs in the new pane's stead
+	running sync.WaitGroup      // what spawned still does; the test's end waits for it
 	blank   int                 // so many captures show no input before screen does
 	noLook  error               // Capture fails with it
 	refused int                 // so many prompts fail
@@ -75,7 +76,11 @@ func (f *fakeTerminal) Spawn(_ context.Context, cmd terminal.Command, title, spa
 	f.mu.Unlock()
 	f.log("spawn %s title=%s space=%s dir=%s env=[%s] %s", ref, title, space, cmd.Dir, envLine(cmd.Env), strings.Join(cmd.Argv, " "))
 	if f.spawned != nil {
-		go f.spawned(cmd.Env["CROSSCHAT_CHAT"])
+		f.running.Add(1)
+		go func() {
+			defer f.running.Done()
+			f.spawned(cmd.Env["CROSSCHAT_CHAT"])
+		}()
 	}
 	return ref, nil
 }
@@ -173,6 +178,9 @@ func withFakes(t *testing.T, f *fakeTerminal) *[]string {
 		return nil
 	}
 	t.Cleanup(func() {
+		if f != nil {
+			f.running.Wait() // before the registry it writes closes
+		}
 		registry.TerminalFor, terminalPick, terminalHere, startWorker = oldFor, oldPick, oldHere, oldStart
 	})
 	return &workers

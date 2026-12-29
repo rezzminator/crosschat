@@ -187,34 +187,143 @@ func TestReloadSwitchAndBranchLeaveSchedulesAlone(t *testing.T) {
 	expect(t, "schedules", read(), before)
 }
 
-// A reload --new that cannot mark the chat left behind still queues the then
-// messages for the one that took its place.
-func TestReloadNewQueuesTheThensWhenTheOldChatCannotBeMarked(t *testing.T) {
+// A reload --new that fails once the successor is made names it, and the same
+// reload again finishes with that one, queueing no then message twice.
+func TestReloadNewThatFailedHalfwayIsFinishedByTheNextOne(t *testing.T) {
+	for _, tc := range []struct{ name, trigger, says, queued string }{
+		{"the old chat cannot be marked", "BEFORE UPDATE ON chat WHEN NEW.name LIKE '%(before --new)'", "no mark", "carry on 0,two 1"},
+		{"the successor cannot be named", "BEFORE UPDATE ON chat WHEN NEW.name = 'r' AND OLD.name = ''", "no mark", "carry on 0,two 1"},
+		{"a then message cannot be queued", "BEFORE INSERT ON message WHEN NEW.body = 'two'", "then message 2 of 2", ""},
+		{"the order cannot note the then messages", "BEFORE UPDATE ON reload WHEN NEW.body LIKE '%\"then\":%'", "no mark", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "crosschat.db")
+			reg, err := registry.Open(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { reg.Close() })
+			withFakes(t, nil)
+			if _, err := run(t, reg, nil, "new", `{"name":"r","directory":"/work/r","bin":"/opt/claude","terminal":"none"}`); err != nil {
+				t.Fatal(err)
+			}
+			old := byName(t, reg, "r")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.ExecContext(ctx, "CREATE TRIGGER stuck "+tc.trigger+" BEGIN SELECT RAISE(ABORT, 'no mark'); END"); err != nil {
+				t.Fatal(err)
+			}
+			read := func(query string) (out string) {
+				t.Helper()
+				if err := db.QueryRowContext(ctx, query).Scan(&out); err != nil {
+					t.Fatal(err)
+				}
+				return out
+			}
+			queued := func() string {
+				return read("SELECT coalesce(group_concat(body || ' ' || after_id), '') FROM (SELECT body, after_id FROM message ORDER BY message_id)")
+			}
+			chat := `{"chat":"r","new":true,"then":["carry on","two"]}`
+			_, err = run(t, reg, nil, "reload", chat)
+			fresh := read("SELECT chat_id FROM chat WHERE chat_id != '" + old.ChatID + "'")
+			expect(t, "the failed reload", []any{strings.Contains(errText(err), tc.says), strings.Contains(errText(err), fresh)}, []any{true, true})
+			expect(t, "queued by the failed reload", queued(), tc.queued)
+			if _, err := db.ExecContext(ctx, "DROP TRIGGER stuck"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.name == "the successor cannot be named" { // no chat is called r now
+				chat = strings.Replace(chat, `"r"`, `"`+fresh+`"`, 1)
+			}
+			res, err := run(t, reg, nil, "reload", chat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expect(t, "the chat that runs", res.Data.(launchData).ChatID, fresh)
+			expect(t, "chats", read("SELECT count(*) FROM chat"), "2")
+			expect(t, "queued", queued(), "carry on 0,two 1")
+			got, err := reg.Get(ctx, old.ChatID)
+			expect(t, "the old chat", []any{got.Name, got.EndReason, err}, []any{"r (before --new)", "replaced", nil})
+			expect(t, "the successor's name", byName(t, reg, "r").ChatID, fresh)
+			// Finished is finished: the next one makes a chat of its own.
+			if res, err = run(t, reg, nil, "reload", `{"chat":"r","new":true}`); err != nil {
+				t.Fatal(err)
+			}
+			expect(t, "a later reload made a new chat", []any{res.Data.(launchData).ChatID != fresh, read("SELECT count(*) FROM chat")}, []any{true, "3"})
+		})
+	}
+}
+
+// An old chat opened in a pane again went its own way: the successor of its
+// unfinished reload --new is not taken up again.
+func TestAHalfReloadIsLeftOnceTheOldChatRunsInAPane(t *testing.T) {
+	reg, chats := fleet(t)
 	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "crosschat.db")
-	reg, err := registry.Open(ctx, path)
+	made, err := reg.Mint(ctx, registry.Chat{Engine: "claude", Directory: "/work", Hosting: registry.HostingHeadless})
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { reg.Close() })
-	withFakes(t, nil)
-	if _, err := run(t, reg, nil, "new", `{"name":"r","directory":"/work/r","bin":"/opt/claude","terminal":"none"}`); err != nil {
+	old := chats["alpha"]
+	if _, err := reg.SetReload(ctx, old.ChatID, registry.ReloadOrder{New: made.ChatID, Half: true, Taken: true, At: time.Now().UnixMilli()}); err != nil {
 		t.Fatal(err)
 	}
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		hosting string
+		taken   string
+	}{{registry.HostingHeadless, made.ChatID}, {registry.HostingPane, ""}} {
+		old.Hosting = tc.hosting
+		_, half, err := halfReplaced(ctx, reg, old)
+		expect(t, fmt.Sprintf("successor taken up, old chat %v", tc.hosting), []any{half.New, err}, []any{tc.taken, nil})
 	}
-	defer db.Close()
-	if _, err := db.ExecContext(ctx, "CREATE TRIGGER stuck BEFORE UPDATE ON chat WHEN NEW.name LIKE '%(before --new)' BEGIN SELECT RAISE(ABORT, 'no mark'); END"); err != nil {
-		t.Fatal(err)
+}
+
+// A receiver whose address cannot be formed hides no schedule.
+func TestScheduleLsShowsEveryRow(t *testing.T) {
+	for _, tc := range []struct{ name, broken string }{
+		{"the receiver's record cannot be read", "s-first"},
+		{"the record of a chat with a like id cannot be read", "s-other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reg, chats := fleet(t)
+			ctx := context.Background()
+			withFakes(t, nil)
+			ids := map[string]string{}
+			for _, s := range []string{"s-first", "s-other"} {
+				c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "codex", SessionID: s})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids[s] = c.ChatID
+			}
+			next := time.Now().Add(time.Hour).UnixMilli()
+			for _, s := range []registry.Schedule{{ToChat: ids["s-first"], Body: "first", NextAt: next}, {ToChat: chats["beta"].ChatID, Body: "second", NextAt: next + 1}} {
+				if _, err := reg.AddSchedule(ctx, s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			db, err := sql.Open("sqlite", reg.Path())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.ExecContext(ctx, "UPDATE chat SET born_at = 'unreadable' WHERE chat_id = ?", ids[tc.broken]); err != nil {
+				t.Fatal(err)
+			}
+			res, err := run(t, reg, nil, "schedule", `{"action":"ls"}`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines := strings.Split(res.Text, "\n")
+			if len(lines) != 2 {
+				t.Fatalf("schedule ls = %q; want 2 lines", res.Text)
+			}
+			expect(t, "the row with no address", []any{strings.HasPrefix(lines[0], "1\t"+ids["s-first"]+"\t"), strings.Contains(lines[0], "\tfirst\taddress unknown: ")}, []any{true, true})
+			expect(t, "the other row", []any{strings.HasPrefix(lines[1], "2\tbeta\t"), strings.HasSuffix(lines[1], "\tsecond")}, []any{true, true})
+		})
 	}
-	_, err = run(t, reg, nil, "reload", `{"chat":"r","new":true,"then":["carry on"]}`)
-	var queued int
-	if serr := db.QueryRowContext(ctx, "SELECT count(*) FROM message WHERE body = 'carry on'").Scan(&queued); serr != nil {
-		t.Fatal(serr)
-	}
-	expect(t, "reload", []any{err != nil && strings.Contains(err.Error(), "no mark"), queued}, []any{true, 1})
 }
 
 // A message already stored is not failed by a check made after it.
