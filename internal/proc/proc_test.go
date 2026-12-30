@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -160,5 +161,41 @@ func TestEnvOfAProcessOnItsWayOutNeverFails(t *testing.T) {
 	}
 	if reads == 0 {
 		t.Fatal("no process was read while it ran")
+	}
+}
+
+func TestTTYIsTheTerminalOfTheProcess(t *testing.T) {
+	const say = `echo "$(tty) $$"; exec cat`
+	args := []string{"-q", "/dev/null", "/bin/sh", "-c", say}
+	if runtime.GOOS == "linux" {
+		args = []string{"-qc", say, "/dev/null"}
+	}
+	cmd := exec.Command("/usr/bin/script", args...) // gives the shell a terminal of its own
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { in.Close(); _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	defer time.AfterFunc(10*time.Second, func() { _ = cmd.Process.Kill() }).Stop() // a silent script ends the read
+	var want string
+	var pid int
+	if _, err := fmt.Fscan(out, &want, &pid); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := TTY(pid); err != nil || "/dev/"+got != want {
+		t.Errorf("TTY(%d) = %q, %v; want %s", pid, got, err, want)
+	}
+	if got, err := TTY(1); err == nil && got != "" {
+		t.Errorf("TTY of the first process = %q; want none", got)
+	}
+	if _, err := TTY(1 << 30); !errors.Is(err, ErrNoProcess) {
+		t.Errorf("TTY of no process = %v; want ErrNoProcess", err)
 	}
 }

@@ -109,6 +109,8 @@ func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", home["claude"])
 	t.Setenv("CODEX_HOME", home["codex"])
 	home["opencode"] = engine.Home("opencode")
+	home["omp"] = t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", home["omp"])
 	other := t.TempDir()
 	second, bare := t.TempDir(), t.TempDir() // two Claude homes, bare with no state
 	bare2 := t.TempDir()
@@ -156,6 +158,8 @@ func TestPluginRowSaysWhichEngineLacksCrosschat(t *testing.T) {
 		{"no home made yet", "codex", refuses, "gone", nil, lacks("codex") + "/gone (not set up yet)" + fix},
 		{"by a path and by one with options", "opencode", `[ "$*" = "debug config" ] && echo '{"plugin":[["other",{}],["file:///c/crosschat",{"a":1}]]}'`, "", nil, "ok plugin.opencode: " + home["opencode"] + ": file:///c/crosschat"},
 		{"no plugin key", "opencode", `echo '{}'`, "", nil, lacks("opencode") + home["opencode"] + fix},
+		{"by its file", "omp", `[ "$*" = "config get extensions --json" ] && [ "$PI_CODING_AGENT_DIR" = ` + home["omp"] + ` ] && echo '{"key":"extensions","value":["/c/other.js","/c/crosschat/omp.js"]}'`, "", nil, "ok plugin.omp: " + home["omp"] + ": /c/crosschat/omp.js"},
+		{"in none of its homes", "omp", `echo '{"key":"extensions","value":[]}'`, "", nil, "ok plugin.omp: crosschat loads itself into each omp chat it starts; one opened another way takes messages after crosschat join"},
 		{"no answer to read", "opencode", `echo sorry`, "", nil, "WARN plugin.opencode: could not ask opencode for its plugins: " + home["opencode"] + ": opencode debug config: invalid character 's' looking for beginning of value"},
 	} {
 		dir := t.TempDir()
@@ -207,19 +211,22 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, io.Discard, false, "1.2.3", db, logSince)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
-			"ok database: " + db + ", schema 5\n" + noSettings() +
+			"ok database: " + db + ", schema 6\n" + noSettings() +
 			"ok last-event.claude: never seen (0 running chats)\n" +
 			"ok last-event.codex: never seen (0 running chats)\n" +
 			"ok last-event.opencode: never seen (0 running chats)\n" +
+			"ok last-event.omp: never seen (0 running chats)\n" +
 			"ok dead-hosts: none among 0 running chats\n" +
 			"ok unjoined-chats: none among 0 running chats\n" +
 			"ok unnamed-processes: none\n" +
 			"ok missing-sessions.claude: all 0 running sessions recorded\n" +
 			"ok missing-sessions.codex: not checked: codex keeps no list of running sessions crosschat can read\n" +
 			"ok missing-sessions.opencode: not checked: opencode keeps no list of running sessions crosschat can read\n" +
+			"ok missing-sessions.omp: not checked: omp keeps no list of running sessions crosschat can read\n" +
 			"ok plugin.claude: claude is not on PATH; not needed unless you use it\n" +
 			"ok plugin.codex: codex is not on PATH; not needed unless you use it\n" +
 			"ok plugin.opencode: opencode is not on PATH; not needed unless you use it\n" +
+			"ok plugin.omp: omp is not on PATH; not needed unless you use it\n" +
 			"ok unclaimed-messages: none older than 60 s\n" + newRows +
 			"ok codex-queue: codex is not on PATH; not needed unless you use Codex\n" + logRows()
 		if code != 0 || out.String() != want {
@@ -253,19 +260,22 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, io.Discard, false, "1.2.3", db, logSince)
 		want := "ok binary: crosschat 1.2.3 at " + binary + "\n" +
-			"ok database: " + db + ", schema 5\n" + noSettings() +
+			"ok database: " + db + ", schema 6\n" + noSettings() +
 			"WARN last-event.claude: 2026-01-02 03:04:05 (1 running chats); nothing captured in 24 h — fix: check that the crosschat plugin's hooks are enabled in claude\n" +
 			"ok last-event.codex: never seen (0 running chats)\n" +
 			"ok last-event.opencode: never seen (0 running chats)\n" +
+			"ok last-event.omp: never seen (0 running chats)\n" +
 			"ok dead-hosts: none among 1 running chats\n" +
 			"WARN unjoined-chats: 1 running chats have not loaded crosschat and take no messages yet: " + old.ChatID + " — fix: run crosschat join --all\n" +
 			"ok unnamed-processes: none\n" +
 			"WARN missing-sessions.claude: 1 of 1 running sessions are not recorded: unrecorded — fix: enable the crosschat plugin in those sessions; each is recorded at its next event\n" +
 			"ok missing-sessions.codex: not checked: codex keeps no list of running sessions crosschat can read\n" +
 			"ok missing-sessions.opencode: not checked: opencode keeps no list of running sessions crosschat can read\n" +
+			"ok missing-sessions.omp: not checked: omp keeps no list of running sessions crosschat can read\n" +
 			"WARN plugin.claude: could not ask claude for its plugins: " + home + `: claude plugin list --json: exec: "claude": executable file not found in $PATH ` + "\n" +
 			"WARN plugin.codex: codex does not have the crosschat plugin on, so its chats take no messages: " + engine.Home("codex") + " (not set up yet) — fix: install it there: https://github.com/rezzminator/crosschat#install\n" +
 			"ok plugin.opencode: opencode is not on PATH; not needed unless you use it\n" +
+			"ok plugin.omp: omp is not on PATH; not needed unless you use it\n" +
 			"ok unclaimed-messages: none older than 60 s\n" + newRows +
 			"WARN codex-queue: " + codex + " queue --help failed: exit status 2: unknown subcommand queue — fix: update Codex; crosschat wakes Codex chats with codex queue\n" + logRows()
 		if code != 0 || out.String() != want {
@@ -277,11 +287,11 @@ func TestRunReportsEachCheck(t *testing.T) {
 		var out bytes.Buffer
 		code := Run(ctx, &out, io.Discard, true, "1.2.3", filepath.Join(t.TempDir(), "crosschat.db"), logSince)
 		var rows []Row
-		if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 26 {
-			t.Fatalf("Run --json output = %s, %v; want 26 rows", out.String(), err)
+		if err := json.Unmarshal(out.Bytes(), &rows); err != nil || len(rows) != 29 {
+			t.Fatalf("Run --json output = %s, %v; want 29 rows", out.String(), err)
 		}
-		if want := (Row{"ok", "codex-queue", codex + " queue is available", ""}); code != 0 || rows[20] != want {
-			t.Fatalf("Run --json = %d, row 21 %+v; want 0, %+v", code, rows[20], want)
+		if want := (Row{"ok", "codex-queue", codex + " queue is available", ""}); code != 0 || rows[23] != want {
+			t.Fatalf("Run --json = %d, row 24 %+v; want 0, %+v", code, rows[23], want)
 		}
 	})
 	t.Run("database cannot open", func(t *testing.T) {

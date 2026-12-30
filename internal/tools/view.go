@@ -63,7 +63,7 @@ func ls(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json
 		return Result{}, err
 	}
 	if a.Engine != "" && !slices.Contains(registry.Engines, a.Engine) {
-		return Result{}, fmt.Errorf("ls: unknown engine %q (want claude, codex or opencode)", a.Engine)
+		return Result{}, fmt.Errorf("ls: unknown engine %q (want claude, codex, opencode or omp)", a.Engine)
 	}
 	if err := FireDue(ctx, reg); err != nil {
 		return Result{}, err

@@ -86,7 +86,7 @@ func TestAChatStartsOnTheNamedHomeElseItsCallers(t *testing.T) {
 			if tc.home != "" {
 				env, given = "CLAUDE_CONFIG_DIR="+tc.home+" ", "CLAUDE_CONFIG_DIR"
 			}
-			expect(t, "spawn", term.took(), []string{fmt.Sprintf("spawn fake:1 title=h1 space= dir=/work/h env=[%sCODEX_THREAD_ID= CROSSCHAT_CHAT=%s CROSSCHAT_ENV=%s CROSSCHAT_SESSION=] %s --session-id %s -n h1", env, c.ChatID, given, tc.bin, c.ChatID)})
+			expect(t, "spawn", term.took(), []string{fmt.Sprintf("spawn fake:1 title=h1 space= dir=/work/h env=[%sCODEX_THREAD_ID= CROSSCHAT_CHAT=%s CROSSCHAT_ENV=%s CROSSCHAT_SESSION= PI_SESSION_FILE= PI_SESSION_ID=] %s --session-id %s -n h1", env, c.ChatID, given, tc.bin, c.ChatID)})
 		})
 	}
 }

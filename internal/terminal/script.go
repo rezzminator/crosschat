@@ -63,6 +63,17 @@ func launchScript(cmd Command) (string, error) {
 // shellWord is s as one word sh reads back byte for byte.
 func shellWord(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
+// plainWord is a word every shell reads as it stands.
+var plainWord = regexp.MustCompile(`^[A-Za-z0-9_./:@%+,-]+$`)
+
+// ShellArg is s as one word of a command line someone reads: quoted only where a shell needs it.
+func ShellArg(s string) string {
+	if plainWord.MatchString(s) {
+		return s
+	}
+	return shellWord(s)
+}
+
 // removeScript removes a script no pane ran; none, or one that removed itself, is nothing to remove.
 func removeScript(path string) error {
 	if path == "" {

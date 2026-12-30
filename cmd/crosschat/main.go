@@ -1,4 +1,4 @@
-// Command crosschat keeps one record of every Claude Code, Codex and OpenCode
+// Command crosschat keeps one record of every Claude Code, Codex, OpenCode and omp
 // chat on this machine and lets any chat message any other by name.
 package main
 

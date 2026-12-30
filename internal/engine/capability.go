@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/paths"
@@ -19,6 +20,27 @@ type Launcher interface {
 	TurnResult(stdout []byte) (sessionID, answer, turnError string, err error)
 	// Fork opens a copy of from's conversation as c's first session; headless forks run prompt as a Turn.
 	Fork(from, c registry.Chat, s launch.Spec, headless bool, prompt string) (terminal.Command, error)
+}
+
+// ArgumentChecker is an engine that starts no chat with some arguments: new,
+// branch and reload ask it before they record anything.
+type ArgumentChecker interface {
+	CheckArguments(args []string) error
+}
+
+// CommandCaller is an engine whose model has no crosschat tool: its chats run
+// the command line. CallCommand is the program such a chat's shell, started with
+// env over this process's environment, can run, quoted for it.
+type CommandCaller interface {
+	CallCommand(env map[string]string) string
+}
+
+// CallCommand is CommandCaller's for engine name, "" when its chats have the tool.
+func CallCommand(name string, env map[string]string) string {
+	if c, ok := engines[name].(CommandCaller); ok {
+		return c.CallCommand(env)
+	}
+	return ""
 }
 
 // Interrupter stops the running turn by the engine's own means.
@@ -64,6 +86,10 @@ type HostSharer interface {
 type HomeVar interface {
 	HomeVar() string
 }
+
+// ErrOtherSession is an op the chat's process refused because it shows another
+// session by now: nothing was done, and the process is not the chat's to signal.
+var ErrOtherSession = errors.New("its process shows another session")
 
 // ErrNoRoute is a capability that cannot act on this chat; the verb then falls back to the terminal or reports Why.
 type ErrNoRoute struct{ Engine, What, Why string }

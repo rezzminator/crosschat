@@ -9,7 +9,7 @@ import (
 )
 
 // SchemaVersion is the schema this binary writes.
-const SchemaVersion = 5
+const SchemaVersion = 6
 
 const schemaV1 = `
 CREATE TABLE chat (
@@ -147,8 +147,19 @@ CREATE TABLE summary (
 );
 `
 
+// schemaV6 lets a chat run on omp. The engine names stand in a CHECK, which
+// SQLite changes only in the stored text of the table: no row is touched, and
+// the table made and dropped tells every open connection to read that text anew.
+const schemaV6 = `
+PRAGMA writable_schema = ON;
+UPDATE sqlite_master SET sql = replace(sql, '(''claude'',''codex'',''opencode'')', '(''claude'',''codex'',''opencode'',''omp'')') WHERE type = 'table' AND name = 'chat';
+CREATE TABLE schema_moved (x);
+DROP TABLE schema_moved;
+PRAGMA writable_schema = RESET;
+`
+
 // migrations[n] takes a database at schema n to n+1; schema 0 is an empty file.
-var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5}
+var migrations = []string{schemaV1, schemaV2, schemaV3, schemaV4, schemaV5, schemaV6}
 
 // additions are what an older binary can ignore, so they are made on open
 // without moving SchemaVersion and a process of that binary keeps working.

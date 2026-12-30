@@ -408,7 +408,7 @@ func Deliver(ctx context.Context, reg *registry.Registry, eng engine.Engine, c r
 	if got, gerr := reg.Get(ctx, c.ChatID); gerr == nil {
 		c = got
 	}
-	text, err := envelope.Messages(ctx, reg, msgs)
+	text, err := envelope.Messages(ctx, reg, msgs, engine.CallCommand(c.Engine, nil))
 	sent := time.Now()
 	switch {
 	case err != nil:

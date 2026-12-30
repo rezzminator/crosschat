@@ -15,7 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/launch"
+	"github.com/rezzminator/crosschat/internal/paths"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
@@ -229,7 +231,7 @@ func TestPaneChatStartsShowsTakesKeysAndStops(t *testing.T) {
 	w1 := byName(t, reg, "w1")
 	expect(t, "new", res.Text, `started "w1" (`+w1.ChatID+`) in fake:1`)
 	expect(t, "new terminal calls", term.took(), []string{
-		"spawn fake:1 title=w1 space=lab dir=" + dir + " env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + w1.ChatID + " CROSSCHAT_ENV=K CROSSCHAT_SESSION= K=V] /opt/claude --session-id " + w1.ChatID + " -n w1 --model haiku --add-dir /x -- hi",
+		"spawn fake:1 title=w1 space=lab dir=" + dir + " env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + w1.ChatID + " CROSSCHAT_ENV=K CROSSCHAT_SESSION= K=V PI_SESSION_FILE= PI_SESSION_ID=] /opt/claude --session-id " + w1.ChatID + " -n w1 --model haiku --add-dir /x -- hi",
 		`show fake:1 from "fake:caller"`,
 	})
 	expect(t, "new row", []string{w1.Hosting, w1.Terminal, w1.SessionID, w1.State, w1.Origin, w1.Space}, []string{"pane", "fake:1", "pending:" + w1.ChatID, "idle", "created", "lab"})
@@ -317,14 +319,14 @@ func TestPaneChatStartsShowsTakesKeysAndStops(t *testing.T) {
 	w9 := byName(t, reg, "w9")
 	inPlace = res.Data.(launchData)
 	expect(t, "new in place", []any{inPlace.Run, inPlace.Dir, inPlace.Env, w9.Hosting, w9.Terminal, w9.Launch},
-		[]any{[]string{"/opt/claude", "-n", "w9", "--x", "--resume", "s9"}, dir, []string{"CODEX_THREAD_ID=", "CROSSCHAT_CHAT=" + w9.ChatID, "CROSSCHAT_ENV=K", "CROSSCHAT_SESSION=", "K=V"}, "pane", "fake:caller", `{"bin":"/opt/claude","args":["--x"],"env":{"K":"V"},"dir":"` + dir + `"}`})
+		[]any{[]string{"/opt/claude", "-n", "w9", "--x", "--resume", "s9"}, dir, []string{"CODEX_THREAD_ID=", "CROSSCHAT_CHAT=" + w9.ChatID, "CROSSCHAT_ENV=K", "CROSSCHAT_SESSION=", "K=V", "PI_SESSION_FILE=", "PI_SESSION_ID="}, "pane", "fake:caller", `{"bin":"/opt/claude","args":["--x"],"env":{"K":"V"},"dir":"` + dir + `"}`})
 	expect(t, "new in place calls", term.took(), []string(nil))
 
 	// open of the ended chat resumes it in a new window.
 	res, err = run(t, reg, nil, "open", `{"chat":"w2"}`)
 	expect(t, "open ended", fmt.Sprint(res.Text, err), `opened "w2" (`+w2.ChatID+`) in fake:3<nil>`)
 	expect(t, "open ended calls", term.took(), []string{
-		"spawn fake:3 title=w2 space= dir=" + dir + " env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + w2.ChatID + " CROSSCHAT_ENV= CROSSCHAT_SESSION=] /opt/claude --session-id " + w2.ChatID + " -n w2",
+		"spawn fake:3 title=w2 space= dir=" + dir + " env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + w2.ChatID + " CROSSCHAT_ENV= CROSSCHAT_SESSION= PI_SESSION_FILE= PI_SESSION_ID=] /opt/claude --session-id " + w2.ChatID + " -n w2",
 		`show fake:3 from "fake:caller"`,
 	})
 
@@ -382,7 +384,7 @@ func TestChatsWithoutATerminalAnswerNoTerminal(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := res.Data.(launchData)
-	expect(t, "open here", []any{d.Run, d.Dir, d.Env}, []any{[]string{"claude", "--session-id", h1.ChatID, "-n", "h1"}, "/work/h", []string{"CODEX_THREAD_ID=", "CROSSCHAT_CHAT=" + h1.ChatID, "CROSSCHAT_ENV=", "CROSSCHAT_SESSION="}})
+	expect(t, "open here", []any{d.Run, d.Dir, d.Env}, []any{[]string{"claude", "--session-id", h1.ChatID, "-n", "h1"}, "/work/h", []string{"CODEX_THREAD_ID=", "CROSSCHAT_CHAT=" + h1.ChatID, "CROSSCHAT_ENV=", "CROSSCHAT_SESSION=", "PI_SESSION_FILE=", "PI_SESSION_ID="}})
 }
 
 func TestHeadlessChatRunsEachTurnAndRecordsItsAnswer(t *testing.T) {
@@ -506,7 +508,7 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 	if err := WorkReload(ctx, reg, r1.ChatID); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + r1.ChatID + " CROSSCHAT_ENV=A CROSSCHAT_SESSION=] /opt/claude --resume s-r1 --model opus -- go on"})
+	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + r1.ChatID + " CROSSCHAT_ENV=A CROSSCHAT_SESSION= PI_SESSION_FILE= PI_SESSION_ID=] /opt/claude --resume s-r1 --model opus -- go on"})
 	expect(t, "owner proven before the respawn", term.owner, self)
 	// The chat follows its pane's new ref, and has no host until its new process reports.
 	after := byName(t, reg, "r1")
@@ -579,7 +581,7 @@ func TestReloadRestartsThePaneUnderTheNewLaunch(t *testing.T) {
 	if err := WorkReload(ctx, reg, r1.ChatID); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "respawn new", term.took(), []string{"respawn fake:1rr env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_ENV=A CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " -n r1 --model opus"})
+	expect(t, "respawn new", term.took(), []string{"respawn fake:1rr env=[A=1 CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_ENV=A CROSSCHAT_SESSION= PI_SESSION_FILE= PI_SESSION_ID=] /opt/claude --session-id " + fresh + " -n r1 --model opus"})
 	// The name goes with the pane: every by-name call reaches the chat that runs.
 	old, err := reg.Get(ctx, r1.ChatID)
 	expect(t, "old after --new", fmt.Sprint(old.State, " ", old.EndReason, " ", old.Name, " ", err), "ended replaced r1 (before --new) <nil>")
@@ -621,7 +623,7 @@ func TestReloadQueuesEveryThenAndHidesTheOldChat(t *testing.T) {
 	if err := WorkReload(ctx, reg, old.ChatID); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_ENV= CROSSCHAT_SESSION=] /opt/claude --session-id " + fresh + " -n r2 -- one"})
+	expect(t, "respawn", term.took(), []string{"respawn fake:1 env=[CODEX_THREAD_ID= CROSSCHAT_CHAT=" + fresh + " CROSSCHAT_ENV= CROSSCHAT_SESSION= PI_SESSION_FILE= PI_SESSION_ID=] /opt/claude --session-id " + fresh + " -n r2 -- one"})
 	expect(t, "mail", mail(fresh), "1 one after 0 delivered true; 2 two after 1 delivered false; 3 three after 2 delivered false")
 	old = byName(t, reg, "r2 (before --new)")
 	expect(t, "the old chat", []any{old.State, old.EndReason, old.KilledAt == old.EndedAt && old.EndedAt != 0}, []any{"ended", "replaced", true})
@@ -800,6 +802,153 @@ func TestStopLeavesAProcessSharedWithAnotherRunningChat(t *testing.T) {
 	case <-exited:
 	case <-time.After(5 * time.Second):
 		t.Fatalf("host process %d is up after stopping its last chat; want it gone", host.Process.Pid)
+	}
+}
+
+// omp may show another chat than the one to stop: its process is then not that chat's to signal.
+func TestStopSignalsNoOmpThatShowsAnotherSession(t *testing.T) {
+	for _, row := range []struct {
+		name    string
+		refusal error
+		stopped bool
+	}{
+		{"another session", fmt.Errorf("do 1 into session s-omp: %w: omp shows session s-b, not s-omp", engine.ErrOtherSession), false},
+		{"no route", &engine.ErrNoRoute{Engine: "omp", What: "run ", Why: "omp has no exit to ask for in json mode"}, true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			ctx := context.Background()
+			t.Setenv("CROSSCHAT_STATE", t.TempDir())
+			path, err := paths.Database() // where an engine's op is asked
+			if err != nil {
+				t.Fatal(err)
+			}
+			reg, err := registry.Open(ctx, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reg.Close()
+			host := exec.Command("sleep", "60")
+			if err := host.Start(); err != nil {
+				t.Fatal(err)
+			}
+			exited := make(chan struct{})
+			go func() { host.Wait(); close(exited) }()
+			defer func() { host.Process.Kill(); <-exited }()
+			start, err := proc.Start(host.Process.Pid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "omp", SessionID: "s-omp", Source: "startup", HostPID: host.Process.Pid, HostStart: start})
+			if err != nil {
+				t.Fatal(err)
+			}
+			answered := make(chan error, 1)
+			go func() { // the chat's waker
+				for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+					if ops, err := reg.ClaimOps(ctx, []string{c.ChatID}); err != nil || len(ops) > 0 {
+						if err == nil {
+							err = reg.FinishOp(ctx, ops[0].ID, row.refusal)
+						}
+						answered <- err
+						return
+					}
+				}
+				answered <- errors.New("no op was asked")
+			}()
+			_, err = stopChat(ctx, reg, c, "killed", 2*time.Second)
+			if aerr := <-answered; aerr != nil {
+				t.Fatal(aerr)
+			}
+			now, gerr := reg.Get(ctx, c.ChatID)
+			if gerr != nil {
+				t.Fatal(gerr)
+			}
+			if row.stopped {
+				if err != nil || proc.Alive(host.Process.Pid, start) || now.Running() {
+					t.Errorf("stopChat = %v, chat %s; want the process gone and the chat ended", err, now.State)
+				}
+				return
+			}
+			time.Sleep(100 * time.Millisecond) // a signal sent would have ended it by now
+			if err == nil || !strings.Contains(err.Error(), "omp shows session s-b") || !proc.Alive(host.Process.Pid, start) || !now.Running() {
+				t.Errorf("stopChat = %v, process alive %v, chat %s; want an error and both left running", err, proc.Alive(host.Process.Pid, start), now.State)
+			}
+		})
+	}
+}
+
+// What an engine refuses for its arguments leaves nothing behind, in a terminal and without one.
+func TestARefusedArgumentRecordsNothing(t *testing.T) {
+	const want = "omp cannot start with --system-prompt: "
+	for _, where := range []string{"none", "auto"} {
+		reg, _ := fleet(t)
+		ctx := context.Background()
+		term := &fakeTerminal{}
+		workers := withFakes(t, term)
+		if _, err := run(t, reg, nil, "new", `{"engine":"omp","name":"m1","directory":"/work/m","terminal":"none","args":["--no-lsp"]}`); err != nil {
+			t.Fatal(err)
+		}
+		m1 := byName(t, reg, "m1")
+		if where == "auto" { // a chat of a running process in a pane
+			start, err := proc.Start(os.Getpid())
+			if err != nil {
+				t.Fatal(err)
+			}
+			pane, ref := registry.HostingPane, "fake:9"
+			if _, err := reg.Set(ctx, m1.ChatID, registry.Patch{Hosting: &pane, Terminal: &ref, Host: &proc.Process{PID: os.Getpid(), Start: start}}); err != nil {
+				t.Fatal(err)
+			}
+			m1 = byName(t, reg, "m1")
+		}
+		running := func() int {
+			chats, err := reg.Running(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return len(chats)
+		}
+		before := running()
+		for _, row := range [][2]string{
+			{"new", `{"engine":"omp","name":"m2","directory":"/work/m","terminal":"` + where + `","prompt":"hi","args":["--system-prompt","x"]}`},
+			{"branch", `{"chat":"m1","name":"m2","terminal":"` + where + `","prompt":"hi","args":["--system-prompt=x"]}`},
+			{"reload", `{"chat":"m1","force":true,"args":["--system-prompt","x"]}`},
+			{"reload", `{"chat":"m1","force":true,"new":true,"args":["--system-prompt","x"]}`},
+		} {
+			if _, err := run(t, reg, nil, row[0], row[1]); err == nil || !strings.HasPrefix(err.Error(), want) {
+				t.Errorf("%s %s (terminal %s) = %v; want %q", row[0], row[1], where, err, want)
+			}
+		}
+		expect(t, "running chats after the refusals (terminal "+where+")", running(), before)
+		expect(t, "launch after the refusals (terminal "+where+")", byName(t, reg, "m1").Launch, m1.Launch)
+		_, pending, err := reg.PendingReload(ctx, m1.ChatID)
+		expect(t, "restart after the refusals (terminal "+where+")", []any{pending, err, *workers}, []any{false, nil, []string(nil)})
+	}
+}
+
+// omp's model has no crosschat tool: the message of a headless turn names a command the turn's shell finds.
+func TestAHeadlessOmpTurnIsToldTheCommandToAnswerWith(t *testing.T) {
+	reg, chats := fleet(t)
+	withFakes(t, nil)
+	previous := engine.Self
+	t.Cleanup(func() { engine.Self = previous })
+	engine.Self = "/opt/crosschat"
+	dir := t.TempDir()
+	bin, argv := filepath.Join(dir, "omp"), filepath.Join(dir, "argv")
+	script := "#!/bin/sh\nprintf '%s' \"$*\" > '" + argv + "'\n" + `echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}'` + "\n"
+	if err := testjail.WriteExecutable(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	alpha := chats["alpha"]
+	if _, err := run(t, reg, &alpha, "new", `{"engine":"omp","name":"m1","directory":"`+dir+`","terminal":"none","bin":"`+bin+`","env":{"PATH":"/usr/bin:/bin"},"prompt":"do it"}`); err != nil {
+		t.Fatal(err)
+	}
+	m1 := byName(t, reg, "m1")
+	if err := WorkTurn(context.Background(), reg, m1.ChatID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(argv)
+	if want := `To answer, run: /opt/crosschat call alpha "your answer"`; err != nil || !strings.HasSuffix(string(got), want) {
+		t.Errorf("the turn ran with %q, %v; want it to end with %q", got, err, want)
 	}
 }
 
@@ -1115,7 +1264,7 @@ func TestReloadBinIsStoredAndUsed(t *testing.T) {
 	if _, err := run(t, reg, nil, "open", `{"chat":"`+b1.ChatID+`"}`); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "open after reload --bin", term.took()[0], "spawn fake:2 title=b1 space= dir=/work/b env=[CODEX_THREAD_ID= CROSSCHAT_CHAT="+b1.ChatID+" CROSSCHAT_ENV= CROSSCHAT_SESSION=] /opt/next --session-id "+b1.ChatID+" -n b1")
+	expect(t, "open after reload --bin", term.took()[0], "spawn fake:2 title=b1 space= dir=/work/b env=[CODEX_THREAD_ID= CROSSCHAT_CHAT="+b1.ChatID+" CROSSCHAT_ENV= CROSSCHAT_SESSION= PI_SESSION_FILE= PI_SESSION_ID=] /opt/next --session-id "+b1.ChatID+" -n b1")
 
 	// --directory moves the folder the chat is next started in, for one whose folder is gone.
 	moved := t.TempDir()
@@ -1138,7 +1287,7 @@ func TestReloadBinIsStoredAndUsed(t *testing.T) {
 	if _, err := run(t, reg, nil, "open", `{"chat":"`+b1.ChatID+`"}`); err != nil {
 		t.Fatal(err)
 	}
-	expect(t, "open after reload --directory", term.took()[0], "spawn fake:3 title=b1 space= dir="+moved+" env=[CODEX_THREAD_ID= CROSSCHAT_CHAT="+b1.ChatID+" CROSSCHAT_ENV= CROSSCHAT_SESSION=] /opt/next --session-id "+b1.ChatID+" -n b1")
+	expect(t, "open after reload --directory", term.took()[0], "spawn fake:3 title=b1 space= dir="+moved+" env=[CODEX_THREAD_ID= CROSSCHAT_CHAT="+b1.ChatID+" CROSSCHAT_ENV= CROSSCHAT_SESSION= PI_SESSION_FILE= PI_SESSION_ID=] /opt/next --session-id "+b1.ChatID+" -n b1")
 
 	// An engine that retunes in place cannot swap its binary that way: the pane restarts.
 	if _, err := run(t, reg, nil, "new", `{"engine":"opencode","name":"b2","directory":"/work/b","bin":"/opt/oc"}`); err != nil {
@@ -1182,11 +1331,11 @@ func TestBranchTakesALaunchLineOfItsOwn(t *testing.T) {
 		home               string
 		spec               launch.Spec
 	}{
-		{"f1", `,"bin":"/opt/fork","env":{"CLAUDE_CONFIG_DIR":"/h","K":"V"},"args":["--x","y"]`, "", "CLAUDE_CONFIG_DIR=/h CODEX_THREAD_ID= CROSSCHAT_CHAT=%s CROSSCHAT_ENV=CLAUDE_CONFIG_DIR,K CROSSCHAT_SESSION= K=V", "/opt/fork", " --x y", "/h",
+		{"f1", `,"bin":"/opt/fork","env":{"CLAUDE_CONFIG_DIR":"/h","K":"V"},"args":["--x","y"]`, "", "CLAUDE_CONFIG_DIR=/h CODEX_THREAD_ID= CROSSCHAT_CHAT=%s CROSSCHAT_ENV=CLAUDE_CONFIG_DIR,K CROSSCHAT_SESSION= K=V PI_SESSION_FILE= PI_SESSION_ID=", "/opt/fork", " --x y", "/h",
 			launch.Spec{Bin: "/opt/fork", Args: []string{"--x", "y"}, Env: map[string]string{"CLAUDE_CONFIG_DIR": "/h", "K": "V"}, Dir: "/work/one"}},
-		{"f2", `,"env":{"K":"2"}`, inherited, "CODEX_THREAD_ID= CROSSCHAT_CHAT=%s CROSSCHAT_ENV=K,L CROSSCHAT_SESSION= K=2 L=W", "/opt/claude", " --a", "",
+		{"f2", `,"env":{"K":"2"}`, inherited, "CODEX_THREAD_ID= CROSSCHAT_CHAT=%s CROSSCHAT_ENV=K,L CROSSCHAT_SESSION= K=2 L=W PI_SESSION_FILE= PI_SESSION_ID=", "/opt/claude", " --a", "",
 			launch.Spec{Bin: "/opt/claude", Args: []string{"--a"}, Env: map[string]string{"K": "2", "L": "W"}, Dir: "/work/one"}},
-		{"f3", ``, inherited, "CODEX_THREAD_ID= CROSSCHAT_CHAT=%s CROSSCHAT_ENV=K,L CROSSCHAT_SESSION= K=V L=W", "/opt/claude", " --a", "",
+		{"f3", ``, inherited, "CODEX_THREAD_ID= CROSSCHAT_CHAT=%s CROSSCHAT_ENV=K,L CROSSCHAT_SESSION= K=V L=W PI_SESSION_FILE= PI_SESSION_ID=", "/opt/claude", " --a", "",
 			launch.Spec{Bin: "/opt/claude", Args: []string{"--a"}, Env: map[string]string{"K": "V", "L": "W"}, Dir: "/work/one"}},
 	} {
 		if _, err := reg.Set(ctx, alpha.ChatID, registry.Patch{Launch: &row.source}); err != nil {

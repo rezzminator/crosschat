@@ -32,7 +32,7 @@ func TestLoad(t *testing.T) {
 		{"another kind", `[]`, "", "json: cannot unmarshal array into Go value of type settings.Config"},
 		{"two values", `{} {}`, "", "more than one JSON value"},
 		{"misspelt key", `{"engines":{"claude":{"home":{}}}}`, "", `json: unknown field "home"`},
-		{"unknown engine", `{"engines":{"vim":{}}}`, "", "engines.vim: want claude, codex or opencode"},
+		{"unknown engine", `{"engines":{"vim":{}}}`, "", "engines.vim: want claude, codex, opencode or omp"},
 		{"relative bin", `{"engines":{"codex":{"bin":"bin/codex"}}}`, "", `engines.codex.bin: "bin/codex" is neither a command nor an absolute path`},
 		{"relative home", `{"engines":{"codex":{"homes":{"a":"x"}}}}`, "", `engines.codex.homes.a: "x" is not an absolute path`},
 		{"name like a path", `{"engines":{"codex":{"homes":{"a/b":"/x"}}}}`, "", `engines.codex.homes: "a/b" is not a name (letters, digits, _ . @ -, starting with a letter or digit)`},

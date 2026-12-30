@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -44,6 +45,11 @@ func splitRef(ref Ref) (socket, pane string, ok bool) {
 func run(ctx context.Context, server []string, args ...string) (string, error) {
 	full := append(append([]string{}, server...), args...)
 	cmd := exec.CommandContext(ctx, tmuxBin, full...)
+	// A server this starts hands its environment to every later window: none is the calling chat's.
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(kv string) bool {
+		name, _, _ := strings.Cut(kv, "=")
+		return slices.Contains([]string{"CROSSCHAT_SESSION", "CODEX_THREAD_ID", "PI_SESSION_ID", "PI_SESSION_FILE"}, name)
+	})
 	var out, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &stderr
 	if err := cmd.Run(); err != nil {

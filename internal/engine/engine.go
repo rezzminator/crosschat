@@ -11,6 +11,7 @@
 //   - codexserver.go: what a Codex app server does for the thread it runs.
 //   - codexscreen.go: RunCodexScreen, a Codex screen on an app server of its own.
 //   - opencode.go: OpenCode (the plugin's lines; Wake always fails, the waker injects).
+//   - omp.go: omp (its extension's lines, as OpenCode's plugin; the extension goes with every launch).
 package engine
 
 import (
@@ -62,6 +63,7 @@ var engines = map[string]Engine{
 	"claude":   Claude{},
 	"codex":    Codex{},
 	"opencode": OpenCode{},
+	"omp":      OMP{},
 }
 
 // For is the engine of name.
@@ -69,7 +71,7 @@ func For(name string) (Engine, error) {
 	if e, ok := engines[name]; ok {
 		return e, nil
 	}
-	return nil, fmt.Errorf("unknown engine %q (want claude, codex or opencode)", name)
+	return nil, fmt.Errorf("unknown engine %q (want claude, codex, opencode or omp)", name)
 }
 
 // Home is the engine home this process sees for engine name: the directory

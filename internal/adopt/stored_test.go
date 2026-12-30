@@ -19,6 +19,8 @@ func TestStoredRecordsASessionOnlyItsEngineHolds(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", mine)
 	t.Setenv("CODEX_HOME", codex)
 	t.Setenv("OPENCODE_CONFIG_DIR", opencode)
+	omp := filepath.Join(root, "omp")
+	t.Setenv("PI_CODING_AGENT_DIR", omp)
 	id := func(n int) string { return fmt.Sprintf("%08d-1111-4222-8333-444444444444", n) }
 	turn := `{"type":"user","cwd":"/work/pier","timestamp":"2026-01-02T03:00:00Z","message":{"role":"user","content":"Paint the pier"}}
 {"type":"assistant","timestamp":"2026-01-02T03:00:09Z","message":{"role":"assistant","model":"m-1","stop_reason":"end_turn","content":[{"type":"text","text":"Painted"}]}}
@@ -49,6 +51,14 @@ func TestStoredRecordsASessionOnlyItsEngineHolds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	ompSession := func(path string, n int) {
+		write(t, filepath.Join(omp, "sessions", "-work-reef", path), `{"type":"title","v":1,"title":"Reef","source":"user"}
+{"type":"session","version":3,"id":"`+id(n)+`","cwd":"/work/reef"}
+{"type":"message","timestamp":"2026-01-02T03:00:09Z","message":{"role":"user","content":[{"type":"text","text":"Paint the reef"}]}}
+`)
+	}
+	ompSession("2026-01-02T03-00-00-000Z_"+id(5)+".jsonl", 5)
+	ompSession("2026-01-02T03-00-00-000Z_"+id(5)+"/Painter.jsonl", 6)
 	reg := openTemp(t)
 	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "lives-elsewhere", Home: other}); err != nil {
 		t.Fatal(err)
@@ -64,6 +74,8 @@ func TestStoredRecordsASessionOnlyItsEngineHolds(t *testing.T) {
 		{"codex, a sub-agent's", id(4), ""},
 		{"opencode", "ses_root", `opencode /work/light "" ""  "Lighthouse" - ""`},
 		{"opencode, a sub-agent's", "ses_sub", ""},
+		{"omp", id(5), fmt.Sprintf(`omp /work/reef "Paint the reef" ""  "Reef" %d ""`, said)},
+		{"omp, a sub-agent's", id(6), ""},
 		{"nobody's", id(9), ""},
 		{"a prefix", id(1)[:13], ""},
 		{"a name", "pier", ""},

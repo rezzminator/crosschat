@@ -84,7 +84,7 @@ func parse(raw []byte) (Config, error) {
 	for _, name := range slices.Sorted(maps.Keys(cfg.Engines)) {
 		e := cfg.Engines[name]
 		if !slices.Contains(registry.Engines, name) {
-			return cfg, fmt.Errorf("engines.%s: want claude, codex or opencode", name)
+			return cfg, fmt.Errorf("engines.%s: want claude, codex, opencode or omp", name)
 		}
 		e.Bin = expand(e.Bin)
 		if strings.Contains(e.Bin, "/") && !filepath.IsAbs(e.Bin) {

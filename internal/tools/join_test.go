@@ -63,7 +63,8 @@ func TestJoinStartsWhatEachEngineNeeds(t *testing.T) {
 		{`{"chat":"old-codex"}`, `"old-codex" (` + old["codex"].ChatID + `): restarts in place once its turn ends`, "", "[reload --chat " + old["codex"].ChatID + " --ordered]"},
 		{`{"chat":"old-opencode"}`, `"old-opencode" (` + old["opencode"].ChatID + `): crosschat reaches it already`, "", "[]"},
 		{`{"all":true}`, `"old-claude" (` + old["claude"].ChatID + `): loads crosschat once it is idle and its input is empty` + "\n" +
-			`"old-codex" (` + old["codex"].ChatID + `): restarts in place once its turn ends`, "", "[join --chat " + old["claude"].ChatID + "]"}, // the codex restart already waits
+			`"old-codex" (` + old["codex"].ChatID + `): restarts in place once its turn ends` + "\n" +
+			`"old-omp" (` + old["omp"].ChatID + `): restarts in place once its turn ends`, "", "[join --chat " + old["claude"].ChatID + " reload --chat " + old["omp"].ChatID + " --ordered]"}, // the codex restart already waits
 		{`{"chat":"gamma"}`, "", "join: chat " + chats["gamma"].ChatID + ": the chat is not running", "[]"},
 		{`{}`, "", "join: give chat or all, one of them", "[]"},
 		{`{"chat":"beta","all":true}`, "", "join: give chat or all, one of them", "[]"},

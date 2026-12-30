@@ -343,6 +343,7 @@ func playAppServer() {
 }
 
 func TestRunCodexScreenEndsBothHalvesTogether(t *testing.T) {
+	t.Setenv("LC_ALL", "C") // in UTF-8, macOS's pkill and pgrep fail on any process whose arguments are not
 	const leaveShell = `printf '{"path":"/bin/sh","argv":["-sh"],"env":["A=1"],"dir":"/"}' >"$CROSSCHAT_SCREEN_THEN"`
 	for _, row := range []struct {
 		name   string
@@ -402,8 +403,9 @@ func TestRunCodexScreenEndsBothHalvesTogether(t *testing.T) {
 			if _, err := os.Stat(sock); !os.IsNotExist(err) {
 				t.Errorf("the socket stands after the screen: %v", err)
 			}
-			if err := exec.Command("pgrep", "-f", "--", "--listen unix://"+sock).Run(); err == nil {
-				t.Errorf("the server of %s outlived the screen", sock)
+			pgrep := exec.Command("pgrep", "-f", "--", "--listen unix://"+sock)
+			if err := pgrep.Run(); pgrep.ProcessState.ExitCode() != 1 { // 1: none found
+				t.Errorf("the server of %s outlived the screen, or could not be looked for: %v", sock, err)
 			}
 		})
 	}

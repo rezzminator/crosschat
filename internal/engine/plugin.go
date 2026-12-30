@@ -19,6 +19,10 @@ type PluginLister interface {
 	Plugin(ctx context.Context, home string) (string, error)
 }
 
+// LaunchLoader is an engine whose launch line loads crosschat: only a chat
+// opened without crosschat lacks it.
+type LaunchLoader interface{ LoadsAtLaunch() bool }
+
 // ErrNoHome is a home the engine has not set up yet.
 var ErrNoHome = errors.New("this home is not set up yet")
 
@@ -116,6 +120,28 @@ func (OpenCode) Plugin(ctx context.Context, _ string) (string, error) {
 	}
 	return "", nil
 }
+
+// Plugin is the extension file omp's settings name; omp's chats need none of
+// it to be crosschat's, as crosschat starts them with the extension.
+func (OMP) Plugin(ctx context.Context, home string) (string, error) {
+	if _, err := os.Stat(home); errors.Is(err, fs.ErrNotExist) { // omp would set the folder up
+		return "", ErrNoHome
+	}
+	var set struct{ Value []string }
+	if err := says(ctx, &set, append(os.Environ(), "PI_CODING_AGENT_DIR="+home, "OMP_PROFILE=", "PI_PROFILE="), "omp", "config", "get", "extensions", "--json"); err != nil {
+		return "", err
+	}
+	for _, path := range set.Value {
+		if strings.Contains(path, "crosschat") {
+			return path, nil
+		}
+	}
+	return "", nil
+}
+
+// LoadsAtLaunch says that a chat crosschat starts has the extension without it
+// being installed.
+func (OMP) LoadsAtLaunch() bool { return true }
 
 // says decodes the JSON an engine's own command prints, run outside any
 // project in env. Its output goes to a file: OpenCode exits before a

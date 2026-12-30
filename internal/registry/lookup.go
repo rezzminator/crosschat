@@ -18,7 +18,7 @@ const (
 	querySessionChat = "SELECT chat_id FROM session WHERE engine = ? AND session_id = ?"
 	// The IN list lets the (engine, session_id) primary key serve a lookup
 	// that does not know the engine.
-	queryAnySessionChat = "SELECT DISTINCT chat_id FROM session WHERE engine IN ('claude', 'codex', 'opencode') AND session_id = ?"
+	queryAnySessionChat = "SELECT DISTINCT chat_id FROM session WHERE engine IN ('claude', 'codex', 'opencode', 'omp') AND session_id = ?"
 	queryName           = "SELECT " + chatColumns + " FROM chat WHERE name = ? COLLATE NOCASE ORDER BY born_at"
 	queryIDPrefix       = "SELECT " + chatColumns + " FROM chat WHERE chat_id >= ? AND chat_id < ? ORDER BY chat_id LIMIT 50"
 	queryChat           = "SELECT " + chatColumns + " FROM chat WHERE chat_id = ?"
@@ -43,7 +43,7 @@ func among(sessions []string) (string, []any) {
 	for i, id := range sessions {
 		args[i] = id
 	}
-	return " AND engine IN ('claude', 'codex', 'opencode') AND session_id IN (?" + strings.Repeat(", ?", len(sessions)-1) + ")", args
+	return " AND engine IN ('claude', 'codex', 'opencode', 'omp') AND session_id IN (?" + strings.Repeat(", ?", len(sessions)-1) + ")", args
 }
 
 // Get reads one chat by id.

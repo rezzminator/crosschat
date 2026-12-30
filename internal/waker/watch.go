@@ -36,6 +36,9 @@ type line struct {
 	OK      bool   `json:"ok,omitempty"`
 	Error   string `json:"error,omitempty"`
 	NoRoute bool   `json:"no_route,omitempty"` // of an ack: nothing was done, only the input can do it
+	Held    bool   `json:"held,omitempty"`     // of an ack: nothing was done, the input holds a draft
+	// of an ack: nothing was done, the process shows another session than the line's
+	OtherSession bool `json:"other_session,omitempty"`
 }
 
 // watcher is one `crosschat watch`: the inject lines it writes and the acks
@@ -46,6 +49,7 @@ type watcher struct {
 	next    int64
 	acks    map[int64]chan line
 	timeout time.Duration
+	engine  string // names the engine in an ErrNoRoute
 }
 
 // Watch runs the line protocol of a plugin-hosted engine on host: event lines
@@ -53,7 +57,7 @@ type watcher struct {
 // lines go to out. At the end of in it records End (reason exit) for every
 // running chat of host and returns.
 func Watch(ctx context.Context, reg *registry.Registry, eng engine.Engine, host proc.Process, in io.Reader, out io.Writer) error {
-	w := &watcher{out: out, acks: map[int64]chan line{}, timeout: ackTimeout}
+	w := &watcher{out: out, acks: map[int64]chan line{}, timeout: ackTimeout, engine: eng.Name()}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -184,8 +188,14 @@ func (w *watcher) roundTrip(ctx context.Context, l line) error {
 			if a.Error == "" {
 				a.Error = "refused without a reason"
 			}
+			if a.Held {
+				return engine.ErrInputHeld
+			}
+			if a.OtherSession {
+				return fmt.Errorf("%s: %w: %s", what, engine.ErrOtherSession, a.Error)
+			}
 			if a.NoRoute {
-				return &engine.ErrNoRoute{Engine: "opencode", What: "run " + l.Arg, Why: a.Error}
+				return &engine.ErrNoRoute{Engine: w.engine, What: "run " + l.Arg, Why: a.Error}
 			}
 			return fmt.Errorf("%s: %s", what, a.Error)
 		}

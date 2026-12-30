@@ -43,7 +43,7 @@ func (k Kind) String() string {
 // Event is one fact about one engine session, the only input Record takes.
 type Event struct {
 	Kind           Kind
-	Engine         string // claude | codex | opencode
+	Engine         string // claude | codex | opencode | omp
 	SessionID      string
 	Home           string
 	Source         string // Start: startup|resume|clear|compact|fork; End: the engine's reason
@@ -77,7 +77,7 @@ type Said struct {
 }
 
 // Engines are the engines a chat can run on.
-var Engines = []string{"claude", "codex", "opencode"}
+var Engines = []string{"claude", "codex", "opencode", "omp"}
 
 // MaxText bounds a stored prompt or answer; longer text is cut with cutMarker.
 const MaxText = 256 * 1024
@@ -91,7 +91,7 @@ var nameRank = map[string]int{"": 0, "auto": 1, "engine": 2, "user": 3}
 
 // oneSessionPerProcess are the engines whose process shows one session at a
 // time, so a new session in a process ends the chat it replaced.
-var oneSessionPerProcess = map[string]bool{"claude": true, "codex": true}
+var oneSessionPerProcess = map[string]bool{"claude": true, "codex": true, "omp": true}
 
 func validEvent(e Event) error {
 	if e.Kind < Start || e.Kind > Refresh {

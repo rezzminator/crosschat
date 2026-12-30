@@ -1,5 +1,5 @@
 // Package capture turns engine lifecycle input into registry events: hook
-// stdin for engines with a hook command, plugin lines for OpenCode. At a
+// stdin for engines with a hook command, plugin lines for OpenCode and omp. At a
 // prompt and a turn's end it drains the chat's pending mail into the hook's
 // output, the safety net behind the waker.
 //
@@ -7,6 +7,7 @@
 //   - Line, RegisterLine: one plugin line of `crosschat watch`.
 //   - claude.go: Claude Code hook stdin.
 //   - opencode.go: the OpenCode plugin's lines.
+//   - omp.go: the omp extension's lines.
 //   - codex.go: Codex hook stdin, the sub-agent filter.
 package capture
 
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/autoupdate"
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/envelope"
 	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/proc"
@@ -132,7 +134,7 @@ func drain(ctx context.Context, reg *registry.Registry, chat registry.Chat, in H
 		return err
 	}
 	var out []byte
-	text, err := envelope.Messages(ctx, reg, msgs)
+	text, err := envelope.Messages(ctx, reg, msgs, engine.CallCommand(chat.Engine, nil))
 	if err == nil {
 		out, err = HookOutput(in.Event.Kind, in.HookEvent, text)
 	}

@@ -168,6 +168,34 @@ func Dir(pid int) (string, error) {
 	return string(dir), nil
 }
 
+// TTY is the terminal pid runs in, as a path under /dev, "" for none.
+func TTY(pid int) (string, error) {
+	info, err := unix.SysctlKinfoProc("kern.proc.pid", pid)
+	if errors.Is(err, unix.EIO) || errors.Is(err, unix.ESRCH) || (err == nil && int(info.Proc.P_pid) != pid) {
+		return "", ErrNoProcess
+	}
+	if err != nil {
+		return "", fmt.Errorf("read the terminal of process %d: %w", pid, err)
+	}
+	if info.Eproc.Tdev == -1 {
+		return "", nil
+	}
+	entries, err := os.ReadDir("/dev")
+	if err != nil {
+		return "", fmt.Errorf("read the terminal of process %d: %w", pid, err)
+	}
+	for _, e := range entries {
+		if !strings.HasPrefix(e.Name(), "ttys") { // "tty" itself is whichever terminal asks
+			continue
+		}
+		var st unix.Stat_t
+		if unix.Stat("/dev/"+e.Name(), &st) == nil && st.Rdev == info.Eproc.Tdev {
+			return e.Name(), nil
+		}
+	}
+	return "", nil
+}
+
 // WrittenFiles has no source in sysctl: always errors.ErrUnsupported.
 func WrittenFiles(pid int) ([]string, error) {
 	return nil, fmt.Errorf("list the open files of process %d: %w", pid, errors.ErrUnsupported)

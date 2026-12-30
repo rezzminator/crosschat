@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/rezzminator/crosschat/internal/registry"
+	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // Separator is the line between messages drained at once.
@@ -26,8 +27,10 @@ const Mark = "— crosschat message from "
 // Text is the delivered text of m; sender is nil when the sender is not a
 // chat, and m.FromLabel is the address (or, for a shell, the user) the
 // envelope names. A command of the receiver's engine is delivered bare: with
-// anything after it, it would be another command.
-func Text(m registry.Message, sender *registry.Chat) string {
+// anything after it, it would be another command. program is how the receiver
+// runs crosschat in its shell (engine.CallCommand), "" when its model has the
+// call tool.
+func Text(m registry.Message, sender *registry.Chat, program string) string {
 	if registry.IsCommand(m.Body) {
 		return m.Body
 	}
@@ -39,6 +42,9 @@ func Text(m registry.Message, sender *registry.Chat) string {
 		folder = "unknown folder"
 	}
 	reply := fmt.Sprintf("To answer, call the crosschat call tool with to %q.", m.FromLabel)
+	if program != "" {
+		reply = fmt.Sprintf(`To answer, run: %s call %s "your answer"`, program, terminal.ShellArg(m.FromLabel))
+	}
 	if m.AwaitsAnswer {
 		reply = "The sender is waiting for this turn's answer: just answer, no tool call needed."
 	}
@@ -60,8 +66,9 @@ func Join(texts []string) string {
 	return strings.Join(texts, "\n"+Separator+"\n")
 }
 
-// Messages is the joined delivered text of msgs, each sender read from reg.
-func Messages(ctx context.Context, reg *registry.Registry, msgs []registry.Message) (string, error) {
+// Messages is the joined delivered text of msgs, each sender read from reg;
+// program is Text's.
+func Messages(ctx context.Context, reg *registry.Registry, msgs []registry.Message, program string) (string, error) {
 	texts := make([]string, 0, len(msgs))
 	for _, m := range msgs {
 		var sender *registry.Chat
@@ -72,7 +79,7 @@ func Messages(ctx context.Context, reg *registry.Registry, msgs []registry.Messa
 			}
 			sender = &c
 		}
-		texts = append(texts, Text(m, sender))
+		texts = append(texts, Text(m, sender, program))
 	}
 	return Join(texts), nil
 }

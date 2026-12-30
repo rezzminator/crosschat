@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/capture"
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
@@ -142,7 +143,7 @@ func (a *ackWriter) Write(p []byte) (int, error) {
 	if err := json.Unmarshal(p, &l); err != nil {
 		return 0, err
 	}
-	go a.w.ack(line{Op: "ack", ID: l.ID, OK: a.ok, Error: a.errText, NoRoute: strings.HasPrefix(a.errText, "no_route")})
+	go a.w.ack(line{Op: "ack", ID: l.ID, OK: a.ok, Error: a.errText, NoRoute: strings.HasPrefix(a.errText, "no_route"), Held: a.errText == "held", OtherSession: a.errText == "shows s2"})
 	return len(p), nil
 }
 
@@ -167,14 +168,20 @@ func TestWatcherWritesTunedInjectAndDoLines(t *testing.T) {
 		{"do refused", func(w *watcher) error {
 			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "stop", "")
 		}, false, "no tui", `{"op":"do","id":1,"session":"s1","kind":"stop"}`, "do 1 into session s1: no tui"},
+		{"do for a session the screen has left", func(w *watcher) error {
+			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "stop", "")
+		}, false, "shows s2", `{"op":"do","id":1,"session":"s1","kind":"stop"}`, "do 1 into session s1: " + engine.ErrOtherSession.Error() + ": shows s2"},
 		{"do a command", func(w *watcher) error {
 			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "command", "/compact")
 		}, true, "", `{"op":"do","id":1,"session":"s1","kind":"command","arg":"/compact"}`, ""},
 		{"do a command of the screen's own", func(w *watcher) error {
 			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "command", "/new")
 		}, false, "no_route: the screen's", `{"op":"do","id":1,"session":"s1","kind":"command","arg":"/new"}`, "opencode cannot run /new: no_route: the screen's"},
+		{"do a command over a draft", func(w *watcher) error {
+			return w.do(context.Background(), registry.Chat{SessionID: "s1"}, "command", "/new")
+		}, false, "held", `{"op":"do","id":1,"session":"s1","kind":"command","arg":"/new"}`, engine.ErrInputHeld.Error()},
 	} {
-		w := &watcher{acks: map[int64]chan line{}, timeout: 2 * time.Second}
+		w := &watcher{acks: map[int64]chan line{}, timeout: 2 * time.Second, engine: "opencode"}
 		aw := &ackWriter{w: w, ok: tc.ok, errText: tc.errText}
 		w.out = aw
 		err := tc.run(w)
@@ -211,4 +218,77 @@ func TestReadLineDropsAnOversizedLineAndGoesOn(t *testing.T) {
 	if _, err := readLine(r, 32); !errors.Is(err, errLineTooLong) {
 		t.Fatalf("line one over the limit: %v; want errLineTooLong", err)
 	}
+}
+
+// The whole way of a message into an omp chat, over the lines its extension writes and reads.
+func TestWatchDeliversToAnOmpChatOnce(t *testing.T) {
+	ctx := context.Background()
+	reg := openAt(t, filepath.Join(t.TempDir(), "crosschat.db"))
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, reg, engine.OMP{}, self(t), inR, outW) }()
+	send := func(s string) {
+		t.Helper()
+		if _, err := io.WriteString(inW, s+"\n"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var chat registry.Chat
+	is := func(what string, cond func(registry.Chat) bool) {
+		t.Helper()
+		waitFor(t, what, func() bool {
+			c, found, err := reg.BySession(ctx, "omp", "s1")
+			chat = c
+			return err == nil && found && cond(c)
+		})
+	}
+	send(`{"op":"start","session":"s1","source":"startup","directory":"/work/pier"}`)
+	send(`{"op":"busy","session":"s1"}`)
+	is("the chat busy", func(c registry.Chat) bool { return c.State == registry.StateBusy })
+
+	t.Setenv("PATH", t.TempDir()) // no crosschat there
+	previous := engine.Self
+	t.Cleanup(func() { engine.Self = previous })
+	engine.Self = "/opt/crosschat"
+	sender, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "codex", SessionID: "s-from", Name: "r2", NameSource: "user"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := reg.Send(ctx, chat, &sender, "r2", "hello", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extension := bufio.NewScanner(outR)
+	if !extension.Scan() { // a running turn takes it: omp steers it in
+		t.Fatalf("no inject line: %v", extension.Err())
+	}
+	var l line
+	if err := json.Unmarshal(extension.Bytes(), &l); err != nil || l.Op != "inject" || l.Session != "s1" || !strings.HasPrefix(l.Text, "hello\n") {
+		t.Fatalf("inject line %q, %v; want hello into s1", extension.Text(), err)
+	}
+	if want := `To answer, run: /opt/crosschat call r2 "your answer"`; !strings.HasSuffix(l.Text, want) {
+		t.Errorf("injected %q; want it to end with %q: omp's model has no call tool", l.Text, want)
+	}
+	if m, err := reg.Message(ctx, id); err != nil || m.ClaimedAt == 0 {
+		t.Fatalf("message at the time of its injection = %+v, %v; want it claimed", m, err)
+	}
+	send(fmt.Sprintf(`{"op":"ack","id":%d,"ok":true}`, l.ID))
+	waitFor(t, "the message delivered", func() bool {
+		m, err := reg.Message(ctx, id)
+		return err == nil && m.DeliveredAt != 0
+	})
+	send(`{"op":"prompt","session":"s1","text":"hello"}`)
+	send(`{"op":"stop","session":"s1","answer":"hi"}`)
+	is("the answer", func(c registry.Chat) bool { return c.LastAnswer == "hi" && c.State == registry.StateIdle })
+
+	inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("Watch = %v; want nil at end of input", err)
+	}
+	outW.Close()
+	if extension.Scan() {
+		t.Errorf("a second line to the extension: %q", extension.Text())
+	}
+	is("the chat ended", func(c registry.Chat) bool { return c.State == registry.StateEnded })
 }

@@ -83,7 +83,7 @@ func TestLsListsRunningChatsAndFilters(t *testing.T) {
 		{`{"all":true,"directory":"/work/one/"}`, []lsRow{row("alpha"), row("gamma")}, ""},
 		{`{"engine":"opencode"}`, []lsRow{}, ""},
 		{`{"killed":true}`, []lsRow{}, ""},
-		{`{"engine":"vim"}`, nil, `ls: unknown engine "vim" (want claude, codex or opencode)`},
+		{`{"engine":"vim"}`, nil, `ls: unknown engine "vim" (want claude, codex, opencode or omp)`},
 		{`{"every":true}`, nil, `ls: arguments: json: unknown field "every"`},
 	} {
 		got, err := run(t, reg, nil, "ls", tc.args)

@@ -65,6 +65,14 @@ func launcherOf(engineName string) (engine.Engine, engine.Launcher, error) {
 	return eng, l, nil
 }
 
+// checkArguments refuses a start eng would refuse for its arguments, before anything is recorded of it.
+func checkArguments(eng engine.Engine, s launch.Spec) error {
+	if c, ok := eng.(engine.ArgumentChecker); ok {
+		return c.CheckArguments(s.EngineArgs())
+	}
+	return nil
+}
+
 // withHome stores home in s's environment under eng's home variable; with
 // no home given, the launching process's own value is pinned, so every later
 // turn runs in the home the chat was born in, whichever process (another
@@ -124,7 +132,7 @@ func prepare(cmd terminal.Command, c registry.Chat, s launch.Spec) terminal.Comm
 
 // callerEnv names the variables an engine sets in its shells to say which
 // chat a command runs in.
-var callerEnv = []string{"CROSSCHAT_SESSION", "CODEX_THREAD_ID"}
+var callerEnv = []string{"CROSSCHAT_SESSION", "CODEX_THREAD_ID", "PI_SESSION_ID", "PI_SESSION_FILE"}
 
 // spawn runs cmd for c in a new window of backend and stores the pane; a
 // spawn that fails ends a chat that never ran.
@@ -312,6 +320,9 @@ func newChat(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	}
 	spec, err := withHome(eng, launch.Spec{Bin: cmp.Or(a.Bin, set.Bin), Args: a.Args, Env: a.Env, Dir: a.Directory, First: a.First}, a.Home)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := checkArguments(eng, spec); err != nil {
 		return Result{}, err
 	}
 	var backend terminal.Backend
@@ -609,6 +620,9 @@ func branch(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		spec.Dir = from.Directory
 	}
 	spec = overlay(spec, a.Bin, a.Env, a.Args)
+	if err := checkArguments(eng, spec); err != nil {
+		return Result{}, err
+	}
 	if a.Home, err = homeNamed(from.Engine, a.Home); err != nil {
 		return Result{}, fmt.Errorf("branch: %w", err)
 	}
@@ -774,6 +788,9 @@ func reload(ctx context.Context, reg *registry.Registry, caller *registry.Chat, 
 		return Result{}, err
 	}
 	spec = overlay(spec, a.Bin, a.Env, a.Args)
+	if err := checkArguments(eng, spec); err != nil {
+		return Result{}, err
+	}
 	if spec, err = withHome(eng, spec, a.Home); err != nil {
 		return Result{}, err
 	}

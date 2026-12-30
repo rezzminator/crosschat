@@ -374,6 +374,9 @@ func plugin(ctx context.Context, reg *registry.Registry, name string, running []
 	if len(has)+len(unasked) == 0 {
 		lacks = append(lacks, absent...)
 	}
+	if l, ok := eng.(engine.LaunchLoader); ok && l.LoadsAtLaunch() && len(has)+len(unasked) == 0 {
+		return Row{"ok", check, "crosschat loads itself into each " + name + " chat it starts; one opened another way takes messages after crosschat join", ""}
+	}
 	if len(lacks) > 0 {
 		return Row{"WARN", check, name + " does not have the crosschat plugin on, so its chats take no messages: " + strings.Join(append(lacks, unasked...), "; "), "install it there: https://github.com/rezzminator/crosschat#install"}
 	}

@@ -26,8 +26,8 @@ func (noCaller) Is(target error) bool { return target == errUsage }
 
 // callerOf is the one caller detection of every verb: --chat when given,
 // else the chat this process runs inside, from CROSSCHAT_SESSION (OpenCode
-// shells), CODEX_THREAD_ID, or the nearest ancestor process the registry
-// holds as a running chat's host. nil, nil when required is false and none is found.
+// shells), PI_SESSION_ID (omp shells), CODEX_THREAD_ID, or the nearest ancestor
+// process the registry holds as a running chat's host. nil, nil when required is false and none is found.
 func callerOf(ctx context.Context, reg *registry.Registry, c command, required bool) (*registry.Chat, error) {
 	if text, ok := c.flags["chat"]; ok {
 		chat, err := address.Resolve(ctx, reg, text)
@@ -69,6 +69,9 @@ func recordedCaller(ctx context.Context, reg *registry.Registry) (*registry.Chat
 	if s := os.Getenv("CROSSCHAT_SESSION"); s != "" {
 		return oneSession(ctx, reg, "", s)
 	}
+	if chat, err := ompCaller(ctx, reg); chat != nil || err != nil {
+		return chat, err
+	}
 	thread := os.Getenv("CODEX_THREAD_ID")
 	if thread != "" {
 		if chat, err := oneSession(ctx, reg, "codex", thread); chat != nil || err != nil {
@@ -100,6 +103,43 @@ func recordedCaller(ctx context.Context, reg *registry.Registry) (*registry.Chat
 		}
 	}
 	return nil, nil
+}
+
+// ompCaller is the omp chat whose shell this process runs in. An engine started
+// from such a shell inherits what names it: a chat nearer than omp's process is
+// the caller then, and nil is returned. A command omp's daemon runs is under
+// neither, and its variables alone name the chat.
+func ompCaller(ctx context.Context, reg *registry.Registry) (*registry.Chat, error) {
+	session := engine.OMPSession(os.Getenv)
+	if session == "" {
+		return nil, nil
+	}
+	chat, err := oneSession(ctx, reg, "omp", session)
+	if chat == nil || err != nil {
+		return nil, err
+	}
+	ancestors, err := proc.Ancestors(os.Getpid())
+	if err != nil {
+		return nil, fmt.Errorf("find the calling chat: %w", err)
+	}
+	for _, p := range ancestors {
+		if p.PID == chat.HostPID && p.Start == chat.HostStart {
+			return chat, nil
+		}
+		if (engine.Codex{}).Candidate(p.Args) { // its shared server is no chat's host
+			return nil, nil
+		}
+		for _, name := range registry.Engines {
+			chats, err := reg.OnHost(ctx, name, p.PID, p.Start)
+			if err != nil {
+				return nil, err
+			}
+			if len(chats) > 0 {
+				return nil, nil
+			}
+		}
+	}
+	return chat, nil
 }
 
 func oneSession(ctx context.Context, reg *registry.Registry, eng, session string) (*registry.Chat, error) {

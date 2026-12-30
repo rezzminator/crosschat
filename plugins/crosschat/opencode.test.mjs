@@ -429,7 +429,7 @@ test("the config hook registers each commands/*.md as a crosschat-{name} command
     fs.cpSync(fileURLToPath(new URL("./libexec", import.meta.url)), path.join(home, "libexec"), { recursive: true }); // a spawn that finds no launcher leaves its timeout running: 60 s more for this file
     fs.writeFileSync(path.join(home, "commands", "branch.md"), '---\ndescription: "Forks this chat."\nargument-hint: "[x]"\n---\n\n# Branch\n\nArguments: $ARGUMENTS\n\n"${CLAUDE_PLUGIN_ROOT}/libexec/crosschat" branch\n');
     fs.writeFileSync(path.join(home, "commands", "plain.md"), "no frontmatter\n");
-    fs.copyFileSync(fileURLToPath(new URL("./opencode.js", import.meta.url)), path.join(home, "opencode.js"));
+    for (const file of ["opencode.js", "log.js"]) fs.copyFileSync(fileURLToPath(new URL(`./${file}`, import.meta.url)), path.join(home, file));
     const { CrosschatPlugin } = await import(path.join(home, "opencode.js"));
     const hooks = await CrosschatPlugin({ client: fakeClient() });
     const cfg = { command: { mine: { template: "keep" } } };

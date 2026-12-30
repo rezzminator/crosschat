@@ -21,6 +21,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/address"
 	"github.com/rezzminator/crosschat/internal/doctor"
 	"github.com/rezzminator/crosschat/internal/engine"
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/paths"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/tools"
@@ -90,6 +91,9 @@ func usage() string {
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, version string) int {
 	if self, err := os.Executable(); err == nil { // without it Codex screens start with no server of their own
 		engine.Self = self
+	}
+	if err := engine.LeaveOMPShell(); err != nil {
+		jsonlog.Error("cli", "the marks of an omp shell stay in the environment", "error", err.Error())
 	}
 	defer engine.Linger() // the one exit of every command, a cancelled one's too
 	return run(ctx, env{stdin: stdin, stdout: stdout, stderr: stderr, version: version}, args)

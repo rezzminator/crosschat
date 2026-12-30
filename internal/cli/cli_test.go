@@ -41,7 +41,7 @@ func TestRunRefusesWhatItCannotParse(t *testing.T) {
 		{[]string{"status"}, "crosschat status: status takes 1 argument(s), got 0\nusage: crosschat status CHAT [--json] [--summary] [--ask] [--engine claude|codex] [--model M]\n"},
 		{[]string{"call", "a", "b", "--wait", "soon"}, "crosschat call: --wait \"soon\" is not a number of seconds\n"},
 		{[]string{"whoami"}, "crosschat: this process runs inside no chat crosschat knows; name one with --chat\n"},
-		{[]string{"watch", "--engine", "vim", "--host-pid", "1"}, "crosschat watch: unknown engine \"vim\" (want claude, codex or opencode)\n"},
+		{[]string{"watch", "--engine", "vim", "--host-pid", "1"}, "crosschat watch: unknown engine \"vim\" (want claude, codex, opencode or omp)\n"},
 		{[]string{"watch", "--engine", "opencode", "--host-pid", "x"}, "crosschat watch: --host-pid \"x\" is not a process id\n"},
 		{[]string{"tool", "--list", "ls"}, "crosschat tool --list takes no tool name\n"},
 	} {

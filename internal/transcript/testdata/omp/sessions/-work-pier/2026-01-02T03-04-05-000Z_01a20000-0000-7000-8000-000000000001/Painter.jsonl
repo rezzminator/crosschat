@@ -1,0 +1,3 @@
+{"type":"title","v":1,"title":"Painter","source":"user","updatedAt":"2026-01-02T03:04:20.000Z","pad":"                                                                                                                                                       "}
+{"type":"session","version":3,"id":"01a20000-0000-7000-8000-000000000002","timestamp":"2026-01-02T03:04:06.000Z","cwd":"/work/pier"}
+{"type":"message","id":"00000001","parentId":null,"timestamp":"2026-01-02T03:04:06.500Z","message":{"role":"user","content":[{"type":"text","text":"Please paint the pier green"}],"attribution":"agent"}}

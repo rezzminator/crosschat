@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { logger } from "./log.js";
 
 const LAUNCHER = fileURLToPath(new URL("./libexec/crosschat", import.meta.url));
 const PLACEHOLDER_TITLE = "New session - ";
@@ -24,66 +25,7 @@ const SHOW_EVERY_MS = 500;
 const COMMANDS_DIR = fileURLToPath(new URL("./commands/", import.meta.url));
 const UNSUPPORTED = /^([2-9]|\d{2,})\./; // package.json engines.opencode <2.0.0; 2.x changes the plugin interface
 
-// logDir follows the plugin logging law, as internal/paths.LogDir does:
-// $PLUGIN_LOG_DIR/crosschat, else {state}/logs; no home and no override is "" (logging off).
-function logDir() {
-  if (process.env.PLUGIN_LOG_DIR) return path.join(process.env.PLUGIN_LOG_DIR, "crosschat");
-  if (process.env.CROSSCHAT_STATE) return path.join(process.env.CROSSCHAT_STATE, "logs");
-  if (process.env.XDG_STATE_HOME) return path.join(process.env.XDG_STATE_HOME, "crosschat", "logs");
-  return os.homedir() ? path.join(os.homedir(), ".local", "state", "crosschat", "logs") : "";
-}
-
-const LEVEL_FILES = { error: "errors.jsonl", warning: "warnings.jsonl", info: "info.jsonl" };
-const ROW_MAX_BYTES = 4096;
-const CAP_BYTES = 20971520;
-const KEEP = 5;
-const VERSION = (() => {
-  try {
-    return JSON.parse(fs.readFileSync(fileURLToPath(new URL("./package.json", import.meta.url)), "utf8")).version || "unknown";
-  } catch {
-    return "unknown";
-  }
-})();
-
-// log appends one row of the plugin logging law to its level file, rotating
-// it past 20 MiB; the TUI owns stdout and stderr, so nothing reaches the screen.
-function log(level, msg, fields = {}) {
-  try {
-    const dir = logDir();
-    if (!dir) return;
-    const { session, ...detail } = fields;
-    const row = { ts: new Date().toISOString(), plugin: "crosschat", version: VERSION, level, event: "opencode-plugin", msg, where: "opencode.js" };
-    if (session) row.session = String(session);
-    row.detail = { pid: process.pid, ...detail };
-    let line = JSON.stringify(row);
-    if (Buffer.byteLength(line) + 1 > ROW_MAX_BYTES) {
-      row.detail = { pid: process.pid, cut: true };
-      row.msg = msg.slice(0, 1024);
-      line = JSON.stringify(row);
-    }
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const file = path.join(dir, LEVEL_FILES[level] || LEVEL_FILES.info);
-    let size = 0;
-    try {
-      size = fs.statSync(file).size;
-    } catch {
-      // no file yet
-    }
-    if (size > CAP_BYTES) {
-      for (let i = KEEP - 1; i >= 1; i--) {
-        try {
-          fs.renameSync(`${file}.${i}`, `${file}.${i + 1}`);
-        } catch {
-          // a missing generation is fine
-        }
-      }
-      fs.renameSync(file, `${file}.1`);
-    }
-    fs.appendFileSync(file, line + "\n", { mode: 0o600 });
-  } catch {
-    // a log that cannot be written never fails the engine
-  }
-}
+const log = logger("opencode-plugin", "opencode.js");
 
 // run executes the launcher (which honours CROSSCHAT_BIN) with args and input and resolves its stdout.
 function run(args, input, timeoutMs) {

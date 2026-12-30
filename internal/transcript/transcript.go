@@ -1,10 +1,11 @@
 // Package transcript reads what a chat said, from each engine's own store: a
-// Claude Code session file, a Codex rollout, OpenCode's SQLite database.
+// Claude Code session file, a Codex rollout, OpenCode's SQLite database, an omp
+// session file.
 //
 //   - Entry, Source, Hit, Reader, For, OpenPath, ErrNotFound: this file.
 //   - Condensed, Render, Truncate, ExcerptNeedles: this file, the text side.
-//   - jsonl.go: the file source and the searches Claude Code and Codex share.
-//   - claude.go, codex.go, opencode.go: one Reader per engine.
+//   - jsonl.go: the file source and the searches Claude Code, Codex and omp share.
+//   - claude.go, codex.go, opencode.go, omp.go: one Reader per engine.
 //   - facts.go: Facts, what a transcript says about the run; TailLines; the Codex and OpenCode store lookups.
 //   - turns.go: OpenTurns, the marks of a chat's turns: the text's arrival, a person's prompts, final answers.
 //   - follow.go: Follow, the stream loop with its grep -C window.
@@ -89,7 +90,7 @@ type Reader interface {
 var ErrNotFound = errors.New("no transcript")
 
 // Engines are the engines with a Reader, in listing order.
-var Engines = []string{"claude", "codex", "opencode"}
+var Engines = []string{"claude", "codex", "opencode", "omp"}
 
 // For is the Reader of engine name.
 func For(name string) (Reader, error) {
@@ -100,12 +101,14 @@ func For(name string) (Reader, error) {
 		return codexReader{}, nil
 	case "opencode":
 		return opencodeReader{}, nil
+	case "omp":
+		return ompReader{}, nil
 	}
-	return nil, fmt.Errorf("unknown engine %q (want claude, codex or opencode)", name)
+	return nil, fmt.Errorf("unknown engine %q (want claude, codex, opencode or omp)", name)
 }
 
 // OpenPath opens a transcript file by its path: a Codex rollout by its name,
-// any other .jsonl as a Claude Code session.
+// an omp session by its first line, any other .jsonl as a Claude Code session.
 func OpenPath(path string) (Source, string, error) {
 	if filepath.Ext(path) != ".jsonl" {
 		return nil, "", fmt.Errorf("%s is not a transcript file (.jsonl)", path)
@@ -116,6 +119,11 @@ func OpenPath(path string) (Source, string, error) {
 	}
 	if err := statFile(path); err != nil {
 		return nil, "", err
+	}
+	if engine == "claude" {
+		if _, err := ReadOMPMeta(path); err == nil {
+			engine, parse = "omp", ompEntries
+		}
 	}
 	return &fileSource{path: path, parse: parse}, engine, nil
 }

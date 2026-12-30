@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Live proof: real Claude Code, Codex and OpenCode sessions, each under its own private tmux server, sharing one
+# Live proof: real Claude Code, Codex, OpenCode and omp sessions, each under its own private tmux server, sharing one
 # scratch crosschat state; asserts on the registry database itself.
-# Usage: scripts/live-proof.sh {claude|codex|opencode|matrix|lifecycle|lifecycle-codex|lifecycle-herdr|lifecycle-opencode|messaging|module|join|delivery|delivery-claude|delivery-codex|delivery-opencode|full}
+# Usage: scripts/live-proof.sh {claude|codex|opencode|omp|matrix|lifecycle|lifecycle-codex|lifecycle-herdr|lifecycle-opencode|lifecycle-omp|messaging|module|join|delivery|delivery-claude|delivery-codex|delivery-opencode|delivery-omp|full}
 #   one engine: start it, send it a message from the shell, wait for its answer.
-#   matrix: all three; every ordered engine pair sends a ping that the receiver answers back through crosschat;
+#   matrix: every engine, omp only when OMP_MODEL and OMP_KEY_VAR are set; every ordered engine pair sends a ping that the receiver answers back through crosschat;
 #   one busy receiver per engine; one ended Codex receiver gets its mail queued and delivered on resume.
 #   lifecycle: Claude Code chats crosschat itself starts, shows, drives, reloads, forks and stops, in a tmux server
 #   of its own and headless, then the same on Codex (lifecycle-codex runs only that; lifecycle-opencode runs only the OpenCode one: a pane chat with the plugin, named,
@@ -12,9 +12,13 @@
 #   join: a Claude Code and a Codex chat started before crosschat is installed in their homes, found, messaged and joined.
 #   delivery: per engine, 10 messages to a fresh, an idle, a busy and an interrupted chat, each counted in the engine's own
 #   transcript (exactly once), and no key typed into any pane meanwhile. delivery-{engine} runs one engine.
+#   lifecycle-omp: the omp chats crosschat itself starts: a pane chat named, asked for an approval, interrupted, killed,
+#   then a headless one, its branch and its open in a window, and a start that would change omp's context, refused.
+#   omp's input looks as its settings say, so this script types no prompt into it: a prompt comes as a message.
 #   lifecycle-herdr: the lifecycle proof (Claude Code, then Codex) in Herdr panes, on a Herdr server of its own.
-# Env: LIVE_PROOF_DIR (default /tmp/crosschat/live-proof/{run}), CODEX_BIN, OPENCODE_BIN (default: the command on
-#   PATH), CODEX_MODEL, OPENCODE_MODEL, CLAUDE_MODEL, LIVE_PROOF_KEEP=1 keeps the scratch homes.
+# Env: LIVE_PROOF_DIR (default /tmp/crosschat/live-proof/{run}), CODEX_BIN, OPENCODE_BIN, OMP_BIN (default: the
+#   command on PATH), CODEX_MODEL, OPENCODE_MODEL, CLAUDE_MODEL, OMP_MODEL (provider/model, no default), OMP_KEY_VAR (the
+#   name of the variable of this environment that holds the provider's API key, such as OPENCODE_API_KEY), LIVE_PROOF_KEEP=1 keeps the scratch homes.
 # Every engine runs with HOME and its config home inside the run's scratch folder, so none of the operator's settings,
 # sessions or config is opened by it. Read of the operator's, read-only: Claude Code's login (its access token alone,
 # through scripts/claude-signin.sh), Codex's auth.json (copied without its refresh token), and settings.json's sha256
@@ -26,16 +30,26 @@ set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 mode=${1:-matrix}
-case $mode in claude|codex|opencode|matrix|lifecycle|lifecycle-codex|lifecycle-herdr|lifecycle-opencode|messaging|module|join|delivery|delivery-claude|delivery-codex|delivery-opencode|full) ;; *) sed -n '4,16p' "$0" >&2; exit 2 ;; esac
+case $mode in claude|codex|opencode|omp|matrix|lifecycle|lifecycle-codex|lifecycle-herdr|lifecycle-opencode|lifecycle-omp|messaging|module|join|delivery|delivery-claude|delivery-codex|delivery-opencode|delivery-omp|full) ;; *) sed -n '4,19p' "$0" >&2; exit 2 ;; esac
 
 run=$(date -u +%Y%m%dT%H%M%SZ)-$$
 root=${LIVE_PROOF_DIR:-/tmp/crosschat/live-proof/$run}
 codex_bin=${CODEX_BIN:-$(command -v codex || echo /opt/homebrew/bin/codex)}
 opencode_bin=${OPENCODE_BIN:-$(command -v opencode || echo "$HOME/.opencode/bin/opencode")}
+omp_bin=${OMP_BIN:-$(command -v omp || echo "$HOME/.local/bin/omp")}
 claude_model=${CLAUDE_MODEL:-haiku}
+# omp signs in with an API key alone: its own login is never read. The key is taken here, before the scrub below.
+omp_model=${OMP_MODEL:-} omp_key_var=${OMP_KEY_VAR:-} omp_key=
+if [ -n "$omp_key_var" ]; then
+  [[ $omp_key_var =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "live-proof: OMP_KEY_VAR is no variable name" >&2; exit 1; }
+  omp_key=${!omp_key_var:-}
+fi
+omp_on=
+[ -z "$omp_model" ] || [ -z "$omp_key" ] || omp_on=1
+case $mode in omp|lifecycle-omp|delivery-omp) [ -n "$omp_on" ] || { echo "live-proof: omp needs OMP_MODEL, and OMP_KEY_VAR naming a variable that holds the provider's API key; nothing is started" >&2; exit 1; } ;; esac
 # The operator's homes, read only as the header says; the newest installed Claude Code is found while HOME is still theirs.
 real_home=$HOME real_claude=${CLAUDE_CONFIG_DIR:-$HOME/.claude} real_codex=${CODEX_HOME:-$HOME/.codex}
-claude_real=$(vdir=$HOME/.local/share/claude/versions; for p in "$vdir"/*; do n=${p##*/}; [[ $n =~ ^[0-9]+(\.[0-9]+)*$ ]] && printf '%s\n' "$n"; done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
+claude_real=$(vdir=$HOME/.local/share/claude/versions; for p in "$vdir"/*; do n=${p##*/}; [[ ! $n =~ ^[0-9]+(\.[0-9]+)*$ ]] || printf '%s\n' "$n"; done | sort -t. -k1,1n -k2,2n -k3,3n | tail -1)
 claude_real=${claude_real:+$real_home/.local/share/claude/versions/$claude_real}
 need_claude=
 case $mode in claude|matrix|full|lifecycle|lifecycle-herdr|messaging|module|join|delivery|delivery-claude) need_claude=1 ;; esac
@@ -68,7 +82,7 @@ term=tmux
 [ "$mode" != lifecycle-herdr ] || term=herdr
 
 # ---- the scratch homes: from here on HOME and every engine's config home lie under $root ----
-for v in $(compgen -e); do case $v in XDG_*|CLAUDE*|ANTHROPIC_*|CODEX_HOME|CODEX_THREAD_ID|OPENCODE_CONFIG*|CROSSCHAT_SESSION) unset "$v" ;; esac; done
+for v in $(compgen -e); do case $v in XDG_*|CLAUDE*|ANTHROPIC_*|CODEX_HOME|CODEX_THREAD_ID|OPENCODE_CONFIG*|CROSSCHAT_SESSION|OMPCODE|OMP_*|PI_*) unset "$v" ;; esac; done
 scratch_home=$root/home claude_home=$root/claude-home
 (umask 077; mkdir -p "$scratch_home" "$claude_home")
 export HOME=$scratch_home CLAUDE_CONFIG_DIR=$claude_home PATH="$root/bin:$PATH"
@@ -131,6 +145,7 @@ started=()
 
 type_in() { # engine text
   ready "$1" 60 || return 1
+  [ "$1" != omp ] || { omp_told "$(chat_of omp)" "$2"; return; }
   if tmux -L "${sock[$1]}" send-keys -t chat -l "$2" && sleep 1 && tmux -L "${sock[$1]}" send-keys -t chat Enter; then
     # A loaded host's screen can take the Enter for part of a paste: the last prompt line then still holds the text.
     for _ in 1 2 3; do
@@ -258,6 +273,47 @@ EOF
   started+=(opencode)
 }
 
+# omp_home_setup: the scratch home's omp agent folder, past its first run, its API key in the .env file omp reads
+# (mode 0600, removed with the run), so the key is in no argument.
+omp_home_setup() {
+  local home=$scratch_home/.omp/agent
+  [ ! -f "$home/config.yml" ] || return 0
+  [ -x "$omp_bin" ] || { fail "omp: $omp_bin is no program"; return 1; }
+  (umask 077; mkdir -p "$home"; printf '%s=%s\n' "$omp_key_var" "$omp_key" >"$home/.env")
+  cat >"$home/config.yml" <<EOF
+startup:
+  setupWizard: false
+  showSplash: false
+  checkUpdate: false
+EOF
+}
+
+# start_omp: omp in a tmux pane of its own, as a person starts it with the extension.
+start_omp() {
+  local d=$root/omp
+  omp_home_setup || return 1
+  mkdir -p "$d/ws"
+  [ -d "$d/ws/.git" ] || git -C "$d/ws" init -q
+  ws[omp]=$(cd "$d/ws" && pwd -P)
+  sock[omp]=lp-omp-$$
+  cat >"$d/launch.sh" <<EOF
+#!/bin/bash
+cd ${ws[omp]} || exit 1
+exec env -i HOME=$HOME PATH=$root/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin USER=$USER TERM=xterm-256color LANG=en_US.UTF-8 \\
+  CROSSCHAT_BIN=$bin CROSSCHAT_STATE=$state PLUGIN_LOG_DIR=$root/logs TMUX=\$TMUX TMUX_PANE=\$TMUX_PANE \\
+  $omp_bin --model $omp_model -e $repo/plugins/crosschat/omp.js
+EOF
+  chmod +x "$d/launch.sh"
+  tmux -L "${sock[omp]}" new-session -d -s chat -x 200 -y 50 "$d/launch.sh"
+  started+=(omp)
+}
+# omp_told CHAT TEXT: a prompt for an omp chat, as a message.
+omp_told() {
+  "$bin" call "$1" "$2" >>"$root/proof.log" 2>&1 && return 0
+  fail "omp: a message to $1 was refused"
+  return 1
+}
+
 stop_sessions() {
   local e
   for e in "${started[@]}"; do tmux -L "${sock[$e]}" kill-server 2>/dev/null || true; done
@@ -272,9 +328,11 @@ stop_all() {
   own=$(ps -o pgid= -p $$ | tr -d ' ')
   for i in $(seq 1 15); do
     sleep 1
-    left=$(run_processes | awk -v g="$own" '$2 != g { print $1 }')
+    left=$(run_processes | awk -v g="$own" '$2 != g && $4 != "__omp_worker_daemon" { print $1 }')
     [ -z "$left" ] && break
   done
+  # omp's own per-user daemon outlives its chats by minutes; this run's, known by its scratch HOME, is stopped here
+  for i in $(run_processes | awk '$4 == "__omp_worker_daemon" { print $1 }'); do kill "$i" 2>/dev/null || true; done
   if [ -n "$left" ]; then
     fail "processes of the run outlived it, and are killed: $(for i in $left; do ps -o pid=,args= -p "$i" | cut -c1-160; done | tr '\n' '|')"
     for i in $left; do kill -KILL "$i" 2>/dev/null || true; done
@@ -282,7 +340,7 @@ stop_all() {
     pass "no process of the run left"
   fi
   # The login copies go whatever happens; the homes with their transcripts stay only when asked.
-  rm -f "$root/codex/enginehome/auth.json" "$root/lifecycle/codex-home/auth.json" "$root/delivery/codex-home/auth.json"
+  rm -f "$root/codex/enginehome/auth.json" "$root/lifecycle/codex-home/auth.json" "$root/delivery/codex-home/auth.json" "$scratch_home/.omp/agent/.env"
   if [ -n "$need_claude" ] && ! "${signin[@]}" token >/dev/null; then fail "sign-in: the access token cannot be read, so the files were not searched"; fi
   if [ -n "$need_claude" ] && grep -rqF -D skip -f <("${signin[@]}" token) "$root" 2>/dev/null; then fail "sign-in: the access token is in a file under $root"; fi
   [ -n "${LIVE_PROOF_KEEP:-}" ] || rm -rf "$scratch_home" "$claude_home" "$root/codex/enginehome" "$root/lifecycle/codex-home" "$root/delivery/codex-home"
@@ -352,6 +410,12 @@ screen_of() { if [ -n "${2:-}" ]; then cx capture "$2" --tail 30; else tmux -L "
 ready() {
   local e=$1 chat=${3:-} deadline=$((SECONDS + $2)) screen='' seen=''
   local who=$e${chat:+ $chat}
+  if [ "$e" = omp ]; then # its input is not told from its screen: its extension reported it, and it is idle
+    if [ -n "$chat" ]; then state_in "$chat" idle "$2" && return 0
+    else poll "$2" "select 1 from chat where engine='omp' and directory=$(sqlq "${ws[omp]}") and state='idle'" >/dev/null && return 0; fi
+    fail "$who: not recorded as idle within $2 s. The screen: $(screen_of omp "$chat" | grep -v '^ *$' | tail -25 | tr '\n' '|')"
+    return 1
+  fi
   while [ $SECONDS -lt "$deadline" ]; do
     if ! screen=$(screen_of "$e" "$chat"); then fail "$who: its terminal is gone before its input showed; nothing was typed"; return 1; fi
     if input_shown "$e" <<<"$screen"; then
@@ -368,6 +432,7 @@ ready() {
 # say ENGINE CHAT TEXT: types a line into a chat crosschat started, once its own input is on screen.
 say() {
   ready "$1" 60 "$2" || return 1
+  [ "$1" != omp ] || { omp_told "$2" "$3"; return; }
   cx keys --literal "$2" "$3" >/dev/null && sleep 1 && cx keys "$2" Enter >/dev/null && return 0
   fail "$1: crosschat keys could not type into $2"
   return 1
@@ -409,7 +474,11 @@ shell_round_trip() { # engine
 pair() { # sender receiver
   local a=$1 b=$2 ping=PING-$1-$2-$$ pong=PONG-$2-$1-$$
   local body="$ping. Reply now: use your crosschat call tool to send the chat named ${name[$a]} the message $pong, then end your turn."
-  type_in "$a" "Use your crosschat call tool (not a shell command) exactly once, with to=\"${name[$b]}\" and message=\"$body\". Do not wait for an answer. Then end your turn with the word sent." || return 0
+  # omp's model has no crosschat tool, only the command: who calls is then known from omp's shell alone.
+  [ "$b" != omp ] || body="$ping. Reply now: run the shell command crosschat call ${name[$a]} $pong and then end your turn."
+  local ask="Use your crosschat call tool (not a shell command) exactly once, with to=\"${name[$b]}\" and message=\"$body\". Do not wait for an answer. Then end your turn with the word sent."
+  [ "$a" != omp ] || ask="Run this shell command exactly once: crosschat call ${name[$b]} '$body' . Then end your turn with the word sent."
+  type_in "$a" "$ask" || return 0
   if delivered "$ping" 180; then pass "$a -> $b: ping delivered"; else fail "$a -> $b: ping not delivered ($(q "select from_chat, delivered_at, attempts, failed_reason from message where body like $(sqlq "%$ping%")"))"; return; fi
   # The ping's body names the pong word too: the pong is the message sent by b to a.
   if delivered "$pong" 240 "and from_chat=$(sqlq "$(chat_named "${name[$b]}")") and to_chat=$(sqlq "$(chat_named "${name[$a]}")")"; then pass "$b -> $a: pong delivered back"; else fail "$b -> $a: pong not delivered back"; fi
@@ -913,6 +982,80 @@ lifecycle_opencode() {
   check "opencode: kill of an idle headless chat ends it at once" test "$(col "$fork" "state || ' ' || end_reason")" = "ended killed"
 }
 
+lifecycle_omp() {
+  local ws=$root/lifecycle/omp-ws pane=$tag-mpane head=$tag-mhead fork=$tag-mfork id sid out pid
+  omp_home_setup || return 0
+  mkdir -p "$ws" && ws=$(cd "$ws" && pwd -P)
+  [ -d "$ws/.git" ] || git -C "$ws" init -q
+  local args=(--model "$omp_model" --bin "$omp_bin")
+
+  # omp keeps its own context: a start that would change it is refused by name.
+  out=$("${clean[@]}" "$bin" new --engine omp --name "$tag-mrefused" --directory "$ws" --terminal tmux "${args[@]}" -- --system-prompt "Be brief." 2>&1 || true)
+  check "omp: a system prompt of its own is refused: $out" grep -q 'omp cannot start with --system-prompt' <<<"$out"
+
+  # A pane chat: new on tmux with a prompt; crosschat's own copy of the extension reports it under the minted chat.
+  cx new --engine omp --name "$pane" --directory "$ws" --terminal tmux "${args[@]}" "Reply with the single word PANE-READY." -- --approval-mode always-ask >>"$root/proof.log" || fail "lifecycle omp: new on tmux refused"
+  first "omp: new on tmux answers its prompt" answered "$pane" PANE-READY 180 || return 0
+  id=$(col "$pane" chat_id)
+  check "omp: the pane chat is bound to a real session" test "$(col "$pane" "session_id not like 'pending:%' and hosting = 'pane'")" = 1
+
+  # name: op rename sets the session's own title through the extension.
+  out=$(cx name "$tag-mrenamed" --chat "$id" || true)
+  check "omp: name sets the engine's title: $out" bash -c 'grep -q "title is set too" <<<"$1"' _ "$out"
+
+  # waiting: an approval dialog is a waiting chat until it is answered; its first choice is Approve.
+  say omp "$tag-mrenamed" "Run the shell command: echo WAIT-OK" || return 0
+  first "omp: an approval makes the chat waiting for permission" state_waiting "$id" || return 0
+  cx keys "$tag-mrenamed" Enter >/dev/null
+  check "omp: answering the approval ends the wait and the turn answers" answered "$tag-mrenamed" WAIT-OK 120
+
+  # Interrupt: the extension aborts the turn and answers once the session is idle; the mail follows.
+  say omp "$tag-mrenamed" "Run the shell command: sleep 120 . Then answer with the word SLEPT." || return 0
+  first "omp: the long command asks too" state_waiting "$id" || return 0
+  cx keys "$tag-mrenamed" Enter >/dev/null
+  if state_in "$tag-mrenamed" busy 60; then
+    pid=$(col "$tag-mrenamed" host_pid)
+    q "insert into message(to_chat, from_chat, from_label, body, awaits_answer, created_at, after_id, interrupt, schedule_id) values ($(sqlq "$id"), '', 'live-proof', 'Stop the sleep. Answer with the single word INTERRUPTED.', 0, $(date +%s)000, 0, 1, 0)"
+    check "omp: an interrupt message stops the busy turn and is answered" answered "$tag-mrenamed" INTERRUPTED 120
+    check "omp: the interrupted host process lives on" bash -c 'ps -p "$1" >/dev/null' _ "$pid"
+  else
+    fail "lifecycle omp: the pane chat never showed busy"
+  fi
+
+  # kill: omp is stopped through its own exit.
+  pid=$(col "$tag-mrenamed" host_pid)
+  cx kill "$tag-mrenamed" >>"$root/proof.log"
+  poll 90 "select 1 from chat where chat_id=$(sqlq "$id") and state='ended'" >/dev/null || true
+  check "omp: kill ends the chat as killed" test "$(col "$tag-mrenamed" end_reason)" = killed
+  check "omp: the killed chat's process is gone" bash -c '! ps -p "$1" >/dev/null' _ "$pid"
+
+  # A headless chat: each message is one omp -p turn.
+  cx new --engine omp --name "$head" --directory "$ws" --terminal none "${args[@]}" "Reply with the single word HEAD-OK." >>"$root/proof.log" || fail "lifecycle omp: new headless refused"
+  check "omp: new headless answers its prompt" answered "$head" HEAD-OK 180
+  check "omp: the headless chat is idle between turns, its session real" test "$(col "$head" "state || ' ' || hosting || ' ' || prompt_count || ' ' || (session_id not like 'pending:%')")" = "idle headless 1 1"
+  sid=$(col "$head" session_id)
+  cx call "$head" "Reply with the single word HEAD-TWO." >>"$root/proof.log"
+  check "omp: a message to the headless chat runs a resumed turn" answered "$head" HEAD-TWO 180
+  check "omp: the resumed turn kept the session" test "$(col "$head" session_id)" = "$sid"
+
+  cx branch --chat "$head" --name "$fork" --terminal none "Which two words did you answer before? Reply with them joined by a plus sign." >>"$root/proof.log" || fail "lifecycle omp: branch refused"
+  check "omp: a headless branch forks the conversation" answered "$fork" HEAD-OK+HEAD-TWO 180
+  check "omp: the fork has its own session and its parent" test "$(col "$fork" "session_id != '$sid' and parent_chat = $(sqlq "$(col "$head" chat_id)")")" = 1
+
+  # open the headless chat in a window: omp --resume {session}; end stops it.
+  pid=$(col "$head" host_pid)
+  cx open "$head" >>"$root/proof.log" || fail "lifecycle omp: open of the headless chat refused"
+  check "omp: open moved the headless chat into a pane" test "$(col "$head" hosting)" = pane
+  poll 120 "select 1 from chat where name=$(sqlq "$head") and state='idle' and host_pid not in (0, ${pid:-0})" >/dev/null || fail "lifecycle omp: the opened chat's process never started"
+  cx call "$head" "Reply with the single word OPENED-OK." >>"$root/proof.log"
+  check "omp: the opened chat answers in its pane" answered "$head" OPENED-OK 180
+  cx end "$head" >>"$root/proof.log"
+  check "omp: end ends the chat as ended" test "$(col "$head" "state || ' ' || end_reason")" = "ended ended"
+  cx kill "$fork" >>"$root/proof.log"
+  check "omp: kill of an idle headless chat ends it at once" test "$(col "$fork" "state || ' ' || end_reason")" = "ended killed"
+}
+state_waiting() { poll 90 "select 1 from chat where chat_id=$(sqlq "$1") and state='waiting' and waiting_for='permission'" >/dev/null; }
+
 # ---- delivery: what each engine's own interface takes, told from its own transcript and from every tmux call ----
 # told ENGINE CHAT: the person's prompts the engine itself holds for the chat, as text.
 told() {
@@ -922,6 +1065,7 @@ told() {
     claude) find "$claude_home/projects" -name "$sid.jsonl" -exec cat {} + | jq -r 'select((.type == "user" and .isSidechain != true) or (.type == "attachment" and .attachment.type == "queued_command")) | (.message.content // .attachment.prompt) | if type == "string" then . else .[] | .text? // empty end' ;;
     codex) find "$root/delivery/codex-home/sessions" -name "*$sid.jsonl" -exec cat {} + | jq -r 'select(.type == "response_item" and .payload.role == "user") | .payload.content[].text? // empty' ;;
     opencode) sqlite3 "$scratch_home/.local/share/opencode/opencode.db" "select json_extract(p.data, '$.text') from part p join message m on m.id = p.message_id where p.session_id = $(sqlq "$sid") and json_extract(m.data, '$.role') = 'user' and json_extract(p.data, '$.type') = 'text'" ;;
+    omp) find "$scratch_home/.omp/agent/sessions" -name "*_$sid.jsonl" -exec cat {} + | jq -r 'select(.type == "message" and .message.role == "user") | .message.content | if type == "string" then . else .[] | .text? // empty end' ;;
   esac
 }
 # state_in CHAT STATE SECONDS
@@ -932,7 +1076,7 @@ each_once() {
   want=$(for i in $(seq 10); do echo "1 MARK-$kind-$i"; done | sort)
   while [ $SECONDS -lt $deadline ]; do
     got=$(told "$e" "$n" | grep -oE "MARK-$kind-[0-9]+" | sort | uniq -c | sed 's/^ *//' | sort || true)
-    if [ "$(wc -l <<<"$got")" = 10 ] && state_in "$n" idle 5; then break; fi
+    if [ "$(grep -c . <<<"$got")" = 10 ] && state_in "$n" idle 5; then break; fi
     sleep 2
   done
   sleep 3 # a second copy would come from a retry
@@ -958,6 +1102,8 @@ delivery() { # ENGINE
       cx new --engine codex --name "$n" --directory "$ws" --home "$root/delivery/codex-home" --terminal tmux --model "$codex_model" --bin "$codex_bin" -- --dangerously-bypass-hook-trust --disable memories ;;
     opencode) opencode_warm || return 0
       cx new --engine opencode --name "$n" --directory "$ws" --terminal tmux --env "OPENCODE_CONFIG_CONTENT={\"plugin\":[\"file://$repo/plugins/crosschat/opencode.js\"]}" --model "$opencode_model" --bin "$opencode_bin" ;;
+    omp) omp_home_setup || return 0
+      cx new --engine omp --name "$n" --directory "$ws" --terminal tmux --model "$omp_model" --bin "$omp_bin" ;;
   esac >>"$root/proof.log" || { fail "delivery $e: new refused"; return 0; }
   ready "$e" 90 "$n" || return 0
   : >"$root/typed"
@@ -985,7 +1131,7 @@ case $mode in delivery*)
   tmux_real=$(command -v tmux)
   { echo '#!/bin/bash'; printf 'case " $* " in *" send-keys "*|*" paste-buffer "*|*" set-buffer "*|*" load-buffer "*) printf "%%s\\n" "$*" >>%q ;; esac\nexec %q "$@"\n' "$root/typed" "$tmux_real"; } >"$root/bin/tmux"
   chmod 700 "$root/bin/tmux"
-  case $mode in delivery) for e in claude codex opencode; do delivery "$e"; done ;; *) delivery "${mode#delivery-}" ;; esac
+  case $mode in delivery) for e in claude codex opencode ${omp_on:+omp}; do delivery "$e"; done ;; *) delivery "${mode#delivery-}" ;; esac
   exit 0 ;;
 esac
 
@@ -998,6 +1144,10 @@ if [ "$mode" = lifecycle-opencode ]; then
   lifecycle_opencode
   exit 0
 fi
+if [ "$mode" = lifecycle-omp ]; then
+  lifecycle_omp
+  exit 0
+fi
 
 if [ "$mode" = lifecycle ] || [ "$mode" = lifecycle-codex ] || [ "$mode" = lifecycle-herdr ]; then
   [ "$mode" != lifecycle-herdr ] || herdr_start || exit 1
@@ -1007,7 +1157,8 @@ if [ "$mode" = lifecycle ] || [ "$mode" = lifecycle-codex ] || [ "$mode" = lifec
   exit 0
 fi
 
-engines=(claude codex opencode)
+engines=(claude codex opencode ${omp_on:+omp})
+[ -n "$omp_on" ] || case $mode in matrix|full) log "NOTE omp is left out: OMP_MODEL and OMP_KEY_VAR are not both set" ;; esac
 [ "$mode" = full ] && mode=matrix && full=1
 [ "$mode" = matrix ] || engines=("$mode")
 up=()
@@ -1018,13 +1169,13 @@ for e in "${engines[@]}"; do [ -n "${name[$e]:-}" ] && shell_round_trip "$e"; do
 
 if [ "$mode" = matrix ]; then
   listed=$("$bin" ls --all --json 2>>"$root/proof.log" | jq -r '[.chats[] | select(.name | startswith("'"$tag"'")) | .engine] | sort | unique | join(",")' || true)
-  [ "$listed" = "claude,codex,opencode" ] && pass "crosschat ls lists all three engines" || fail "crosschat ls lists engines '$listed'"
-  for a in claude codex opencode; do
-    for b in claude codex opencode; do
+  [ "$listed" = "$(printf '%s\n' "${engines[@]}" | sort | paste -sd, -)" ] && pass "crosschat ls lists every engine: $listed" || fail "crosschat ls lists engines '$listed'"
+  for a in "${engines[@]}"; do
+    for b in "${engines[@]}"; do
       [ "$a" = "$b" ] || [ -z "${name[$a]:-}" ] || [ -z "${name[$b]:-}" ] || pair "$a" "$b"
     done
   done
-  for e in claude codex opencode; do [ -n "${name[$e]:-}" ] && busy "$e"; done
+  for e in "${engines[@]}"; do [ -n "${name[$e]:-}" ] && busy "$e"; done
   [ -n "${name[codex]:-}" ] && ended_codex
   report=$("$bin" doctor 2>&1 || true)
   printf '%s\n' "$report" >>"$root/proof.log"
@@ -1032,6 +1183,6 @@ if [ "$mode" = matrix ]; then
   [ -z "$bad" ] && pass "doctor clean" || fail "doctor: $(tr '\n' '|' <<<"$bad")"
 fi
 
-[ -z "${full:-}" ] || { stop_sessions; lifecycle; lifecycle_codex; lifecycle_opencode; messaging; module; join_mode; }
+[ -z "${full:-}" ] || { stop_sessions; lifecycle; lifecycle_codex; lifecycle_opencode; [ -z "$omp_on" ] || lifecycle_omp; messaging; module; join_mode; }
 log "messages: $(q "select count(*), sum(delivered_at>0) from message")"
 exit 0

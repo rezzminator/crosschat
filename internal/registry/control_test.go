@@ -37,8 +37,8 @@ func TestOpenMigratesASchema1Database(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	if n, err := r.Schema(ctx); err != nil || n != 5 {
-		t.Fatalf("Schema() after migrating %s = %d, %v; want 5", path, n, err)
+	if n, err := r.Schema(ctx); err != nil || n != 6 {
+		t.Fatalf("Schema() after migrating %s = %d, %v; want 6", path, n, err)
 	}
 	c, err := r.Get(ctx, "c1")
 	if err != nil || c.Hosting != "pane" || c.Terminal != "" || c.KillAt != 0 || c.KilledAt != 0 {
@@ -459,4 +459,53 @@ func errText(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+// Schema 6 widens what the engine column takes. The rows of a schema 5 file stay, and a connection that had it open
+// reads the new rule.
+func TestOpenLetsAnOlderDatabaseHoldOmpChats(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "crosschat.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for i, m := range migrations[:5] {
+		if _, err := db.Exec(m); err != nil {
+			t.Fatalf("schema %d: %v", i+1, err)
+		}
+	}
+	const insert = "INSERT INTO chat(chat_id, engine, session_id, origin, state, born_at, updated_at) VALUES (?, ?, ?, 'started', 'idle', 1, 1)"
+	if _, err := db.Exec("INSERT INTO meta(key, value) VALUES ('schema', '5')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(insert, "c1", "opencode", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(insert, "c0", "omp", "s0"); err == nil {
+		t.Fatal("schema 5 took an omp chat; the migration proves nothing")
+	}
+	r, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if c, err := r.Record(ctx, Event{Kind: Start, Engine: "omp", SessionID: "s2"}); err != nil || c.Engine != "omp" {
+		t.Fatalf("Record of an omp chat = %+v, %v", c, err)
+	}
+	if c, err := r.Get(ctx, "c1"); err != nil || c.Engine != "opencode" || c.SessionID != "s1" {
+		t.Fatalf("the older chat = %+v, %v; want it unchanged", c, err)
+	}
+	if _, err := db.Exec(insert, "c3", "omp", "s3"); err != nil {
+		t.Errorf("an omp chat over the connection open since before: %v", err)
+	}
+	if _, err := db.Exec(insert, "c4", "paint", "s4"); err == nil {
+		t.Error("the engine rule is gone: a chat of engine paint was taken")
+	}
+	var sound string
+	if err := db.QueryRow("PRAGMA integrity_check").Scan(&sound); err != nil || sound != "ok" {
+		t.Errorf("integrity_check = %q, %v", sound, err)
+	}
 }

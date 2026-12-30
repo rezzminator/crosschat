@@ -539,3 +539,176 @@ func OpenCodeTitle(title string) (name, source string) {
 	}
 	return title, "engine"
 }
+
+// ompFlags are omp's flags on its screen command (19.8.16).
+var ompFlags = map[string]arity{
+	"-r": dropOpt, "--resume": dropOpt, "--session": dropOpt, "--restore": dropOpt, "--fork": drop1, "--session-id": drop1, "-c": drop0,
+	"--continue": drop0, "--from-claude": drop0, "--from-codex": drop0, "--from-agy": drop0, "--no-session": keep0, "--goal": drop1,
+	"--model": drop1, "--thinking": drop1, "--cwd": drop1, "-p": drop0, "--print": drop0, "--mode": drop1, "--export": drop1, "--alias": drop1,
+	"--smol": keep1, "--slow": keep1, "--plan": keep1, "--preset": keep1, "--prewalk": keep0, "--no-prewalk": keep0, "--prewalk-into": keep1,
+	"--plan-yolo": keep0, "--plan-yolo-into": keep1, "--provider": keep1, "--api-key": keep1, "--provider-session-id": drop1, "--prompt-cache-key": keep1,
+	"--system-prompt": keep1, "--system-prompt-template": keep1, "--append-system-prompt": keep1, "--agent-name": keep1, "--allow-home": keep0,
+	"--untrusted-project": keep0, "--profile": keep1, "--config": keep1, "--add-dir": keep1, "--session-dir": keep1, "--models": keep1,
+	"--no-tools": keep0, "--no-judge": keep0, "--no-spotlight": keep0, "--offline": keep0, "--no-lsp": keep0, "--no-pty": keep0, "--tools": keep1,
+	"--service-tier": keep1, "--hide-thinking": keep0, "--advisor": keep0, "--wait-async": keep0, "--external-thinking": keep0, "--hook": keep1,
+	"-e": keep1, "--extension": keep1, "--trusted-extension": keep1, "--plugin-dir": keep1, "--no-extensions": keep0, "--no-skills": keep0,
+	"--skills": keep1, "--skill": keep1, "--only-mcp": keep1, "--no-rules": keep0, "--no-context-files": keep0, "--no-title": keep0,
+	"--spinner-interval": keep1, "--max-fps": keep1, "--motion": keep1, "--prepaint": keep1, "--no-ui": keep0, "--print-thoughts": keep0,
+	"--max-time": keep1, "--output-schema": keep1, "--output-schema-mode": keep1, "--warn-cost": keep1, "--max-cost": keep1, "--auto-approve": keep0,
+	"--approval-mode": keep1,
+}
+
+// ompCommands are the subcommands that open no chat on this process's screen.
+var ompCommands = []string{"acp", "agents", "anonymize", "auth", "auth-broker", "auth-gateway", "bash", "bench", "browser-relay", "cleanse",
+	"clip", "collab", "commit", "completions", "compress", "config", "debug", "dry-balance", "find", "gallery", "gc", "git", "grep", "grievances",
+	"help", "if-bench", "images", "install", "join", "login", "models", "mv", "play", "plugin", "predict", "ps", "read", "render", "render-system",
+	"say", "search", "secrets", "session", "setup", "sh", "share", "shell", "size-bench", "skill", "spot", "ssh", "stats", "stream", "tiny-models",
+	"token", "toks", "ttsr", "update", "usage", "wm-bench", "worktree", "zsh"}
+
+// ompProcessEnv are the variables omp sets for the commands of one session or process.
+var ompProcessEnv = []string{"PI_SESSION_ID", "PI_SESSION_FILE", "PI_TOOL_CALL_ID", "PI_TERMINAL_OWNER_PID", "OMP_BASH_SESSION",
+	"PI_TOUCH_HOOK", "PI_TOUCH_ID", "PI_TOUCH_SOCK", "PI_TOUCH_SYNC"}
+
+// ompArgs are the arguments of an omp process, nil when args are not one's: it
+// runs as omp, or as a script of bun. Any other program may take a word omp.
+func ompArgs(args []string) []string {
+	if len(args) > 1 && filepath.Base(args[0]) == "bun" {
+		args = args[1:]
+	}
+	if len(args) == 0 || filepath.Base(args[0]) != "omp" {
+		return nil
+	}
+	return args[1:]
+}
+
+// Candidate is a process whose program is named omp, none of omp's own workers.
+func (OMP) Candidate(args []string) bool {
+	own := ompArgs(args)
+	return own != nil && (len(own) == 0 || !strings.HasPrefix(own[0], "__omp"))
+}
+
+// Adopt names the session omp notes as the one its terminal shows, kept up to
+// date as the screen moves to another. One started with --no-session keeps none.
+func (o OMP) Adopt(p Running) (Found, error) {
+	args := ompArgs(p.Args)
+	if len(args) > 0 && args[0] == "launch" {
+		args = args[1:]
+	}
+	line := readArgs(args, ompFlags)
+	_, short := line.taken["-p"]
+	_, long := line.taken["--print"]
+	if short || long || line.taken["--mode"] != "" && line.taken["--mode"] != "text" || line.taken["--export"] != "" || slices.Contains(line.own, "--no-session") ||
+		len(line.words) > 0 && slices.Contains(ompCommands, line.words[0]) {
+		return Found{}, ErrNotAChat
+	}
+	profile := ""
+	for i, a := range line.own {
+		if v, ok := strings.CutPrefix(a, "--profile="); ok {
+			profile = v
+		} else if a == "--profile" && i+1 < len(line.own) {
+			profile = line.own[i+1]
+		}
+	}
+	home := ompHome(func(k string) (string, bool) { v, set := p.Env[k]; return v, set }, profile)
+	file, dir, err := o.shown(p, line, home)
+	if err != nil {
+		return Found{}, err
+	}
+	e := registry.Event{Engine: "omp", SessionID: transcript.OMPSessionOf(file), Home: home, Directory: OMPDirectory(dir),
+		Model: line.taken["--model"], Effort: line.taken["--thinking"]}
+	meta, err := transcript.ReadOMPMeta(file)
+	switch {
+	case err == nil:
+		e.SessionID, e.TranscriptPath = meta.Session, file
+		e.Name, e.NameSource = OMPTitle(meta.Title, meta.Renamed)
+	case !errors.Is(err, fs.ErrNotExist): // omp writes the file with the first answer
+		return Found{}, err
+	}
+	if e.SessionID == "" {
+		return Found{}, fmt.Errorf("%w: its terminal's session file %s names none", ErrNoSession, file)
+	}
+	return Found{e, launch.Spec{Args: withoutOwnExtension(line.own), Dir: in(p.Dir, line.taken["--cwd"]),
+		Env: launchEnv(p.Env, []string{"PI_", "OMP_"}, ompProcessEnv)}}, nil
+}
+
+// ompSettle is how long a starting omp may take to note its session: until
+// then its terminal's note may be an earlier omp's.
+const ompSettle = 15 * time.Second
+
+// ompNames reports whether line opens the session of file, by its path or by
+// the start of its id or of its file's name, as omp takes one.
+func ompNames(line commandLine, file string) bool {
+	named := firstOf(line.taken["-r"], line.taken["--resume"], line.taken["--session"], line.taken["--restore"], line.taken["--session-id"])
+	if named == "" {
+		return false
+	}
+	named = strings.ToLower(strings.TrimSuffix(filepath.Base(named), ".jsonl"))
+	name := strings.ToLower(strings.TrimSuffix(filepath.Base(file), ".jsonl"))
+	return strings.HasPrefix(name, named) || strings.HasPrefix(strings.ToLower(transcript.OMPSessionOf(file)), named)
+}
+
+// shown is the session file and folder omp noted for the terminal of p, started
+// by line, in home/terminal-sessions: one file a terminal, "{folder}\n{session file}\n...".
+func (o OMP) shown(p Running, line commandLine, home string) (file, dir string, err error) {
+	tty, err := terminalOf(p.PID)
+	if err != nil {
+		return "", "", err
+	}
+	if tty == "" {
+		return "", "", fmt.Errorf("%w: it runs in no terminal", ErrNoSession)
+	}
+	note := filepath.Join(home, "terminal-sessions", strings.ReplaceAll(tty, "/", "-"))
+	raw, err := os.ReadFile(note)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", "", fmt.Errorf("%w: omp noted none for its terminal %s", ErrNoSession, tty)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("read omp's note of terminal %s: %w", tty, err)
+	}
+	info, err := os.Stat(note)
+	if err != nil {
+		return "", "", fmt.Errorf("read omp's note of terminal %s: %w", tty, err)
+	}
+	began, err := proc.StartedAt(p.Start)
+	if err != nil {
+		return "", "", err
+	}
+	lines := strings.Split(string(raw), "\n")
+	if len(lines) < 2 || lines[1] == "" {
+		return "", "", fmt.Errorf("%w: omp's note of terminal %s names no session file", ErrNoSession, tty)
+	}
+	// The same session opened again leaves the note as it was: an old one is right once an omp told to open it is up.
+	if info.ModTime().Before(began.Add(-startSlack)) {
+		if time.Since(began) < ompSettle {
+			return "", "", fmt.Errorf("%w: it is starting", ErrNoSession)
+		}
+		if !ompNames(line, lines[1]) {
+			return "", "", fmt.Errorf("%w: omp's note of terminal %s is of an omp before it", ErrNoSession, tty)
+		}
+	}
+	err = alone(p.PID, tty, o.Candidate, func(q Running) (bool, error) { // a suspended one, say
+		other, err := terminalOf(q.PID)
+		return other == tty, err
+	})
+	return lines[1], lines[0], err
+}
+
+// terminalOf is how the terminal of a process is read; a test replaces it.
+var terminalOf = proc.TTY
+
+// withoutOwnExtension is args without the extension every launch names anew.
+func withoutOwnExtension(args []string) []string {
+	path, err := ompExtensionPath()
+	if err != nil {
+		return args
+	}
+	var out []string
+	for i := 0; i < len(args); i++ {
+		if (args[i] == "-e" || args[i] == "--extension") && i+1 < len(args) && args[i+1] == path {
+			i++
+			continue
+		}
+		out = append(out, args[i])
+	}
+	return out
+}

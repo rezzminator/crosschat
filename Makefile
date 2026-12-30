@@ -45,6 +45,7 @@ check:
 	go build ./... && go vet ./... && go test ./...
 	CGO_ENABLED=1 go test -race ./internal/registry ./internal/waker ./internal/worker ./internal/tools
 	@if [ -f plugins/crosschat/opencode.test.mjs ]; then $(NODE) node --test plugins/crosschat/opencode.test.mjs; else echo "check: plugins/crosschat/opencode.test.mjs absent, Node test skipped"; fi
+	$(NODE) node --test plugins/crosschat/omp.test.mjs
 	$(NODE) node --test tests/claude-module.test.mjs
 	scripts/build-skills.sh --check
 	claude plugin validate --strict plugins/crosschat

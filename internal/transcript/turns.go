@@ -41,6 +41,12 @@ func OpenTurns(c registry.Chat, sent string) (Source, error) {
 			return nil, err
 		}
 		return &fileSource{path: path, parse: func(line []byte) []Entry { return codexTurns(line, sent) }}, nil
+	case "omp":
+		path, err := (ompReader{}).path(c)
+		if err != nil {
+			return nil, err
+		}
+		return &fileSource{path: path, parse: func(line []byte) []Entry { return ompTurns(line, sent) }}, nil
 	}
 	r, err := For(c.Engine)
 	if err != nil {

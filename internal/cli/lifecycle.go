@@ -24,7 +24,7 @@ import (
 func lifecycleVerbs() []verb {
 	js := map[string]bool{"json": false}
 	return []verb{
-		{"new", "[--engine claude|codex|opencode] [--name N] [--directory D] [--model M] [--effort E] [--home H] [--terminal auto|tmux|herdr|none] [--here] [--space S] [--prompt-file F] [--attach] [--wait S [--settle S] [--progress]] [--env K[=V]]... [--bin PATH] [--first ENGINE_ARG]... [--json] [PROMPT] [-- ENGINE_ARGS...]",
+		{"new", "[--engine claude|codex|opencode|omp] [--name N] [--directory D] [--model M] [--effort E] [--home H] [--terminal auto|tmux|herdr|none] [--here] [--space S] [--prompt-file F] [--attach] [--wait S [--settle S] [--progress]] [--env K[=V]]... [--bin PATH] [--first ENGINE_ARG]... [--json] [PROMPT] [-- ENGINE_ARGS...]",
 			map[string]bool{"here": false, "first": true, "engine": true, "name": true, "directory": true, "model": true, "effort": true, "home": true, "terminal": true, "space": true, "prompt-file": true, "attach": false, "wait": true, "settle": true, "progress": false, "env": true, "bin": true, "json": false}, -1, runNew},
 		{"open", "CHAT [--here] [--terminal auto|tmux|herdr] [--detached] [--json]", map[string]bool{"here": false, "detached": false, "terminal": true, "json": false}, 1, runOpen("open")},
 		{"switch", "CHAT [--terminal auto|tmux|herdr] [--json]", map[string]bool{"terminal": true, "json": false}, 1, runOpen("switch")},

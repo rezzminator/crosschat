@@ -1,6 +1,6 @@
 {
   "name": "crosschat",
-  "description": "Records every chat of Claude Code, Codex and OpenCode and lets chats message each other across engines.",
+  "description": "Records every chat of Claude Code, Codex, OpenCode and omp and lets chats message each other across engines.",
   "owner": {
     "name": "rezzminator",
     "url": "https://github.com/rezzminator/crosschat"
@@ -9,7 +9,7 @@
     {
       "name": "crosschat",
       "source": "./plugins/crosschat",
-      "description": "Records every chat of Claude Code, Codex and OpenCode and lets chats message each other across engines.",
+      "description": "Records every chat of Claude Code, Codex, OpenCode and omp and lets chats message each other across engines.",
       "author": {
         "name": "rezzminator · Professor",
         "url": "https://github.com/rezzminator/professor"
@@ -20,6 +20,7 @@
         "claude-code",
         "codex",
         "opencode",
+        "omp",
         "mcp",
         "chat",
         "professor"

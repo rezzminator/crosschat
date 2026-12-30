@@ -337,7 +337,7 @@ func runHistory(ctx context.Context, e env, c command) int {
 // historySource finds the transcript a session id prefix or a path names: the
 // registry first, then each engine's stores. project, when not "", keeps only
 // the Claude Code sessions of that project folder (a path names its own file;
-// Codex and OpenCode file none by project). A store that could not be read is
+// the other engines are not asked by project). A store that could not be read is
 // an error, never "not found".
 func historySource(ctx context.Context, reg *registry.Registry, target, project string) (transcript.Source, string, error) {
 	if strings.HasSuffix(target, ".jsonl") {
@@ -444,6 +444,9 @@ func runRecover(ctx context.Context, e env, c command) int {
 				return exitFailed
 			case "opencode":
 				fmt.Fprintf(e.stderr, "crosschat recover: only Codex rollouts are rebuilt; resume this chat with: opencode -s %s\n", ch.SessionID)
+				return exitFailed
+			case "omp":
+				fmt.Fprintf(e.stderr, "crosschat recover: only Codex rollouts are rebuilt; resume this chat with: omp --resume %s\n", ch.SessionID)
 				return exitFailed
 			case "codex":
 				if ch.Home != "" {

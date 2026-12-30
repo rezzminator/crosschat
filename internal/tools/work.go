@@ -117,15 +117,15 @@ func turn(ctx context.Context, reg *registry.Registry, c registry.Chat, msgs []r
 		_, rerr := reg.Record(context.WithoutCancel(ctx), registry.Event{Kind: registry.Refresh, Engine: c.Engine, SessionID: c.SessionID, Error: why.Error()})
 		return errors.Join(why, errs, rerr)
 	}
-	text, err := envelope.Messages(ctx, reg, msgs)
-	if err != nil {
-		return release(err)
-	}
 	_, launcher, err := launcherOf(c.Engine)
 	if err != nil {
 		return release(err)
 	}
 	spec, err := launch.Decode(c.Launch)
+	if err != nil {
+		return release(err)
+	}
+	text, err := envelope.Messages(ctx, reg, msgs, engine.CallCommand(c.Engine, spec.Env))
 	if err != nil {
 		return release(err)
 	}

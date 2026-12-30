@@ -151,6 +151,25 @@ func Dir(pid int) (string, error) {
 // descriptor between the two reads.
 var readLink = os.Readlink
 
+// TTY is the terminal pid reads its input from, as a path under /dev, "" for none.
+func TTY(pid int) (string, error) {
+	path, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/0", pid))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+		if _, err := read(pid); errors.Is(err, ErrNoProcess) {
+			return "", ErrNoProcess
+		}
+		return "", nil // it has no input
+	}
+	if err != nil {
+		return "", fmt.Errorf("read the terminal of process %d: %w", pid, err)
+	}
+	name, ok := strings.CutPrefix(path, "/dev/")
+	if !ok || !strings.HasPrefix(name, "pts/") && !strings.HasPrefix(name, "tty") {
+		return "", nil
+	}
+	return name, nil
+}
+
 // WrittenFiles is the paths of the files pid holds open for writing.
 func WrittenFiles(pid int) ([]string, error) {
 	dir := fmt.Sprintf("/proc/%d/fd", pid)

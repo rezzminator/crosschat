@@ -15,7 +15,7 @@ import (
 	"github.com/rezzminator/crosschat/internal/transcript"
 )
 
-// sessionID is a whole session id: Claude Code's and Codex's, or OpenCode's.
+// sessionID is a whole session id: Claude Code's, Codex's and omp's, or OpenCode's.
 var sessionID = regexp.MustCompile(`^(ses_[0-9A-Za-z]+|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$`)
 
 // homesListed is how many ended chats Homes looks through.
@@ -108,6 +108,13 @@ func stored(name, home, session string) (registry.Event, error) {
 		}
 		sub, e.Directory = s.Parent != "", s.Directory
 		e.Name, e.NameSource = engine.OpenCodeTitle(s.Title)
+	case "omp": // Locate finds no sub-agent's session: those lie a folder deeper
+		m, err := transcript.ReadOMPMeta(e.TranscriptPath)
+		if err != nil {
+			return e, err
+		}
+		e.Directory = m.Directory
+		e.Name, e.NameSource = engine.OMPTitle(m.Title, m.Renamed)
 	}
 	if sub {
 		return e, fmt.Errorf("%w: %s is a sub-agent's session", transcript.ErrNotFound, session)
@@ -119,6 +126,9 @@ func stored(name, home, session string) (registry.Event, error) {
 	e.Model, e.Effort = f.Model, f.Effort
 	if f.Directory != "" {
 		e.Directory = f.Directory
+	}
+	if name == "omp" {
+		e.Directory = engine.OMPDirectory(e.Directory)
 	}
 	e.Said = registry.Said{Prompt: f.Prompt, PromptAt: f.PromptAt, Answer: f.Answer, AnswerAt: f.AnswerAt}
 	if said := max(f.PromptAt, f.AnswerAt); said > 0 {
