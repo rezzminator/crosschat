@@ -164,13 +164,22 @@ func leaving(pid int, final bool) (gone, changing bool) {
 	return gone, !gone
 }
 
-// Dir is the folder pid works in now.
+// Dir is the folder pid works in now. A process on its way out has no folder a moment before it has ended.
 func Dir(pid int) (string, error) {
-	dir, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
-	if err != nil {
-		return "", fmt.Errorf("read the folder of process %d: %w", pid, err)
+	for try := 1; ; try++ {
+		dir, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid))
+		if noProcess(err) {
+			if _, readErr := read(pid); try < settleReads && !errors.Is(readErr, ErrNoProcess) {
+				time.Sleep(settleWait)
+				continue
+			}
+			err = ErrNoProcess
+		}
+		if err != nil {
+			return "", fmt.Errorf("read the folder of process %d: %w", pid, err)
+		}
+		return dir, nil
 	}
-	return dir, nil
 }
 
 // readLink is how one reads where a descriptor leads: a test reuses the

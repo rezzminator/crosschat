@@ -37,7 +37,7 @@ func init() {
 	os.Exit(1)
 }
 
-func TestEnvNeverTakesAProcessRunningItsNextProgramForGone(t *testing.T) {
+func TestEnvAndDirNeverTakeAProcessRunningItsNextProgramForGone(t *testing.T) {
 	child := exec.Command(os.Args[0])
 	child.Env = append(os.Environ(), execsUntil+"="+strconv.FormatInt(time.Now().Add(time.Minute).Unix(), 10))
 	if err := child.Start(); err != nil {
@@ -49,6 +49,9 @@ func TestEnvNeverTakesAProcessRunningItsNextProgramForGone(t *testing.T) {
 		_, err := Env(child.Process.Pid)
 		if errors.Is(err, ErrNoProcess) {
 			t.Fatalf("Env of a live process, after %d reads = %v", reads, err)
+		}
+		if _, err := Dir(child.Process.Pid); err != nil {
+			t.Fatalf("Dir of a live process, after %d reads = %v", reads, err)
 		}
 		if err == nil {
 			reads++
@@ -230,5 +233,28 @@ func TestReadTellsAProcessBetweenTwoProgramsFromADeadOne(t *testing.T) {
 				t.Errorf("Alive = %v; want %v", alive, row.alive)
 			}
 		})
+	}
+}
+
+func TestDirOfAProcessThatEndedButWasNotReapedIsGone(t *testing.T) {
+	child := exec.Command("sleep", "30")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = child.Wait() })
+	if dir, err := Dir(child.Process.Pid); err != nil || dir == "" {
+		t.Fatalf("Dir of a live process = %q, %v", dir, err)
+	}
+	if err := child.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	for end := time.Now().Add(10 * time.Second); ; {
+		dir, err := Dir(child.Process.Pid)
+		if errors.Is(err, ErrNoProcess) {
+			return
+		}
+		if err != nil || time.Now().After(end) {
+			t.Fatalf("Dir of an ended process = %q, %v; want ErrNoProcess", dir, err)
+		}
 	}
 }

@@ -199,3 +199,9 @@ func TestTTYIsTheTerminalOfTheProcess(t *testing.T) {
 		t.Errorf("TTY of no process = %v; want ErrNoProcess", err)
 	}
 }
+
+func TestDirOfNoProcess(t *testing.T) {
+	if _, err := Dir(1 << 30); !errors.Is(err, ErrNoProcess) {
+		t.Errorf("Dir of no process = %v; want ErrNoProcess", err)
+	}
+}
