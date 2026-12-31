@@ -18,6 +18,10 @@ Every release of crosschat. Versions follow [semantic versioning](https://semver
 - A sub-agent gets none of these tools, in no engine: Claude Code, OpenCode and omp do not show them to it; Codex is given an empty list for it, and a call it makes all the same is refused.
 - The database moves to schema 6, so it can hold omp chats. A crosschat process of an older version says the database is newer until it is updated or its chat restarts. While a chat still runs that older version, a scheduled message to a headless chat may be kept without starting its turn, until something else starts a turn for that chat.
 
+### Fixed
+
+- On Linux, a chat is no longer taken for ended, or its session for unknown, when it is looked at in the instant its process starts its next program.
+
 ## [0.1.0] — 2026-12-29
 
 ### Added

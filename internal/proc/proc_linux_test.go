@@ -78,14 +78,16 @@ func TestLeavingTellsADeniedProcessThatIsGoneFromOneThatIsNot(t *testing.T) {
 	for _, row := range []struct {
 		name           string
 		stat           string // "" is no process
+		final          bool
 		gone, changing bool
 	}{
-		{"running, another user's", line("S", "1", "4096"), false, false},
-		{"ended, not reaped", line("Z", "1", "0"), true, false},
-		{"last thread on its way out", line("R", "1", "0"), true, false},
-		{"first thread let go while others run", line("Z", "3", "0"), false, true},
-		{"reaped", "", true, false},
-		{"cut short", "4390 (a) S 12 1\n", false, false},
+		{"running, another user's", line("S", "1", "4096"), true, false, false},
+		{"ended, not reaped", line("Z", "1", "0"), false, true, false},
+		{"last thread on its way out or into its next program", line("R", "1", "0"), false, false, true},
+		{"last thread without memory to the end", line("R", "1", "0"), true, true, false},
+		{"first thread let go while others run", line("Z", "3", "0"), true, false, true},
+		{"reaped", "", false, true, false},
+		{"cut short", "4390 (a) S 12 1\n", true, false, false},
 	} {
 		readStat = func(string) ([]byte, error) {
 			if row.stat == "" {
@@ -93,8 +95,25 @@ func TestLeavingTellsADeniedProcessThatIsGoneFromOneThatIsNot(t *testing.T) {
 			}
 			return []byte(row.stat), nil
 		}
-		if gone, changing := leaving(4390); gone != row.gone || changing != row.changing {
+		if gone, changing := leaving(4390, row.final); gone != row.gone || changing != row.changing {
 			t.Errorf("%s: leaving = %v, %v; want %v, %v", row.name, gone, changing, row.gone, row.changing)
+		}
+	}
+}
+
+func TestReadOutlastsAMomentWithoutStat(t *testing.T) {
+	read0, looks := readStat, 0
+	t.Cleanup(func() { readStat = read0 })
+	for _, answer := range []error{os.ErrNotExist, syscall.ESRCH} {
+		looks = 0
+		readStat = func(path string) ([]byte, error) {
+			if looks++; looks == 1 {
+				return nil, answer
+			}
+			return read0(path)
+		}
+		if got, err := read(os.Getpid()); err != nil || got.ppid != os.Getppid() || looks != 2 {
+			t.Errorf("read of a live process after %v = %+v, %v in %d looks; want its facts in 2", answer, got, err, looks)
 		}
 	}
 }

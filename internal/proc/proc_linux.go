@@ -18,6 +18,12 @@ var readStat = os.ReadFile
 // statReads bounds how often read looks again at a pid caught changing hands.
 const statReads = 100
 
+// A pid with neither a stat nor an answer to a signal is looked at goneReads times, goneWait apart, before it is gone.
+const (
+	goneReads = 3
+	goneWait  = 500 * time.Microsecond
+)
+
 // read takes ppid (field 4), the thread count (field 20) and starttime (field
 // 22) from /proc/{pid}/stat. A process with several threads shows state Z while
 // it runs its next program (execve) and once its first thread has ended: it is
@@ -50,9 +56,23 @@ func read(pid int) (facts, error) {
 // fields[n-3], through field 22 at least; the command name (field 2) may hold spaces and
 // parentheses, so fields are counted after its last ')'.
 func statFields(pid int) ([]string, error) {
-	raw, err := readStat(fmt.Sprintf("/proc/%d/stat", pid))
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) { // ESRCH: it ended after the open
-		return nil, ErrNoProcess
+	path := fmt.Sprintf("/proc/%d/stat", pid)
+	raw, err := readStat(path)
+	for try := 1; noProcess(err); try++ {
+		// A pid passing to the thread that runs the next program (execve) shows no stat for a moment, and now and
+		// then takes no signal either: only a process that stays away from both has ended.
+		wait := settleWait
+		if err := syscall.Kill(pid, 0); err != nil {
+			if errors.Is(err, syscall.EPERM) || try == goneReads {
+				return nil, ErrNoProcess
+			}
+			wait = goneWait
+		}
+		if try == settleReads {
+			return nil, ErrNoProcess
+		}
+		time.Sleep(wait)
+		raw, err = readStat(path)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read process %d: %w", pid, err)
@@ -66,6 +86,11 @@ func statFields(pid int) ([]string, error) {
 		return nil, fmt.Errorf("read process %d: stat has %d fields after the name", pid, len(fields))
 	}
 	return fields, nil
+}
+
+// noProcess reports whether err is /proc's answer that nobody holds the pid; ESRCH comes when it ended after the open.
+func noProcess(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 func args(pid int) []string {
@@ -103,9 +128,9 @@ func environ(pid int) ([]string, error) {
 	for try := 1; ; try++ {
 		raw, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
 		// A live process running its next program answers any of these too.
-		missing := errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+		missing := noProcess(err)
 		if missing || errors.Is(err, os.ErrPermission) {
-			gone, changing := leaving(pid)
+			gone, changing := leaving(pid, try == settleReads)
 			if gone {
 				return nil, ErrNoProcess
 			}
@@ -122,11 +147,11 @@ func environ(pid int) ([]string, error) {
 }
 
 // leaving reads why the kernel refused pid's environment. gone: nobody holds the
-// pid, or its last thread has let go of its memory. changing: it shows no memory
-// while it has other threads, as a live process does while it runs its next
-// program (execve) and one with several does as it exits. Neither: a process
-// this user may not read, or a stat that cannot be read.
-func leaving(pid int) (gone, changing bool) {
+// pid, or its last thread has ended, or still shows no memory at the last look
+// (final). changing: it shows no memory, as a live process does for a moment
+// while it runs its next program (execve) and any does as it exits. Neither: a
+// process this user may not read, or a stat that cannot be read.
+func leaving(pid int, final bool) (gone, changing bool) {
 	fields, err := statFields(pid)
 	if err != nil {
 		return errors.Is(err, ErrNoProcess), false
@@ -134,8 +159,9 @@ func leaving(pid int) (gone, changing bool) {
 	if len(fields) <= 20 || fields[20] != "0" { // vsize, field 23
 		return false, false
 	}
-	last := fields[17] == "1"
-	return last, !last
+	ended := fields[0] == "Z" || fields[0] == "X"
+	gone = fields[17] == "1" && (ended || final)
+	return gone, !gone
 }
 
 // Dir is the folder pid works in now.
@@ -154,7 +180,7 @@ var readLink = os.Readlink
 // TTY is the terminal pid reads its input from, as a path under /dev, "" for none.
 func TTY(pid int) (string, error) {
 	path, err := os.Readlink(fmt.Sprintf("/proc/%d/fd/0", pid))
-	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+	if noProcess(err) {
 		if _, err := read(pid); errors.Is(err, ErrNoProcess) {
 			return "", ErrNoProcess
 		}
@@ -184,7 +210,7 @@ func WrittenFiles(pid int) ([]string, error) {
 			continue
 		}
 		writes, err := opensToWrite(pid, entry.Name())
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) { // closed meanwhile
+		if noProcess(err) { // closed meanwhile
 			continue
 		}
 		if err != nil {
