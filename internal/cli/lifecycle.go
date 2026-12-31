@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/tools"
@@ -41,6 +42,14 @@ func lifecycleVerbs() []verb {
 		{"join", "CHAT|--all [--json]", map[string]bool{"all": false, "json": false}, -1, runJoin},
 		{"space", "[NAME] [--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, -1, runSpace},
 		{"resolve", "ADDRESS [--json]", js, 1, chatTool("resolve")},
+		{"omp-extension", "", map[string]bool{}, 0, func(_ context.Context, e env, _ command) int {
+			path, err := engine.OMPExtension()
+			if err != nil {
+				return fail(e, err)
+			}
+			fmt.Fprintln(e.stdout, path)
+			return exitDone
+		}},
 		{"work", "turn|finish|reload|join --chat ID [--now] | schedule | answer --message ID", map[string]bool{"chat": true, "message": true, "now": false, "ordered": false, "force": false, "new": true, "hide": false, "then": true}, 1, runWork},
 	}
 }

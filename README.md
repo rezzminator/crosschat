@@ -120,6 +120,8 @@ extensions:
   - /path/to/crosschat/plugins/crosschat/omp.js
 ```
 
+A program that manages your omp can load the installed crosschat's own copy instead: `crosschat omp-extension` writes that file and prints its path.
+
 Name the file, never its folder: from a folder omp would also take the skills and commands beside it. The extension reports the chat and hands it the messages sent to it. In a main chat it registers the four tools. It adds nothing else to what the model reads: no command, skill or prompt. crosschat passes omp no flag of its own that changes the context, and refuses to start an omp chat with `--system-prompt`, `--system-prompt-template`, `--append-system-prompt`, `--skill` or `--tools`, and with `--no-tools` or `--trusted-extension`, under which omp loads no extension. Every other omp flag you give, such as `-e`, `--hook`, `--config` or `--plugin-dir`, is your choice and reaches omp as it is, whatever it adds.
 
 The plugin's launcher downloads the `crosschat` binary for your platform on first use and checks it against the checksums shipped with the plugin. The binary lives in `${CROSSCHAT_HOME:-~/.local/share/crosschat}/bin/{version}/`.

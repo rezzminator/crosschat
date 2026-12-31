@@ -214,6 +214,9 @@ var ompExtension = func() (string, error) {
 	return path, replace(launcher, func(tmp string) error { return os.Symlink(self, tmp) })
 }
 
+// OMPExtension is ompExtension's, for a loader that brings crosschat into an omp crosschat did not start.
+func OMPExtension() (string, error) { return ompExtension() }
+
 func ompExtensionPath() (string, error) {
 	state, err := paths.StateDir()
 	if err != nil {

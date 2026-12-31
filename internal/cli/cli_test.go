@@ -295,3 +295,11 @@ func TestRunEndsAfterTheConnectionsItLeftOpen(t *testing.T) {
 		})
 	}
 }
+
+func TestOmpExtensionPrintsAFileThatStands(t *testing.T) {
+	code, out, _ := runCLI(t, "", "omp-extension")
+	path := strings.TrimSpace(out)
+	if body, err := os.ReadFile(path); code != 0 || err != nil || filepath.Base(path) != "omp.js" || len(body) == 0 {
+		t.Fatalf("omp-extension = %d, %q, %v; want the path of omp.js", code, out, err)
+	}
+}

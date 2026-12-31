@@ -131,7 +131,7 @@ func runMCP(ctx context.Context, e env, c command) int {
 // unserved are the verbs no MCP client gets as a tool: the ones that stream
 // or block until stopped, the ones that take over a terminal, and the
 // entries engines and workers exec.
-var unserved = map[string]bool{"stream": true, "watch": true, "open": true, "switch": true, "hook": true, "mcp": true, "tool": true, "work": true, engine.CodexScreenVerb: true}
+var unserved = map[string]bool{"stream": true, "watch": true, "open": true, "switch": true, "hook": true, "mcp": true, "tool": true, "work": true, "omp-extension": true, engine.CodexScreenVerb: true}
 
 // mcpVerbs is every request/response verb, from the verb table, as the MCP
 // server serves it to a client that declares mcpserver.VerbsCapability.
