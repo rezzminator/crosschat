@@ -71,6 +71,8 @@ type callArgs struct {
 	ForceNow bool     `json:"force_now"`
 	Wait     int      `json:"wait"`
 	Wake     bool     `json:"wake"`
+
+	answerLater bool // message's: the answer is brought back once the turn ends
 }
 
 func call(ctx context.Context, reg *registry.Registry, caller *registry.Chat, args json.RawMessage) (Result, error) {
@@ -163,7 +165,7 @@ func callOne(ctx context.Context, reg *registry.Registry, caller *registry.Chat,
 	bodies := append([]string{a.Message}, a.Then...)
 	var ids []int64
 	for i, body := range bodies {
-		m := registry.Mail{To: to, From: caller, FromLabel: label, Body: body, AwaitsAnswer: a.Wait > 0 && i == len(bodies)-1, Interrupt: a.ForceNow && i == 0, Wake: a.Wake}
+		m := registry.Mail{To: to, From: caller, FromLabel: label, Body: body, AwaitsAnswer: (a.Wait > 0 || a.answerLater) && i == len(bodies)-1, Interrupt: a.ForceNow && i == 0, Wake: a.Wake}
 		if i > 0 {
 			m.AfterID = ids[i-1]
 		}

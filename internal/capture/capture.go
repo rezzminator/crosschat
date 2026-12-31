@@ -21,7 +21,6 @@ import (
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/autoupdate"
-	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/envelope"
 	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/proc"
@@ -134,7 +133,7 @@ func drain(ctx context.Context, reg *registry.Registry, chat registry.Chat, in H
 		return err
 	}
 	var out []byte
-	text, err := envelope.Messages(ctx, reg, msgs, engine.CallCommand(chat.Engine, nil))
+	text, err := envelope.Messages(ctx, reg, msgs)
 	if err == nil {
 		out, err = HookOutput(in.Event.Kind, in.HookEvent, text)
 	}

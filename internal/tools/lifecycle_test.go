@@ -925,33 +925,6 @@ func TestARefusedArgumentRecordsNothing(t *testing.T) {
 	}
 }
 
-// omp's model has no crosschat tool: the message of a headless turn names a command the turn's shell finds.
-func TestAHeadlessOmpTurnIsToldTheCommandToAnswerWith(t *testing.T) {
-	reg, chats := fleet(t)
-	withFakes(t, nil)
-	previous := engine.Self
-	t.Cleanup(func() { engine.Self = previous })
-	engine.Self = "/opt/crosschat"
-	dir := t.TempDir()
-	bin, argv := filepath.Join(dir, "omp"), filepath.Join(dir, "argv")
-	script := "#!/bin/sh\nprintf '%s' \"$*\" > '" + argv + "'\n" + `echo '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"ok"}]}}'` + "\n"
-	if err := testjail.WriteExecutable(bin, []byte(script), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	alpha := chats["alpha"]
-	if _, err := run(t, reg, &alpha, "new", `{"engine":"omp","name":"m1","directory":"`+dir+`","terminal":"none","bin":"`+bin+`","env":{"PATH":"/usr/bin:/bin"},"prompt":"do it"}`); err != nil {
-		t.Fatal(err)
-	}
-	m1 := byName(t, reg, "m1")
-	if err := WorkTurn(context.Background(), reg, m1.ChatID); err != nil {
-		t.Fatal(err)
-	}
-	got, err := os.ReadFile(argv)
-	if want := `To answer, run: /opt/crosschat call alpha "your answer"`; err != nil || !strings.HasSuffix(string(got), want) {
-		t.Errorf("the turn ran with %q, %v; want it to end with %q", got, err, want)
-	}
-}
-
 func TestOpenAndSwitchTakeTheNamedTerminal(t *testing.T) {
 	reg, _ := fleet(t)
 	term := &fakeTerminal{}

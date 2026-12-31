@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -165,20 +164,13 @@ func ownBinary() (string, error) {
 	return os.Executable()
 }
 
-// CallCommand is crosschat by its name where the chat's shell finds it, else by
-// this binary's path. The shell has this process's PATH unless env gives one.
-func (OMP) CallCommand(env map[string]string) string {
-	if _, own := env["PATH"]; !own {
-		if _, err := exec.LookPath("crosschat"); err == nil {
-			return "crosschat"
-		}
+// LinkedBinary is the program behind self where self is the launcher link beside the omp extension, which a tool call
+// of an omp chat runs: that link, written anew by such a run, must not come to name itself.
+func LinkedBinary(self string) string {
+	if to, err := os.Readlink(self); err == nil && filepath.IsAbs(to) && filepath.Base(filepath.Dir(self)) == "libexec" {
+		return to
 	}
-	self, err := ownBinary()
-	if err != nil {
-		jsonlog.Error("omp", "a message names crosschat by its bare name: this binary's path is unknown", "error", err.Error())
-		return "crosschat"
-	}
-	return terminal.ShellArg(self)
+	return self
 }
 
 // ompExtension is the path of omp.js on this machine: the binary's own copy, in

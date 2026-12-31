@@ -17,25 +17,26 @@ There is no daemon and no listening port; the network is used only to download t
 
 ## Tools
 
-The same 15 tools reach the model in Claude Code, Codex and OpenCode, and the `crosschat` command line runs them too. An omp chat gets no tool: omp keeps its own context, and the chat uses the command line.
+A main chat gets the same four tools in Claude Code, Codex, OpenCode and omp. A sub-agent gets none of them, in any engine.
 
 | Tool | What it does |
 |---|---|
-| `ls` | Lists running chats: address, engine, name, state, folder, last activity. `all` adds ended chats, `killed` the killed ones: the newest 100 of each, saying how many older ones are left out, unless `uncapped`. |
-| `status` | Shows one chat in full: ids, model, state, prompt count, last prompt, last answer time. |
-| `last` | Returns the last answer of a chat. |
-| `call` | Sends a message to another chat. With `wait`, returns its answer. |
-| `whoami` | Shows the calling chat's own row and address. |
-| `name` | Names a chat so others can address it. |
-| `resolve` | Turns a chat address into its ids, state and terminal. |
-| `new` | Starts a chat in a folder, in a new terminal window, in this very terminal (`--here`) or headless. |
-| `open` | Shows a chat in a terminal window; an ended chat resumes there. |
-| `kill` | Stops another chat once its current turn ends. |
-| `unkill` | Cancels a pending kill, or lists a killed chat again. |
-| `exit` | Stops the calling chat once its turn ends. |
-| `capture` | Shows a chat's terminal screen as text. |
-| `keys` | Types keys into a chat's terminal. |
-| `save` | Appends a chat's conversation to a file. |
+| `chats` | Lists the running chats: address, engine, state, folder, last activity; `ended` adds the newest 100 ended ones. With `chat`, shows one: its last request, its last answer, and the file with its conversation. |
+| `message` | Writes to another chat, which starts a turn. With `answer`, the answer comes back as a message when that turn ends; the asking chat does not wait. |
+| `new_chat` | Starts a chat in a window of its own, by default with the engine and in the folder of the chat that asks. |
+| `end_chat` | Ends a chat once its running turn is over: another one, or the chat itself. |
+
+Everything else is on the command line, and the model is told so: `crosschat --help` lists every verb. The most used:
+
+| Command | What it does |
+|---|---|
+| `ls`, `status`, `last`, `whoami`, `read` | Read what the record holds: all chats, one in full, its last answer, the calling chat's own row, a conversation. |
+| `call`, `ask` | Send a message; `call --wait` and `ask` print the answer. |
+| `new`, `open`, `kill`, `unkill`, `exit`, `end` | Start, show, stop. `kill` waits for the turn to end; `unkill` takes that back. |
+| `name`, `branch`, `reload`, `space` | Rename, fork, restart or move a chat. |
+| `capture`, `keys` | Show a chat's terminal screen, type keys into it. |
+| `schedule`, `watch` | Send a message later or again and again; report when a chat is idle. |
+| `save`, `find`, `history` | Keep or search conversations. |
 
 ```sh
 crosschat ls
@@ -119,7 +120,7 @@ extensions:
   - /path/to/crosschat/plugins/crosschat/omp.js
 ```
 
-Name the file, never its folder: from a folder omp would also take the skills and commands beside it. The extension reports the chat and hands it the messages sent to it. It adds nothing else to what the model reads: no tool, command, skill or prompt; a message says which `crosschat call` command answers it. crosschat passes omp no flag of its own that changes the context, and refuses to start an omp chat with `--system-prompt`, `--system-prompt-template`, `--append-system-prompt`, `--skill` or `--tools`, and with `--no-tools` or `--trusted-extension`, under which omp loads no extension. Every other omp flag you give, such as `-e`, `--hook`, `--config` or `--plugin-dir`, is your choice and reaches omp as it is, whatever it adds.
+Name the file, never its folder: from a folder omp would also take the skills and commands beside it. The extension reports the chat and hands it the messages sent to it. In a main chat it registers the four tools. It adds nothing else to what the model reads: no command, skill or prompt. crosschat passes omp no flag of its own that changes the context, and refuses to start an omp chat with `--system-prompt`, `--system-prompt-template`, `--append-system-prompt`, `--skill` or `--tools`, and with `--no-tools` or `--trusted-extension`, under which omp loads no extension. Every other omp flag you give, such as `-e`, `--hook`, `--config` or `--plugin-dir`, is your choice and reaches omp as it is, whatever it adds.
 
 The plugin's launcher downloads the `crosschat` binary for your platform on first use and checks it against the checksums shipped with the plugin. The binary lives in `${CROSSCHAT_HOME:-~/.local/share/crosschat}/bin/{version}/`.
 

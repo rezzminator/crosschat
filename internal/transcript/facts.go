@@ -308,7 +308,8 @@ func (opencodeReader) Facts(c registry.Chat) (Facts, error) {
 type CodexMeta struct {
 	Thread    string
 	Directory string
-	SubAgent  bool // its source is an object naming the parent thread
+	SubAgent  bool   // its source is an object naming the parent thread
+	Root      string // the person's thread it belongs to, a sub-agent's at any depth; "" where Codex wrote none
 }
 
 // codexMetaLimit bounds the first rollout line: it carries the base instructions.
@@ -325,6 +326,7 @@ func ReadCodexMeta(path string) (CodexMeta, error) {
 		Type    string `json:"type"`
 		Payload struct {
 			ID     string          `json:"id"`
+			Root   string          `json:"session_id"`
 			Cwd    string          `json:"cwd"`
 			Source json.RawMessage `json:"source"`
 		} `json:"payload"`
@@ -335,7 +337,7 @@ func ReadCodexMeta(path string) (CodexMeta, error) {
 	if line.Type != "session_meta" {
 		return CodexMeta{}, fmt.Errorf("read rollout %s: its first line is %q, not session_meta", path, line.Type)
 	}
-	return CodexMeta{line.Payload.ID, line.Payload.Cwd, len(line.Payload.Source) > 0 && line.Payload.Source[0] == '{'}, nil
+	return CodexMeta{line.Payload.ID, line.Payload.Cwd, len(line.Payload.Source) > 0 && line.Payload.Source[0] == '{', line.Payload.Root}, nil
 }
 
 // IsRollout reports whether path is named as a Codex rollout.

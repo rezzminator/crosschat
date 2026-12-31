@@ -90,7 +90,7 @@ func usage() string {
 // code: 0 done, 1 failed, 2 not understood.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, version string) int {
 	if self, err := os.Executable(); err == nil { // without it Codex screens start with no server of their own
-		engine.Self = self
+		engine.Self = engine.LinkedBinary(self)
 	}
 	if err := engine.LeaveOMPShell(); err != nil {
 		jsonlog.Error("cli", "the marks of an omp shell stay in the environment", "error", err.Error())

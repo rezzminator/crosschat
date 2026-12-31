@@ -473,11 +473,8 @@ shell_round_trip() { # engine
 
 pair() { # sender receiver
   local a=$1 b=$2 ping=PING-$1-$2-$$ pong=PONG-$2-$1-$$
-  local body="$ping. Reply now: use your crosschat call tool to send the chat named ${name[$a]} the message $pong, then end your turn."
-  # omp's model has no crosschat tool, only the command: who calls is then known from omp's shell alone.
-  [ "$b" != omp ] || body="$ping. Reply now: run the shell command crosschat call ${name[$a]} $pong and then end your turn."
-  local ask="Use your crosschat call tool (not a shell command) exactly once, with to=\"${name[$b]}\" and message=\"$body\". Do not wait for an answer. Then end your turn with the word sent."
-  [ "$a" != omp ] || ask="Run this shell command exactly once: crosschat call ${name[$b]} '$body' . Then end your turn with the word sent."
+  local body="$ping. Reply now: use your crosschat message tool to send the chat named ${name[$a]} the text $pong, then end your turn."
+  local ask="Use your crosschat message tool (not a shell command) exactly once, with to=\"${name[$b]}\" and text=\"$body\", without answer. Then end your turn with the word sent."
   type_in "$a" "$ask" || return 0
   if delivered "$ping" 180; then pass "$a -> $b: ping delivered"; else fail "$a -> $b: ping not delivered ($(q "select from_chat, delivered_at, attempts, failed_reason from message where body like $(sqlq "%$ping%")"))"; return; fi
   # The ping's body names the pong word too: the pong is the message sent by b to a.

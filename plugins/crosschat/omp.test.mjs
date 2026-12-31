@@ -13,6 +13,12 @@ const fileOf = (id) => `/home-of-omp/sessions/-work-pier/2026-01-02T03-04-05-000
 const FAKE_BIN = `#!/usr/bin/env node
 const fs = require("node:fs");
 const argv = process.argv.slice(2);
+if (argv[0] === "tool") {
+  if (argv[1] === "--list") process.stdout.write(process.env.FAKE_SPECS);
+  else if (argv[1] === "end_chat") process.stdout.write("crosschat: no chat matches \\"x\\"\\n"), (process.exitCode = 4);
+  else process.stdout.write("ran " + argv.slice(1).join(" ") + " " + fs.readFileSync(0, "utf8") + "\\n");
+  return;
+}
 const log = (o) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(o) + "\\n");
 log({ argv });
 let buf = "", sent = 0;
@@ -27,11 +33,17 @@ process.stdin.on("data", (d) => {
 process.stdin.on("end", () => (clearInterval(timer), log({ closed: true })));
 `;
 
+const SPECS = [
+  { name: "chats", description: "The chats.", read_only: true, input_schema: { type: "object", properties: { ended: { type: "boolean", description: "Ended too." } } } },
+  { name: "end_chat", description: "End one.", read_only: false, input_schema: { type: "object", properties: { chat: { type: "string" } }, required: ["chat"] } },
+];
+const zod = { object: (shape) => shape, ...Object.fromEntries(["string", "boolean", "enum"].map((type) => [type, () => ({ type, describe(desc) { return { ...this, desc }; }, optional() { return { ...this, opt: true }; } })])) };
+
 let dir, logFile, outFile, crosschat;
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "crosschat-omp-"));
   fs.writeFileSync(path.join(dir, "fake-crosschat"), FAKE_BIN, { mode: 0o755 });
-  Object.assign(process.env, { CROSSCHAT_BIN: path.join(dir, "fake-crosschat"), CROSSCHAT_STATE: path.join(dir, "state"), PLUGIN_LOG_DIR: path.join(dir, "logs") });
+  Object.assign(process.env, { CROSSCHAT_BIN: path.join(dir, "fake-crosschat"), FAKE_SPECS: JSON.stringify(SPECS), CROSSCHAT_STATE: path.join(dir, "state"), PLUGIN_LOG_DIR: path.join(dir, "logs") });
   ({ default: crosschat } = await import("./omp.js"));
 });
 let n = 0;
@@ -90,6 +102,7 @@ function omp({ agent = { kind: "main" }, mode = "tui", entries = [], title, exte
     compact: record("compact", async () => {}),
   };
   const known = {
+    zod,
     on: (event, handler) => handlers.set(event, [...(handlers.get(event) || []), handler]),
     sendUserMessage: record("sendUserMessage", async (text) => {
       if (text.includes("REFUSE")) throw new Error("Prompt was dropped");
@@ -146,7 +159,7 @@ test("a session's start, prompt, answer, title and end become the lines of the p
   ]);
 });
 
-test("the extension registers event handlers alone and gives omp nothing for the model", async () => {
+test("the extension gives a main chat its tools, and omp nothing else for the model", async () => {
   process.env.CROSSCHAT_NAME = "scout";
   const o = omp();
   await o.emit("session_start");
@@ -156,9 +169,14 @@ test("the extension registers event handlers alone and gives omp nothing for the
   await o.emit("session_before_switch", { reason: "new" });
   await o.emit("session_switch", { reason: "new" });
   await o.end(o.said("ok"));
+  // registerCommand, setActiveTools, sendMessage, appendEntry and any other call would be recorded here
+  assert.deepEqual(o.calls.map(([name, first]) => [name, first.name ?? first]), [["setSessionName", "scout"], ["registerTool", "chats"], ["registerTool", "end_chat"]]);
+  const [chats, end] = o.called("registerTool").map(([, tool]) => tool);
+  assert.deepEqual([chats.description, chats.label, chats.approval, chats.loadMode, chats.parameters.ended.type, chats.parameters.ended.desc, chats.parameters.ended.opt], ["The chats.", "chats", "read", "essential", "boolean", "Ended too.", true]);
+  assert.deepEqual([end.label, end.approval, end.parameters.chat.type, end.parameters.chat.opt], ["end chat", "write", "string", undefined]);
+  assert.deepEqual(await chats.execute("1", { ended: true }), { content: [{ type: "text", text: `ran chats --engine omp --caller ${SID} {"ended":true}` }] });
+  await assert.rejects(end.execute("2", { chat: "x" }), { message: 'crosschat: no chat matches "x"' });
   await o.close();
-  // registerTool, registerCommand, setActiveTools, sendMessage, appendEntry and any other call would be recorded here
-  assert.deepEqual(o.calls, [["setSessionName", "scout"]]);
   const mayAnswer = ["context", "before_agent_start", "before_provider_request", "input", "tool_call", "tool_call_final", "tool_result", "assistant_message", "session_stop", "session.compacting", "session_before_compact", "resources_discover"];
   assert.deepEqual([...o.handlers.keys()].filter((event) => mayAnswer.includes(event)), []);
   assert.deepEqual(o.state.returned.filter(([, value]) => value !== undefined), []);
@@ -170,6 +188,7 @@ test("a sub-agent's events are dropped, and it starts no child", async () => {
   await sub.prompt("sub task");
   await sub.close();
   assert.deepEqual(seen(), []);
+  assert.deepEqual(sub.calls, []); // no tool either
   const o = omp();
   await o.emit("session_start");
   // an advisor's calls reach the main session's handlers under a sub-agent's identity
@@ -276,7 +295,7 @@ test("a delivered message starts a turn when idle, joins a running one, and is g
   assert.deepEqual(await ackOf(3), { op: "ack", id: 3, ok: false, error: "Prompt was dropped" });
   tell({ op: "inject", id: 4, session: NEXT, text: "for another" });
   assert.match((await ackOf(4)).error, /omp shows session/);
-  assert.deepEqual(o.calls, [
+  assert.deepEqual(o.called("sendUserMessage"), [
     ["sendUserMessage", "mail", { deliverAs: "steer", attribution: "agent" }],
     ["sendUserMessage", "more", { deliverAs: "aside", attribution: "agent" }],
     ["sendUserMessage", "REFUSE", { deliverAs: "aside", attribution: "agent" }],
@@ -336,7 +355,7 @@ test("a stop for a session the screen has left is refused as such, and nothing i
   tell({ op: "do", id: 1, session: NEXT, kind: "stop" });
   assert.deepEqual(await ackOf(1), { op: "ack", id: 1, ok: false, error: `omp shows session ${SID}, not ${NEXT}`, other_session: true });
   await new Promise((r) => setTimeout(r, 150)); // past the wait a stop leaves for its ack
-  assert.deepEqual(o.calls, []);
+  assert.deepEqual(o.called("shutdown"), []);
   await o.close();
 });
 

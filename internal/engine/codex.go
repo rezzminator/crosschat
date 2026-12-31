@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -651,4 +652,71 @@ func (Codex) Input(screen string) (string, bool) {
 		return "", false
 	}
 	return text, shown
+}
+
+// spawnLead is how long before it asks for a thread's tools Codex may have made the thread: 0.7 s was the longest seen.
+const spawnLead = 5 * time.Second
+
+// ListsForSubAgent: Codex asks for the tools once for each thread, of one child or of a new one, and names the thread
+// only in a call. A sub-agent's rollout exists before Codex asks, and names the chat it works for; a person's new thread
+// has none until its first prompt. So a sub-agent made just before, for a chat of this host, is who asks. A new chat
+// opened in one process within spawnLead of a sub-agent there is taken for it, and lists no tool.
+func (Codex) ListsForSubAgent(ctx context.Context, reg *registry.Registry, host proc.Process, asked time.Time) (bool, error) {
+	from := asked.Add(-spawnLead)
+	days := []string{from.Format("2006/01/02")}
+	if now := time.Now().Format("2006/01/02"); now != days[0] {
+		days = append(days, now)
+	}
+	for _, day := range days {
+		dir := filepath.Join(Codex{}.Home(), "sessions", filepath.FromSlash(day))
+		files, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		for _, f := range files {
+			name := f.Name()
+			if !transcript.IsRollout(name) || !threadBorn(name).After(from) {
+				continue
+			}
+			meta, err := transcript.ReadCodexMeta(filepath.Join(dir, name))
+			if err != nil {
+				return false, err
+			}
+			if !meta.SubAgent {
+				continue
+			}
+			c, found, err := reg.BySession(ctx, "codex", meta.Root)
+			if err != nil {
+				return false, err
+			}
+			// A chat under a shared server records no host.
+			if !found || c.HostPID == 0 || c.HostPID == host.PID {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// threadBorn is the time in the thread id a rollout's name ends with, a version 7 UUID; zero for any other id.
+func threadBorn(rollout string) time.Time {
+	id := strings.TrimSuffix(rollout, ".jsonl")
+	id = strings.ReplaceAll(id[max(0, len(id)-36):], "-", "")
+	if len(id) != 32 || id[12] != '7' {
+		return time.Time{}
+	}
+	ms, err := strconv.ParseInt(id[:12], 16, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
+// FromSubAgent reads the turn metadata Codex puts into every call.
+func (Codex) FromSubAgent(meta map[string]any) bool {
+	turn, _ := meta["x-codex-turn-metadata"].(map[string]any)
+	return turn["thread_source"] == "subagent"
 }

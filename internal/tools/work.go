@@ -125,7 +125,7 @@ func turn(ctx context.Context, reg *registry.Registry, c registry.Chat, msgs []r
 	if err != nil {
 		return release(err)
 	}
-	text, err := envelope.Messages(ctx, reg, msgs, engine.CallCommand(c.Engine, spec.Env))
+	text, err := envelope.Messages(ctx, reg, msgs)
 	if err != nil {
 		return release(err)
 	}

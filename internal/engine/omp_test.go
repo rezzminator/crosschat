@@ -171,30 +171,21 @@ func TestOMPRefusesWhatWouldChangeItsContext(t *testing.T) {
 	}
 }
 
-// What a delivered message tells the model to run must run in its shell.
-func TestOMPCallCommandIsOneTheShellFinds(t *testing.T) {
+// What the tools tell the model to run must run in its shell.
+func TestShellProgramIsOneTheShellFinds(t *testing.T) {
 	previous := Self
 	t.Cleanup(func() { Self = previous })
 	Self = "/opt/cross chat/crosschat"
 	bin := t.TempDir()
 	t.Setenv("PATH", bin)
-	if got, want := CallCommand("omp", nil), "'/opt/cross chat/crosschat'"; got != want {
+	if got, want := ShellProgram(), "'/opt/cross chat/crosschat'"; got != want {
 		t.Errorf("with none on PATH: %q; want %q", got, want)
 	}
 	if err := testjail.WriteExecutable(filepath.Join(bin, "crosschat"), []byte("#!/bin/sh\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if got := CallCommand("omp", map[string]string{"A": "1"}); got != "crosschat" {
+	if got := ShellProgram(); got != "crosschat" {
 		t.Errorf("with one on PATH: %q; want crosschat", got)
-	}
-	Self = "/opt/crosschat"
-	if got := CallCommand("omp", map[string]string{"PATH": "/bin"}); got != Self {
-		t.Errorf("of a chat with a PATH of its own: %q; want %q", got, Self)
-	}
-	for _, name := range []string{"claude", "codex", "opencode"} {
-		if got := CallCommand(name, nil); got != "" {
-			t.Errorf("%s has the call tool: %q; want no command", name, got)
-		}
 	}
 }
 
@@ -228,14 +219,33 @@ func TestOMPExtensionIsWrittenAloneBesideItsLauncher(t *testing.T) {
 	for _, e := range entries {
 		names = append(names, e.Name())
 	}
-	if want := []string{"libexec", "log.js", "omp.js", "package.json"}; !slices.Equal(names, want) {
+	if want := []string{"libexec", "log.js", "omp.js", "package.json", "tools.js"}; !slices.Equal(names, want) {
 		t.Errorf("the extension's folder holds %q; want %q", names, want)
 	}
-	for _, name := range []string{"omp.js", "log.js", "package.json"} {
+	for _, name := range []string{"omp.js", "log.js", "tools.js", "package.json"} {
 		got, err := os.ReadFile(filepath.Join(state, "omp", name))
 		want, werr := os.ReadFile(filepath.Join("..", "..", "plugins", "crosschat", name))
 		if err != nil || werr != nil || string(got) != string(want) {
 			t.Errorf("%s differs from the plugin's: %v, %v", name, err, werr)
+		}
+	}
+}
+
+// A tool call of an omp chat runs crosschat by the launcher link; the link must go on naming the program.
+func TestTheLauncherLinkStandsForItsProgram(t *testing.T) {
+	dir := t.TempDir()
+	for _, d := range []string{"libexec", "bin"} {
+		if err := os.Mkdir(filepath.Join(dir, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/opt/crosschat", filepath.Join(dir, d, "crosschat")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stable := filepath.Join(dir, "bin", "crosschat") // survives an update, where its target does not
+	for self, want := range map[string]string{filepath.Join(dir, "libexec", "crosschat"): "/opt/crosschat", stable: stable, "/opt/crosschat": "/opt/crosschat"} {
+		if got := LinkedBinary(self); got != want {
+			t.Errorf("LinkedBinary(%s) = %s; want %s", self, got, want)
 		}
 	}
 }

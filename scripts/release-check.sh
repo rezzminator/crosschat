@@ -19,10 +19,10 @@ assert (codex.get('mcpServers'),codex.get('hooks'),codex.get('skills'))==('./mcp
 codex_server=json.loads((plugin/'mcp.json').read_text())['mcpServers']['crosschat']
 assert {k:codex_server.get(k) for k in ('command','args','cwd')}=={'command':'./libexec/crosschat','args':['mcp','--engine','codex'],'cwd':'./'}, 'mcp.json must register the crosschat MCP door'
 assert {'CROSSCHAT_STATE','XDG_STATE_HOME','PLUGIN_LOG_DIR','CROSSCHAT_HOME','CROSSCHAT_BIN','CODEX_HOME'}<=set(codex_server.get('env_vars',[])), 'mcp.json must forward the state, log, launcher and Codex home variables to the MCP child'
-for name in ['hooks/hooks.json','hooks/codex-hooks.json','opencode.js','omp.js','log.js']:
+for name in ['hooks/hooks.json','hooks/codex-hooks.json','opencode.js','omp.js','log.js','tools.js']:
     assert (plugin/name).is_file(), f'plugins/crosschat/{name} is missing'
 shipped=json.loads((plugin/'package.json').read_text())['files']
-assert {'opencode.js','omp.js','log.js','libexec'}<=set(shipped), 'package.json must ship opencode.js, omp.js, the log.js both read, and libexec'
+assert {'opencode.js','omp.js','log.js','tools.js','libexec'}<=set(shipped), 'package.json must ship opencode.js, omp.js, the log.js and tools.js both read, and libexec'
 assert re.fullmatch(r'[0-9A-Za-z._+-]+',version) and version not in ('.','..'), 'unsafe version'
 sums=(plugin/'libexec/SHA256SUMS').read_text().splitlines()
 expected={f'crosschat_{version}_{os}_{arch}' for os in ['linux','darwin'] for arch in ['amd64','arm64']}

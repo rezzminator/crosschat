@@ -12,10 +12,10 @@ import path from "node:path";
 import readline from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { logger } from "./log.js";
+import { argsFrom, callTool, toolSpecs } from "./tools.js";
 
 const LAUNCHER = fileURLToPath(new URL("./libexec/crosschat", import.meta.url));
 const PLACEHOLDER_TITLE = "New session - ";
-const LIST_TIMEOUT_MS = 60_000;
 const IDLE_WAIT_MS = 6000; // an interrupt's wait for idle; the child's ack timeout is 10 s
 const IDLE_POLL_MS = 50;
 const COMMAND_WAIT_MS = 3000; // a command answers when its whole turn ended: past this it counts as taken
@@ -26,21 +26,6 @@ const COMMANDS_DIR = fileURLToPath(new URL("./commands/", import.meta.url));
 const UNSUPPORTED = /^([2-9]|\d{2,})\./; // package.json engines.opencode <2.0.0; 2.x changes the plugin interface
 
 const log = logger("opencode-plugin", "opencode.js");
-
-// run executes the launcher (which honours CROSSCHAT_BIN) with args and input and resolves its stdout.
-function run(args, input, timeoutMs) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(LAUNCHER, args, { stdio: ["pipe", "pipe", "pipe"], timeout: timeoutMs });
-    let out = "";
-    let err = "";
-    child.stdout.on("data", (d) => (out += d));
-    child.stderr.on("data", (d) => (err += d));
-    child.on("error", reject);
-    child.on("close", (code) => resolve({ code, out, err }));
-    child.stdin.on("error", () => {});
-    child.stdin.end(input);
-  });
-}
 
 // zodFrom is the zod OpenCode's tool args are written in: the plugin package's
 // own, else a zod installed beside this file or in the OpenCode config dir.
@@ -63,34 +48,6 @@ async function zodFrom() {
     }
   }
   return null;
-}
-
-// typeFrom turns one JSON schema property into its zod type: enum, boolean,
-// integer with bounds, array of items, object of string values, else string.
-function typeFrom(z, prop) {
-  let t;
-  if (prop.enum) t = z.enum(prop.enum);
-  else if (prop.type === "boolean") t = z.boolean();
-  else if (prop.type === "integer") {
-    t = z.number().int();
-    if (prop.minimum !== undefined) t = t.min(prop.minimum);
-    if (prop.maximum !== undefined) t = t.max(prop.maximum);
-  } else if (prop.type === "array") {
-    t = z.array(typeFrom(z, prop.items || {}));
-    if (prop.minItems !== undefined) t = t.min(prop.minItems);
-  } else if (prop.type === "object") t = z.record(z.string(), typeFrom(z, prop.additionalProperties || {}));
-  else t = z.string();
-  return prop.description ? t.describe(prop.description) : t;
-}
-
-// argsFrom turns a tool's JSON schema (flat properties) into OpenCode's zod args.
-function argsFrom(z, schema) {
-  const args = {};
-  for (const [name, prop] of Object.entries(schema.properties || {})) {
-    const t = typeFrom(z, prop);
-    args[name] = (schema.required || []).includes(name) ? t : t.optional();
-  }
-  return args;
 }
 
 // commandsFrom reads ./commands/*.md (a frontmatter with description, then the
@@ -151,20 +108,16 @@ function lastAnswer(messages) {
   return "";
 }
 
-async function toolsFrom(z) {
-  const { code, out, err } = await run(["tool", "--list"], "", LIST_TIMEOUT_MS);
-  if (code !== 0) throw new Error(`crosschat tool --list exited ${code}: ${err.trim()}`);
+// toolsFrom is crosschat's tools as OpenCode takes them; isChild tells a sub-agent's session, which gets none.
+async function toolsFrom(z, isChild) {
   const tools = {};
-  for (const spec of JSON.parse(out)) {
+  for (const spec of await toolSpecs()) {
     tools[`crosschat_${spec.name}`] = {
       description: spec.description,
       args: argsFrom(z, spec.input_schema),
       async execute(args, ctx) {
-        const r = await run(["tool", spec.name, "--engine", "opencode", "--caller", ctx.sessionID], JSON.stringify(args ?? {}), 10 * 60_000);
-        const text = (r.out || r.err).replace(/\n$/, "");
-        // A failed run is a tool error, never an ordinary answer.
-        if (r.code !== 0) throw new Error(text || `crosschat tool ${spec.name} exited ${r.code}`);
-        return text;
+        if (await isChild(ctx.sessionID)) throw new Error("crosschat serves main chats only, not a sub-agent: put what you need in your answer");
+        return callTool("opencode", spec.name, ctx.sessionID, args);
       },
     };
   }
@@ -357,6 +310,19 @@ export const CrosschatPlugin = async ({ client }) => {
     send({ op: "stop", session, answer });
   };
 
+  // isChild also asks OpenCode, once, about a session made before this process ran: a sub-agent a later turn goes on with.
+  const known = new Map();
+  const isChild = async (session) => {
+    if (children.has(session)) return true;
+    if (titles.has(session)) return false;
+    if (!known.has(session)) {
+      const res = await client.session.get({ path: { id: session } });
+      if (!res?.data) throw new Error(`OpenCode does not say whose session ${session} is`);
+      known.set(session, Boolean(res.data.parentID));
+    }
+    return known.get(session);
+  };
+
   const hooks = {
     event: async ({ event }) => {
       const p = event.properties || {};
@@ -413,6 +379,14 @@ export const CrosschatPlugin = async ({ client }) => {
       }
     },
     "chat.message": async (input, output) => {
+      let child = true; // when OpenCode does not say, the tools stay hidden
+      try {
+        child = await isChild(input.sessionID);
+      } catch (e) {
+        log("error", "whose session this is", { session: input.sessionID, error: String(e?.message || e) });
+      }
+      // OpenCode leaves a tool a message switches off out of what the model is sent.
+      if (child && output?.message) output.message.tools = { ...output.message.tools, ...Object.fromEntries(Object.keys(hooks.tool || {}).map((name) => [name, false])) };
       if (children.has(input.sessionID)) return;
       unprompted.delete(input.sessionID);
       const m = input.model;
@@ -436,7 +410,7 @@ export const CrosschatPlugin = async ({ client }) => {
   if (!z) log("error", "no zod found beside the plugin or in the OpenCode config dir: the crosschat_* tools are off");
   else {
     try {
-      hooks.tool = await toolsFrom(z);
+      hooks.tool = await toolsFrom(z, isChild);
     } catch (e) {
       log("error", "the crosschat_* tools are off", { error: String(e) });
     }

@@ -404,13 +404,14 @@ func TestNeedsCaller(t *testing.T) {
 		{"name", `{"name":"x","chat":"y"}`, false}, {"ls", `{}`, false}, {"status", `{"chat":"x"}`, false}, {"last", `{"chat":"x"}`, false},
 		{"exit", `{}`, true}, {"kill", `{"chat":"x"}`, false},
 		{"branch", `{}`, true}, {"branch", `{"chat":"x"}`, false}, {"reload", `{"model":"m"}`, true}, {"reload", `{"chat":"x"}`, false},
+		{"message", `{"to":"x"}`, true}, {"end_chat", `{}`, true}, {"end_chat", `{"chat":"x"}`, false}, {"chats", `{}`, false}, {"new_chat", `{}`, false},
 		{"space", `{"name":"s"}`, true}, {"space", `{"chat":"x"}`, false},
 	} {
 		if got := NeedsCaller(tc.tool, json.RawMessage(tc.args)); got != tc.want {
 			t.Errorf("NeedsCaller(%s, %s) = %v; want %v", tc.tool, tc.args, got, tc.want)
 		}
 	}
-	for _, s := range Specs {
+	for _, s := range Listed() {
 		var schema map[string]any
 		if err := json.Unmarshal(s.InputSchema, &schema); err != nil || schema["type"] != "object" {
 			t.Errorf("spec %s schema = %s, %v; want a JSON object schema", s.Name, s.InputSchema, err)
@@ -419,17 +420,17 @@ func TestNeedsCaller(t *testing.T) {
 			t.Errorf("spec %s has no implementation", s.Name)
 		}
 	}
-	for _, s := range Specs {
+	for _, s := range Listed() {
 		if s.Name == "open" && !strings.Contains(string(s.InputSchema), `"terminal":{"type":"string","enum":["auto","tmux","herdr"]`) {
 			t.Errorf("open's schema = %s; want terminal auto|tmux|herdr", s.InputSchema)
 		}
 	}
-	// The model tools are fifteen (spec section 19); the rest are verbs.
+	// A model gets four tools; the rest are the command line's.
 	var names []string
-	for _, s := range Specs {
+	for _, s := range Listed() {
 		names = append(names, s.Name)
 	}
-	if want := "ls status last call whoami name resolve capture keys new open kill exit unkill save"; strings.Join(names, " ") != want {
+	if want := "chats message new_chat end_chat"; strings.Join(names, " ") != want {
 		t.Errorf("Specs = %s; want %s", strings.Join(names, " "), want)
 	}
 	cliOnly := []string{}
@@ -439,7 +440,7 @@ func TestNeedsCaller(t *testing.T) {
 		}
 	}
 	slices.Sort(cliOnly)
-	if got, want := strings.Join(cliOnly, " "), "ask branch end join reload schedule space switch"; got != want {
+	if got, want := strings.Join(cliOnly, " "), "ask branch call capture end exit join keys kill last ls name new open reload resolve save schedule space status switch unkill whoami"; got != want {
 		t.Errorf("command-line-only tools = %s; want %s", got, want)
 	}
 }
@@ -457,22 +458,4 @@ func TestLastNamesEngineAndState(t *testing.T) {
 			t.Errorf("last %s data = %s; want %v", name, got, want)
 		}
 	}
-}
-
-// What capture's tail argument gets is said as the terminal backends do it.
-func TestCaptureSaysWhatTailGets(t *testing.T) {
-	for _, s := range Specs {
-		if s.Name != "capture" {
-			continue
-		}
-		var schema struct {
-			Properties map[string]struct{ Description string } `json:"properties"`
-		}
-		want := "Only the last this many lines of the screen and its scrollback; 0 (the default) everything the terminal still holds, scrollback included."
-		if err := json.Unmarshal(s.InputSchema, &schema); err != nil || schema.Properties["tail"].Description != want {
-			t.Errorf("capture tail = %q, %v; want %q", schema.Properties["tail"].Description, err, want)
-		}
-		return
-	}
-	t.Error("no capture tool in Specs")
 }

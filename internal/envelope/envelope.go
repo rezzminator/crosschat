@@ -2,6 +2,7 @@
 // its body, a blank line, and a line naming the sender and how to reply.
 //
 //   - Text: one message's delivered text.
+//   - Answer, NoAnswer: the body that brings an answer back to the chat that asked for it.
 //   - Arrival: what a transcript row holds once a message arrived.
 //   - Join: several messages drained at once.
 //   - Messages: the joined text of claimed messages, senders read from the registry.
@@ -14,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/rezzminator/crosschat/internal/registry"
-	"github.com/rezzminator/crosschat/internal/terminal"
 )
 
 // Separator is the line between messages drained at once.
@@ -27,10 +27,8 @@ const Mark = "— crosschat message from "
 // Text is the delivered text of m; sender is nil when the sender is not a
 // chat, and m.FromLabel is the address (or, for a shell, the user) the
 // envelope names. A command of the receiver's engine is delivered bare: with
-// anything after it, it would be another command. program is how the receiver
-// runs crosschat in its shell (engine.CallCommand), "" when its model has the
-// call tool.
-func Text(m registry.Message, sender *registry.Chat, program string) string {
+// anything after it, it would be another command.
+func Text(m registry.Message, sender *registry.Chat) string {
 	if registry.IsCommand(m.Body) {
 		return m.Body
 	}
@@ -41,15 +39,38 @@ func Text(m registry.Message, sender *registry.Chat, program string) string {
 	if sender.Directory == "" {
 		folder = "unknown folder"
 	}
-	reply := fmt.Sprintf("To answer, call the crosschat call tool with to %q.", m.FromLabel)
-	if program != "" {
-		reply = fmt.Sprintf(`To answer, run: %s call %s "your answer"`, program, terminal.ShellArg(m.FromLabel))
-	}
-	if m.AwaitsAnswer {
+	reply := fmt.Sprintf("To answer, use crosschat's message tool with to %q.", m.FromLabel)
+	switch {
+	case m.AwaitsAnswer:
 		reply = "The sender is waiting for this turn's answer: just answer, no tool call needed."
+	case strings.HasPrefix(m.Body, answerTo), strings.HasPrefix(m.Body, noAnswerTo):
+		reply = "It expects no reply."
 	}
 	return fmt.Sprintf("%s\n\n%s%q (%s, %s). %s", m.Body, Mark, m.FromLabel, sender.Engine, folder, reply)
 }
+
+// The first words of a body that brings an answer back.
+const (
+	answerTo   = "Answer to your message "
+	noAnswerTo = "No answer to your message "
+)
+
+// quotedOf is how much of the message an answer is to it repeats.
+const quotedOf = 80
+
+func quoted(sent string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(sent), "\n")
+	if r := []rune(line); len(r) > quotedOf {
+		line = string(r[:quotedOf]) + "…"
+	}
+	return "“" + line + "”"
+}
+
+// Answer is the body that brings answer back to the sender of sent.
+func Answer(sent, answer string) string { return answerTo + quoted(sent) + ":\n\n" + answer }
+
+// NoAnswer is the body that says why sent got none.
+func NoAnswer(sent, why string) string { return noAnswerTo + quoted(sent) + ": " + why }
 
 // Arrival is the part of a delivered text that does not hang on its sender:
 // what a transcript row holds once the message arrived. The mark keeps a short
@@ -66,9 +87,8 @@ func Join(texts []string) string {
 	return strings.Join(texts, "\n"+Separator+"\n")
 }
 
-// Messages is the joined delivered text of msgs, each sender read from reg;
-// program is Text's.
-func Messages(ctx context.Context, reg *registry.Registry, msgs []registry.Message, program string) (string, error) {
+// Messages is the joined delivered text of msgs, each sender read from reg.
+func Messages(ctx context.Context, reg *registry.Registry, msgs []registry.Message) (string, error) {
 	texts := make([]string, 0, len(msgs))
 	for _, m := range msgs {
 		var sender *registry.Chat
@@ -79,7 +99,7 @@ func Messages(ctx context.Context, reg *registry.Registry, msgs []registry.Messa
 			}
 			sender = &c
 		}
-		texts = append(texts, Text(m, sender, program))
+		texts = append(texts, Text(m, sender))
 	}
 	return Join(texts), nil
 }

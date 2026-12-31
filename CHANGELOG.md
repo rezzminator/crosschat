@@ -7,12 +7,14 @@ Every release of crosschat. Versions follow [semantic versioning](https://semver
 ### Added
 
 - [omp](https://omp.sh) is the fourth engine: its chats are listed, started, resumed, forked, reloaded, named, retuned, interrupted, messaged, read and closed like the others. crosschat loads its extension into each omp chat it starts, with nothing to install; one opened another way takes messages after `crosschat join`, or with `omp.js` named under `extensions:` in omp's settings.
-- crosschat adds nothing to an omp chat's context but the messages sent to it: its extension brings no tool, command, skill or prompt, and it passes omp no flag of its own that changes the context. A start with `--system-prompt`, `--system-prompt-template`, `--append-system-prompt`, `--skill`, `--tools`, `--no-tools` or `--trusted-extension` is refused, and no chat is recorded; every other omp flag you give, such as `-e`, `--hook`, `--config` or `--plugin-dir`, reaches omp as it is.
-- A message delivered to an omp chat ends with the `crosschat call` command that answers it.
+- crosschat adds nothing to an omp chat's context but its four tools and the messages sent to it: its extension brings no command, skill or prompt, and it passes omp no flag of its own that changes the context. A start with `--system-prompt`, `--system-prompt-template`, `--append-system-prompt`, `--skill`, `--tools`, `--no-tools` or `--trusted-extension` is refused, and no chat is recorded; every other omp flag you give, such as `-e`, `--hook`, `--config` or `--plugin-dir`, reaches omp as it is.
+- A model asks another chat with `message` and `answer`, and goes on: the answer comes back to it as a message once that chat's turn ends, or the reason there is none.
 - The settings file takes omp homes (agent folders), and `crosschat doctor` has omp's rows.
 
 ### Changed
 
+- A model gets four tools in place of fifteen, the same in all four engines: `chats` (list the chats, or show one), `message`, `new_chat` and `end_chat`. Everything else stays on the command line, which `chats` names. A prompt, agent or permission rule that names an old tool needs the new name: `ls`, `status`, `last` and `whoami` are `chats`, `call` is `message`, `new` is `new_chat`, `kill` and `exit` are `end_chat`.
+- A sub-agent gets none of these tools, in no engine: Claude Code, OpenCode and omp do not show them to it; Codex is given an empty list for it, and a call it makes all the same is refused.
 - The database moves to schema 6, so it can hold omp chats. A crosschat process of an older version says the database is newer until it is updated or its chat restarts. While a chat still runs that older version, a scheduled message to a headless chat may be kept without starting its turn, until something else starts a turn for that chat.
 
 ## [0.1.0] — 2026-12-29

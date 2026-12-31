@@ -3,9 +3,13 @@ package engine
 import (
 	"context"
 	"errors"
+	"os/exec"
+	"time"
 
+	"github.com/rezzminator/crosschat/internal/jsonlog"
 	"github.com/rezzminator/crosschat/internal/launch"
 	"github.com/rezzminator/crosschat/internal/paths"
+	"github.com/rezzminator/crosschat/internal/proc"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
 )
@@ -28,19 +32,25 @@ type ArgumentChecker interface {
 	CheckArguments(args []string) error
 }
 
-// CommandCaller is an engine whose model has no crosschat tool: its chats run
-// the command line. CallCommand is the program such a chat's shell, started with
-// env over this process's environment, can run, quoted for it.
-type CommandCaller interface {
-	CallCommand(env map[string]string) string
+// ShellProgram is how a shell runs this crosschat, quoted for it: by its name where PATH has it, else by its path.
+func ShellProgram() string {
+	if _, err := exec.LookPath("crosschat"); err == nil {
+		return "crosschat"
+	}
+	self, err := ownBinary()
+	if err != nil {
+		jsonlog.Error("engine", "crosschat is named bare: this binary's path is unknown", "error", err.Error())
+		return "crosschat"
+	}
+	return terminal.ShellArg(self)
 }
 
-// CallCommand is CommandCaller's for engine name, "" when its chats have the tool.
-func CallCommand(name string, env map[string]string) string {
-	if c, ok := engines[name].(CommandCaller); ok {
-		return c.CallCommand(env)
-	}
-	return ""
+// SubAgentTeller is an engine that asks crosschat's MCP server for a sub-agent's tools too. A sub-agent gets none:
+// ListsForSubAgent tells whether host asked at asked for one, by what the engine wrote before it did; FromSubAgent
+// tells a sub-agent's call by its _meta, and is certain.
+type SubAgentTeller interface {
+	ListsForSubAgent(ctx context.Context, reg *registry.Registry, host proc.Process, asked time.Time) (bool, error)
+	FromSubAgent(meta map[string]any) bool
 }
 
 // Interrupter stops the running turn by the engine's own means.

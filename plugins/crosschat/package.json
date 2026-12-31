@@ -13,6 +13,7 @@
     "opencode.js",
     "omp.js",
     "log.js",
+    "tools.js",
     "libexec",
     ".claude-plugin/plugin.json"
   ]

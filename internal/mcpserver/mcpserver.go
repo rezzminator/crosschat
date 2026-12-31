@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -25,19 +26,31 @@ import (
 	"github.com/rezzminator/crosschat/internal/waker"
 )
 
-// Serve serves every tool on transport until the client leaves or ctx ends.
+// noCatalogCache asks Codex to list this server's tools anew for each thread, as a sub-agent's list is empty. Codex
+// calls the capability one for development: should it go, a sub-agent sees the tools again and its calls still fail.
+var noCatalogCache = map[string]any{"codex/tool-catalog-cache": map[string]any{"cacheable": false}}
+
+var errSubAgent = errors.New("crosschat serves main chats only, not a sub-agent: put what you need in your answer")
+
+// Serve serves the model's tools on transport until the client leaves or ctx ends.
 // host is the engine process this server runs under; nil when it could not
 // be found, which leaves tools that need the caller failing with hostErr and
 // no waker running. A client that declares VerbsCapability also gets
-// verbs.List as tools, each run through verbs.Run.
+// verbs.List as tools instead, each run through verbs.Run. A sub-agent of an engine
+// that is a SubAgentTeller gets no tool.
 func Serve(ctx context.Context, reg *registry.Registry, eng engine.Engine, host *proc.Process, hostErr error, version string, transport mcp.Transport, verbs Verbs) error {
-	server := mcp.NewServer(&mcp.Implementation{Name: "crosschat", Version: version}, nil)
+	teller, _ := eng.(engine.SubAgentTeller)
+	opts := &mcp.ServerOptions{}
+	if teller != nil {
+		opts.Capabilities = &mcp.ServerCapabilities{Experimental: noCatalogCache}
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "crosschat", Version: version}, opts)
 	var model, verbTools []*mcp.Tool
 	modelHandlers := map[string]mcp.ToolHandler{}
 	for _, spec := range tools.Listed() {
-		t := &mcp.Tool{Name: spec.Name, Description: spec.Description, InputSchema: spec.InputSchema}
+		t := &mcp.Tool{Name: spec.Name, Description: spec.Description, InputSchema: spec.InputSchema, Annotations: &mcp.ToolAnnotations{ReadOnlyHint: spec.ReadOnly}}
 		model = append(model, t)
-		modelHandlers[spec.Name] = handler(reg, eng, host, hostErr, spec.Name)
+		modelHandlers[spec.Name] = handler(reg, eng, teller, host, hostErr, spec.Name)
 	}
 	verbHandlers := map[string]mcp.ToolHandler{}
 	for _, v := range verbs.List {
@@ -56,7 +69,17 @@ func Serve(ctx context.Context, reg *registry.Registry, eng engine.Engine, host 
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			res, err := next(ctx, method, req)
 			if lr, ok := res.(*mcp.ListToolsResult); ok && err == nil && method == "tools/list" {
-				lr.Tools = listFor(req.GetSession(), model, verbTools)
+				lr.Tools = model
+				if declaresVerbs(req.GetSession()) {
+					lr.Tools = verbTools
+				} else if teller != nil && host != nil {
+					sub, err := teller.ListsForSubAgent(ctx, reg, *host, time.Now())
+					if err != nil {
+						jsonlog.Error("mcp", "cannot tell whether a sub-agent asks: it is listed the tools, and refused at a call", "engine", eng.Name(), "error", err.Error())
+					} else if sub {
+						lr.Tools = []*mcp.Tool{}
+					}
+				}
 			}
 			return res, err
 		}
@@ -102,8 +125,11 @@ func dispatch(model, verb mcp.ToolHandler) mcp.ToolHandler {
 	}
 }
 
-func handler(reg *registry.Registry, eng engine.Engine, host *proc.Process, hostErr error, name string) mcp.ToolHandler {
+func handler(reg *registry.Registry, eng engine.Engine, teller engine.SubAgentTeller, host *proc.Process, hostErr error, name string) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if teller != nil && teller.FromSubAgent(req.Params.GetMeta()) {
+			return failed(errSubAgent), nil
+		}
 		args := req.Params.Arguments
 		who := func(ctx context.Context, reg *registry.Registry) (*registry.Chat, error) {
 			return callerOf(ctx, reg, eng, host, hostErr, req.Params.GetMeta(), args)

@@ -123,29 +123,3 @@ func errOf(text string) error {
 	}
 	return errors.New(text)
 }
-
-func TestListedNamesTheHomes(t *testing.T) {
-	homeOf := func(specs []Spec) string {
-		for _, s := range specs {
-			if s.Name == "new" {
-				_, rest, _ := strings.Cut(string(s.InputSchema), `"home":{"type":"string","description":"`)
-				said, _, _ := strings.Cut(rest, `"`)
-				return said
-			}
-		}
-		return "no new tool"
-	}
-	for _, tc := range []struct{ file, want string }{
-		{`{}`, homeText},
-		{`{"engines":`, homeText},
-		{`{"engines":{"codex":{"homes":{"x":"/x"}},"claude":{"homes":{"1":"/1","2":"/2"},"default":"2"}}}`, homeText + " By name: claude 1, 2 (default); codex x."},
-	} {
-		writeSettings(t, tc.file)
-		if got := homeOf(Listed()); got != tc.want {
-			t.Errorf("home with %s = %q; want %q", tc.file, got, tc.want)
-		}
-	}
-	if got := homeOf(Specs); got != homeText {
-		t.Errorf("Listed changed Specs: %q", got)
-	}
-}

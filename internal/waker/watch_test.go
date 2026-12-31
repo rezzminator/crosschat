@@ -247,10 +247,6 @@ func TestWatchDeliversToAnOmpChatOnce(t *testing.T) {
 	send(`{"op":"busy","session":"s1"}`)
 	is("the chat busy", func(c registry.Chat) bool { return c.State == registry.StateBusy })
 
-	t.Setenv("PATH", t.TempDir()) // no crosschat there
-	previous := engine.Self
-	t.Cleanup(func() { engine.Self = previous })
-	engine.Self = "/opt/crosschat"
 	sender, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "codex", SessionID: "s-from", Name: "r2", NameSource: "user"})
 	if err != nil {
 		t.Fatal(err)
@@ -267,8 +263,8 @@ func TestWatchDeliversToAnOmpChatOnce(t *testing.T) {
 	if err := json.Unmarshal(extension.Bytes(), &l); err != nil || l.Op != "inject" || l.Session != "s1" || !strings.HasPrefix(l.Text, "hello\n") {
 		t.Fatalf("inject line %q, %v; want hello into s1", extension.Text(), err)
 	}
-	if want := `To answer, run: /opt/crosschat call r2 "your answer"`; !strings.HasSuffix(l.Text, want) {
-		t.Errorf("injected %q; want it to end with %q: omp's model has no call tool", l.Text, want)
+	if want := `To answer, use crosschat's message tool with to "r2".`; !strings.HasSuffix(l.Text, want) {
+		t.Errorf("injected %q; want it to end with %q", l.Text, want)
 	}
 	if m, err := reg.Message(ctx, id); err != nil || m.ClaimedAt == 0 {
 		t.Fatalf("message at the time of its injection = %+v, %v; want it claimed", m, err)

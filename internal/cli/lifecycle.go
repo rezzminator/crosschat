@@ -41,7 +41,7 @@ func lifecycleVerbs() []verb {
 		{"join", "CHAT|--all [--json]", map[string]bool{"all": false, "json": false}, -1, runJoin},
 		{"space", "[NAME] [--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, -1, runSpace},
 		{"resolve", "ADDRESS [--json]", js, 1, chatTool("resolve")},
-		{"work", "turn|finish|reload|join --chat ID [--now] | schedule", map[string]bool{"chat": true, "now": false, "ordered": false, "force": false, "new": true, "hide": false, "then": true}, 1, runWork},
+		{"work", "turn|finish|reload|join --chat ID [--now] | schedule | answer --message ID", map[string]bool{"chat": true, "message": true, "now": false, "ordered": false, "force": false, "new": true, "hide": false, "then": true}, 1, runWork},
 	}
 }
 
@@ -402,11 +402,15 @@ func runSpace(ctx context.Context, e env, c command) int {
 	return onCaller(ctx, e, c, "space", args)
 }
 
-// runWork is `work turn|finish|reload|join|schedule`, the body of a detached worker
+// runWork is `work turn|finish|reload|join|schedule|answer`, the body of a detached worker
 // (internal/worker starts it); errors go to its log on stderr.
 func runWork(ctx context.Context, e env, c command) int {
 	chat, ok := c.flags["chat"]
-	if !ok && c.positional[0] != "schedule" {
+	message, err := strconv.ParseInt(c.flags["message"], 10, 64)
+	if c.positional[0] == "answer" && err != nil {
+		return usageError(e, "work", "answer needs --message ID")
+	}
+	if !ok && c.positional[0] != "schedule" && c.positional[0] != "answer" {
 		return usageError(e, "work", "--chat is required")
 	}
 	return withRegistry(ctx, e, func(reg *registry.Registry) int {
@@ -414,6 +418,8 @@ func runWork(ctx context.Context, e env, c command) int {
 		switch kind := c.positional[0]; kind {
 		case "schedule":
 			err = tools.WorkSchedule(ctx, reg)
+		case "answer":
+			err = tools.WorkAnswer(ctx, reg, message)
 		case "turn":
 			err = tools.WorkTurn(ctx, reg, chat)
 		case "finish":

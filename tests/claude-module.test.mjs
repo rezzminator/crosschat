@@ -102,3 +102,16 @@ test('a mark that cannot be written leaves the other one written', async () => {
   await handlers['session.start']($, {}, (e) => e);
   assert.deepEqual(wrote, ['/s/claude-module/command-x.sock']);
 });
+
+test("a sub-agent is offered none of crosschat's tools, and nothing else changes", async () => {
+  const handlers = {};
+  register((event, handler) => { handlers[event] = handler; });
+  const shown = { isOffered: true };
+  for (const [e, want] of [
+    [{ tool: 'mcp__plugin_crosschat_crosschat__chats', for: 'list', agentId: 'a1' }, { isOffered: false }],
+    [{ tool: 'mcp__crosschat__message', for: 'call', agentId: 'a1' }, { isOffered: false }],
+    [{ tool: 'mcp__plugin_crosschat_crosschat__chats', for: 'list' }, shown],
+    [{ tool: 'mcp__harvester__read', for: 'list', agentId: 'a1' }, shown],
+    [{ tool: 'Bash', for: 'list', agentId: 'a1' }, shown],
+  ]) assert.deepEqual(await handlers['tool.offer']({}, e, async () => shown), want, JSON.stringify(e));
+});

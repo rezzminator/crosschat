@@ -6,7 +6,7 @@ import "embed"
 
 // OMPExtension is plugins/crosschat's omp.js and the files it reads beside it.
 //
-//go:embed plugins/crosschat/omp.js plugins/crosschat/log.js plugins/crosschat/package.json
+//go:embed plugins/crosschat/omp.js plugins/crosschat/log.js plugins/crosschat/tools.js plugins/crosschat/package.json
 var OMPExtension embed.FS
 
 // OMPExtensionDir is the folder of OMPExtension that holds omp.js.

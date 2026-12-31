@@ -148,12 +148,13 @@ func TestHookCallAndDrainRoundTrip(t *testing.T) {
 func TestToolListPrintsEverySpec(t *testing.T) {
 	code, out, _ := runCLI(t, "", "tool", "--list")
 	var specs []tools.Spec
-	if err := json.Unmarshal([]byte(out), &specs); code != 0 || err != nil || len(specs) != len(tools.Specs) || len(specs) == 0 {
-		t.Fatalf("tool --list = %d, %v; want %d specs", code, err, len(tools.Specs))
+	want := tools.Listed()
+	if err := json.Unmarshal([]byte(out), &specs); code != 0 || err != nil || len(specs) != len(want) || len(specs) == 0 {
+		t.Fatalf("tool --list = %d, %v; want %d specs", code, err, len(want))
 	}
 	for i, s := range specs {
-		if s.Name != tools.Specs[i].Name || s.Description != tools.Specs[i].Description {
-			t.Errorf("spec %d = %s; want %s", i, s.Name, tools.Specs[i].Name)
+		if s.Name != want[i].Name || s.Description != want[i].Description {
+			t.Errorf("spec %d = %s; want %s", i, s.Name, want[i].Name)
 		}
 	}
 }

@@ -230,15 +230,29 @@ test("the tools come from tool --list and run the tool entry with the caller", a
   assert.equal(args.to.type, "string");
   assert.equal(args.to.desc, "Receiver.");
   assert.equal(args.to.opt, undefined);
-  assert.deepEqual([args.wait.type, args.wait.isInt, args.wait.lo, args.wait.hi, args.wait.opt], ["number", true, 0, 600, true]);
   assert.deepEqual(hooks.tool.crosschat_ls.args.engine.values, ["claude", "codex", "opencode"]);
   assert.equal(hooks.tool.crosschat_ls.args.all.opt, true);
-  const { argv, env } = hooks.tool.crosschat_new.args;
-  assert.deepEqual([argv.type, argv.item.type, argv.lo, argv.desc, argv.opt], ["array", "string", 1, "Engine arguments.", true]);
-  assert.deepEqual([env.type, env.key.type, env.value.type, env.opt], ["record", "string", "string", true]);
+  await hooks.event({ event: fixture("session.created.json") });
   const out = await hooks.tool.crosschat_call.execute({ to: "a", message: "m" }, { sessionID: SID });
   assert.equal(out, `ran call --engine opencode --caller ${SID} stdin={"to":"a","message":"m"}`);
   await assert.rejects(hooks.tool.crosschat_whoami.execute({}, { sessionID: SID }), { message: "crosschat: no chat recorded for this session" });
+  await hooks.dispose();
+});
+
+test("a sub-agent's session gets no tool, one made before this process included", async () => {
+  reset();
+  const client = fakeClient();
+  const parents = { ses_before: SID, ses_person: undefined };
+  client.session.get = async ({ path: { id } }) => (id in parents ? { data: { id, parentID: parents[id] } } : { error: "not found" });
+  const hooks = await load({ client });
+  await hooks.event({ event: { type: "session.created", properties: { info: { id: "ses_child", parentID: SID, directory: "/work/demo", title: "sub" } } } });
+  const off = Object.fromEntries(Object.keys(hooks.tool).map((name) => [name, false]));
+  for (const [sessionID, want] of [["ses_child", { bash: true, ...off }], ["ses_before", { bash: true, ...off }], ["ses_person", { bash: true }], ["ses_unknown", { bash: true, ...off }]]) {
+    const message = { tools: { bash: true } };
+    await hooks["chat.message"]({ sessionID }, { message, parts: [{ type: "text", text: "go" }] });
+    assert.deepEqual(message.tools, want, sessionID);
+  }
+  for (const sessionID of ["ses_child", "ses_before"]) await assert.rejects(hooks.tool.crosschat_ls.execute({}, { sessionID }), /main chats only/);
   await hooks.dispose();
 });
 
@@ -429,7 +443,7 @@ test("the config hook registers each commands/*.md as a crosschat-{name} command
     fs.cpSync(fileURLToPath(new URL("./libexec", import.meta.url)), path.join(home, "libexec"), { recursive: true }); // a spawn that finds no launcher leaves its timeout running: 60 s more for this file
     fs.writeFileSync(path.join(home, "commands", "branch.md"), '---\ndescription: "Forks this chat."\nargument-hint: "[x]"\n---\n\n# Branch\n\nArguments: $ARGUMENTS\n\n"${CLAUDE_PLUGIN_ROOT}/libexec/crosschat" branch\n');
     fs.writeFileSync(path.join(home, "commands", "plain.md"), "no frontmatter\n");
-    for (const file of ["opencode.js", "log.js"]) fs.copyFileSync(fileURLToPath(new URL(`./${file}`, import.meta.url)), path.join(home, file));
+    for (const file of ["opencode.js", "log.js", "tools.js"]) fs.copyFileSync(fileURLToPath(new URL(`./${file}`, import.meta.url)), path.join(home, file));
     const { CrosschatPlugin } = await import(path.join(home, "opencode.js"));
     const hooks = await CrosschatPlugin({ client: fakeClient() });
     const cfg = { command: { mine: { template: "keep" } } };

@@ -2,13 +2,14 @@
 // process, fed JSON lines for the session on its screen, answering the child's
 // inject lines with sendUserMessage and its do lines (interrupt, rename, retune,
 // stop, command) with omp's own calls.
-// It registers event handlers and nothing else, and no handler returns a value:
-// omp's model sees crosschat only in the messages delivered to it.
+// It registers event handlers, none of which returns a value, and, in a main chat alone, the tools: omp's model sees
+// crosschat only in them and in the messages delivered to it, a sub-agent's not at all.
 // The line protocol is internal/capture/omp.go and internal/waker/watch.go.
 import { spawn } from "node:child_process";
 import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { logger } from "./log.js";
+import { argsFrom, callTool, toolSpecs } from "./tools.js";
 
 const LAUNCHER = fileURLToPath(new URL("./libexec/crosschat", import.meta.url));
 const IDLE_WAIT_MS = 6000; // an interrupt's wait for idle; the child's ack timeout is 10 s
@@ -153,6 +154,20 @@ export default function crosschat(pi) {
       }
     });
 
+  const registerTools = async () => {
+    for (const spec of await toolSpecs()) {
+      pi.registerTool({
+        name: spec.name,
+        label: spec.name.replaceAll("_", " "),
+        description: spec.description,
+        parameters: pi.zod.object(argsFrom(pi.zod, spec.input_schema)),
+        loadMode: "essential",
+        approval: spec.read_only ? "read" : "write",
+        execute: async (_id, args, signal) => ({ content: [{ type: "text", text: await callTool("omp", spec.name, session, args, signal) }] }),
+      });
+    }
+  };
+
   on("session_start", async () => {
     if (hub) return;
     const found = hubOf();
@@ -168,6 +183,7 @@ export default function crosschat(pi) {
     start(live.sessionManager.getEntries().some((entry) => entry.type === "message") ? "resume" : "startup", chat);
     if (name && name !== title) await pi.setSessionName(name);
     follow();
+    await registerTools();
   });
   for (const event of ["session_before_switch", "session_before_branch"]) {
     on(event, () => {

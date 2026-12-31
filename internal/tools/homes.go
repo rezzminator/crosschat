@@ -2,10 +2,8 @@ package tools
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
-	"slices"
 	"strings"
 
 	"github.com/rezzminator/crosschat/internal/address"
@@ -55,36 +53,4 @@ func birthHome(ctx context.Context, reg *registry.Registry, eng engine.Engine, s
 		return self.Home
 	}
 	return set.Homes[set.Default]
-}
-
-// homeText describes new's home; Listed adds the names the settings file holds.
-const homeText = "The engine's configuration folder (its account); default this chat's own when it runs the same engine."
-
-// Listed is Specs as a surface registers them now, new's home naming the homes
-// the settings file holds.
-func Listed() []Spec {
-	cfg, err := settings.Load()
-	if err != nil {
-		jsonlog.Error("settings", "the tools name no homes", "error", err.Error())
-		return Specs
-	}
-	var named []string
-	for _, name := range registry.Engines {
-		e := cfg.Engines[name]
-		homes := e.Names()
-		if at := slices.Index(homes, e.Default); at >= 0 {
-			homes[at] += " (default)"
-		}
-		if len(homes) > 0 {
-			named = append(named, name+" "+strings.Join(homes, ", "))
-		}
-	}
-	if len(named) == 0 {
-		return Specs
-	}
-	specs := slices.Clone(Specs)
-	at := slices.IndexFunc(specs, func(s Spec) bool { return s.Name == "new" })
-	// A home's name holds nothing JSON escapes (settings.homeName).
-	specs[at].InputSchema = json.RawMessage(strings.Replace(string(specs[at].InputSchema), homeText, homeText+" By name: "+strings.Join(named, "; ")+".", 1))
-	return specs
 }

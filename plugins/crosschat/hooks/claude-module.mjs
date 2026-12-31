@@ -7,6 +7,7 @@
 //   - opCommands: the slash commands an op runs.
 //   - defaultsPick, defaultsRestored: the home's defaults a retune must leave as they were (/model and /effort
 //     save theirs as the home's default for new sessions; a retune changes this chat alone).
+//   - toolOffer: crosschat's tools are the main chat's; no sub-agent sees or calls one.
 //   - register: the wiring; the hooks below hand $ to top-level functions only.
 
 /** Opens an op frame; the Go side (internal/engine/claude.go) writes the same prefix. */
@@ -235,7 +236,16 @@ async function sessionReceive($, e, next) {
   return { consumed: `crosschat op ${op.kind}` };
 }
 
+/** The names crosschat's tools have in Claude Code, by the plugin or by an entry in an MCP configuration. */
+const OWN_TOOL = /^mcp__(plugin_crosschat_)?crosschat__/;
+
+/** toolOffer keeps crosschat's tools, their list and their calls, from every sub-agent. */
+async function toolOffer($, e, next) {
+  return e.agentId !== undefined && OWN_TOOL.test(e.tool) ? { isOffered: false } : next(e);
+}
+
 export const register = (on) => {
+  on('tool.offer', toolOffer);
   on('session.start', sessionStart);
   on('turn.start', turnStart);
   on('turn.complete', turnComplete);

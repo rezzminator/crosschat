@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 
@@ -141,20 +140,4 @@ func declaresVerbs(s mcp.Session) bool {
 	}
 	_, ok = p.Capabilities.Experimental[VerbsCapability]
 	return ok
-}
-
-// listFor is the tool list a session sees: the model tools, and for a
-// client that declared VerbsCapability every verb tool, a verb replacing
-// the model tool of its name.
-func listFor(s mcp.Session, model, verbs []*mcp.Tool) []*mcp.Tool {
-	if !declaresVerbs(s) {
-		return model
-	}
-	out := slices.Clone(verbs)
-	for _, t := range model {
-		if !slices.ContainsFunc(verbs, func(v *mcp.Tool) bool { return v.Name == t.Name }) {
-			out = append(out, t)
-		}
-	}
-	return out
 }
