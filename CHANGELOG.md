@@ -21,6 +21,7 @@ Every release of crosschat. Versions follow [semantic versioning](https://semver
 ### Fixed
 
 - On Linux, a chat is no longer taken for ended, or its session for unknown, when it is looked at in the instant its process starts its next program.
+- A chat that was just reloaded is no longer taken for ended when its old process reports its end after the new one started; it could then not be closed or messaged although it ran on.
 
 ## [0.1.0] — 2026-12-29
 

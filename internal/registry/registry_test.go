@@ -961,6 +961,43 @@ func TestAStoredEndLeavesAHeldSessionRunning(t *testing.T) {
 	}
 }
 
+// A restarted chat's old process may report its end after the new one reported
+// its start; the chat runs on in the new one, until that one ends or is gone.
+func TestALateEndOfTheProcessARestartReplacedLeavesTheChatRunning(t *testing.T) {
+	ctx := context.Background()
+	self, err := proc.Start(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	here, old := proc.Process{PID: os.Getpid(), Start: self}, proc.Process{PID: 4242, Start: "1"}
+	for _, row := range []struct {
+		name          string
+		recorded, end proc.Process
+		running       bool
+	}{
+		{"the old process's end", here, old, true},
+		{"the end of an earlier process with the same pid", here, proc.Process{PID: here.PID, Start: self + "0"}, true},
+		{"the chat's own end", here, here, false},
+		{"an end that names no process", here, proc.Process{}, false},
+		{"an end while the recorded process is gone", proc.Process{PID: here.PID, Start: self + "0"}, old, false},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			r := openTemp(t)
+			e := Event{Kind: Start, Engine: "codex", SessionID: "s", Source: "resume", HostPID: row.recorded.PID, HostStart: row.recorded.Start}
+			if _, err := r.Record(ctx, e); err != nil {
+				t.Fatal(err)
+			}
+			c, err := r.Record(ctx, Event{Kind: End, Engine: "codex", SessionID: "s", Source: "other", HostPID: row.end.PID, HostStart: row.end.Start})
+			if err != nil || c.Running() != row.running {
+				t.Fatalf("Record = %+v, %v; want running %v", c, err, row.running)
+			}
+			if row.running && (c.HostPID != row.recorded.PID || c.HostStart != row.recorded.Start) {
+				t.Errorf("host = %d %s; want %d %s", c.HostPID, c.HostStart, row.recorded.PID, row.recorded.Start)
+			}
+		})
+	}
+}
+
 // What was read as free to go may not be when it is taken, and a claim put
 // back is the one its claimer took.
 func TestAClaimAndItsReturnCheckTheRowAsItIsNow(t *testing.T) {

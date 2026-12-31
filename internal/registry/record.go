@@ -10,6 +10,8 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+
+	"github.com/rezzminator/crosschat/internal/proc"
 )
 
 // Kind is what happened to a chat.
@@ -154,6 +156,10 @@ func (r *Registry) Record(ctx context.Context, e Event) (Chat, error) {
 		// An end read off a closed session's transcript is for a session nobody
 		// holds: one recorded meanwhile has its own word.
 		if e.Kind == End && e.Source == "stored" && !minted {
+			out = c
+			return nil
+		}
+		if e.Kind == End && c.runsElsewhere(e) {
 			out = c
 			return nil
 		}
@@ -339,6 +345,13 @@ func takeOver(ctx context.Context, tx *sql.Tx, c *Chat, e Event, ms int64) error
 		}
 	}
 	return nil
+}
+
+// runsElsewhere reports whether e comes from another process than the live one c
+// runs in. A restart leaves two on one session, and the old one's end may be
+// recorded after the new one's start: it is not the chat's.
+func (c Chat) runsElsewhere(e Event) bool {
+	return c.Running() && e.HostPID != 0 && c.HostPID != 0 && (e.HostPID != c.HostPID || e.HostStart != c.HostStart) && proc.Alive(c.HostPID, c.HostStart)
 }
 
 // headlessEnds are the End reasons that close a headless chat: crosschat's own
