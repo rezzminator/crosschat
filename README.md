@@ -22,11 +22,11 @@ A main chat gets the same four tools in Claude Code, Codex, OpenCode and omp. A 
 | Tool | What it does |
 |---|---|
 | `chats` | Lists the running chats: address, engine, state, folder, last activity; `ended` adds the newest 100 ended ones. With `chat`, shows one: its last request, its last answer, and the file with its conversation. |
-| `message` | Writes to another chat, which starts a turn. With `answer`, the answer comes back as a message when that turn ends; the asking chat does not wait. |
+| `message` | A busy chat may see the message mid-turn. With `answer`, a running chat's reply comes back automatically. An ended chat gets the message on resume; ask it to reply. |
 | `new_chat` | Starts a chat in a window of its own, by default with the engine and in the folder of the chat that asks. |
 | `end_chat` | Ends a chat once its running turn is over: another one, or the chat itself. |
 
-Everything else is on the command line, and the model is told so: `crosschat --help` lists every verb. The most used:
+`crosschat --help` lists every verb. `crosschat help call` and `crosschat call --help` explain the same command without contacting a chat. Use `--` before a literal message like `--help`: `crosschat call review -- --help`. The most used:
 
 | Command | What it does |
 |---|---|

@@ -75,10 +75,11 @@ func TestLinkedAddressRunsTheVerbThereWithItsArgumentsAsGiven(t *testing.T) {
 		{[]string{"status", "devbox:alpha", "--json"}, `'status' 'alpha' '--json'|`},
 		{[]string{"last", "devbox:name#ab12"}, `'last' 'name#ab12'|`},
 		{[]string{"call", "devbox:alpha", "hello there", "--wait", "5"}, `'call' 'alpha' 'hello there' '--wait' '5'|`},
-		{[]string{"call", "--from", "me", "devbox:alpha", "hi"}, `'call' 'alpha' 'hi' '--reply-via' 'mac:me'|`},
-		{[]string{"call", "--from=me", "devbox:alpha", "hi"}, `'call' 'alpha' 'hi' '--reply-via' 'mac:me'|`},
+		{[]string{"call", "--from", "me", "devbox:alpha", "hi"}, `'call' '--reply-via' 'mac:me' 'alpha' 'hi'|`},
+		{[]string{"call", "--from=me", "devbox:alpha", "hi"}, `'call' '--reply-via' 'mac:me' 'alpha' 'hi'|`},
+		{[]string{"call", "--from", "me", "devbox:alpha", "--", "--help"}, `'call' '--reply-via' 'mac:me' 'alpha' '--' '--help'|`},
 		{[]string{"ask", "--timeout", "9", "devbox:alpha", "q"}, `'ask' '--timeout' '9' 'alpha' 'q'|`},
-		{[]string{"ask", "--from", "me", "devbox:alpha", "q"}, `'ask' 'alpha' 'q' '--reply-via' 'mac:me'|`},
+		{[]string{"ask", "--from", "me", "devbox:alpha", "q"}, `'ask' '--reply-via' 'mac:me' 'alpha' 'q'|`},
 		{[]string{"watch", "devbox:alpha", "--once"}, `'watch' 'alpha' '--once'|`},
 		{[]string{"schedule", "set", "--in", "5m", "--prompt", "x", "--chat", "devbox:alpha"}, `'schedule' 'set' '--in' '5m' '--prompt' 'x' '--chat' 'alpha'|`},
 		{[]string{"kill", "devbox:alpha", "--now"}, `'kill' 'alpha' '--now'|`},
@@ -133,9 +134,9 @@ func TestAddressesThatStayLocalRunNoSsh(t *testing.T) {
 		}
 	}
 	// --to with only this machine's receivers stays one local call: mac: is this machine.
-	code, out, errOut := runCLI(t, "", "call", "--to", "mac:alpha,beta", "hi")
+	code, out, errOut := runCLI(t, "", "call", "--to", "mac:alpha,beta", "--", "--help")
 	if code != 1 || out != "alpha: not sent: no chat matches \"alpha\"\nbeta: not sent: no chat matches \"beta\"\n" || errOut != "crosschat: call: 2 of 2 receivers did not take the message\n" {
-		t.Errorf("call --to mac:alpha,beta = %d, %q, %q; want a local report and exit 1", code, out, errOut)
+		t.Errorf("call --to mac:alpha,beta -- --help = %d, %q, %q; want a local report and exit 1", code, out, errOut)
 	}
 	if got := sshLog(dir); got != "" {
 		t.Errorf("ssh ran for local addresses: %s", got)
@@ -223,7 +224,7 @@ func TestReplyViaReachesTheVerbAsThePlainAddressWithoutThatLink(t *testing.T) {
 	linked(t)
 	var errOut bytes.Buffer
 	for _, row := range []struct{ via, want string }{{"lab:alpha", "alpha"}, {"devbox:alpha", "devbox:alpha"}} {
-		ctx, rest, code, done := routeLinks(context.Background(), env{stderr: &errOut}, []string{"call", "--reply-via", row.via, "beta", "hi"})
+		ctx, rest, code, done := (verb{name: "call"}).routeLinks(context.Background(), env{stderr: &errOut}, []string{"call", "--reply-via", row.via, "beta", "hi"})
 		got, ok := link.ReplyVia(ctx)
 		if done || code != 0 || strings.Join(rest, " ") != "call beta hi" || !ok || got != row.want {
 			t.Errorf("--reply-via %s = %v %d %v, reply %q %v; want call beta hi with reply %q", row.via, done, code, rest, got, ok, row.want)
@@ -314,7 +315,7 @@ func TestCallAcrossALinkNamesTheDetectedCallerAsSender(t *testing.T) {
 	for _, verb := range []string{"call", "ask"} {
 		os.Remove(filepath.Join(dir, "log"))
 		runCLI(t, "", verb, "devbox:alpha", "hi")
-		if got, want := sshLog(dir), sshHead+`'crosschat' '`+verb+`' 'alpha' 'hi' '--reply-via' 'mac:sender'|`+"\n"; got != want {
+		if got, want := sshLog(dir), sshHead+`'crosschat' '`+verb+`' '--reply-via' 'mac:sender' 'alpha' 'hi'|`+"\n"; got != want {
 			t.Errorf("%s ran\n%s\nwant %s", verb, got, want)
 		}
 	}

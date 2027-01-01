@@ -28,7 +28,7 @@ Where Vocabulary or Runtime disagrees with the code on a path, command or conven
 - terminal: the tmux and Herdr backends that open, respawn, show, place, type into and close a chat's pane, each act on a stored ref first proving the chat's process runs there; its ref is `tmux:{socket}:{pane id}` or `herdr:{socket}:{terminal id}` · `internal/terminal/`
 - hook drain: the claim at a prompt and at a turn's end whose answer the engine is sure to read, handed over in the hook's output; catches what the wake missed · `internal/capture/`
 - envelope: a delivered message's text, the body plus one line naming the sender and how to reply, by the message tool, or that it is an answer brought back; an engine's own command goes bare · `internal/envelope/`
-- tools: one implementation behind the MCP server, the CLI and OpenCode's native tools; `Specs` lists those every surface serves; omp's model gets none · `internal/tools/`
+- tools: one implementation behind the MCP server, the CLI and the native tools of OpenCode and omp; `Specs` lists those every surface serves · `internal/tools/`
 - MCP server: `crosschat mcp --engine {claude|codex}` over stdio, OpenCode and omp using none; without `--engine` it serves a program, with no waker and no calling chat · `internal/mcpserver/`
 - CLI: verbs, rendering and the internal entries `hook`, `mcp`, `watch --engine`, `tool`, `work`, `codex-screen` · `internal/cli/`
 - doctor: one `{ok|WARN|FAIL} {check}: {text}[ — fix: {fix}]` row per check, exit 0 once it ran whatever it found, 2 when it could not run; takes `--since` · `internal/doctor/`, `plugins/crosschat/libexec/doctor`

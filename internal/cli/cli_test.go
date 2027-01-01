@@ -34,7 +34,7 @@ func TestRunRefusesWhatItCannotParse(t *testing.T) {
 		args   []string
 		stderr string
 	}{
-		{[]string{"fly"}, "crosschat: unknown command \"fly\"\n" + usage() + "\n"},
+		{[]string{"fly"}, "crosschat: unknown command \"fly\"; run crosschat --help for the command list\n"},
 		{[]string{"ls", "--bogus"}, "crosschat ls: unknown flag --bogus\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]\n"},
 		{[]string{"ls", "--engine"}, "crosschat ls: --engine needs a value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]\n"},
 		{[]string{"ls", "--json=yes"}, "crosschat ls: --json takes no value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]\n"},
@@ -50,8 +50,8 @@ func TestRunRefusesWhatItCannotParse(t *testing.T) {
 			t.Errorf("%v = %d, stdout %q, stderr\n%q\nwant 2, stderr\n%q", tc.args, code, out, errOut, tc.stderr)
 		}
 	}
-	if code, out, _ := runCLI(t, ""); code != 2 || out != usage()+"\n" {
-		t.Errorf("no arguments = %d, %q; want 2 and the usage", code, out)
+	if code, out, diagnostic := runCLI(t, ""); code != 2 || out != "" || diagnostic != usage()+"\n" {
+		t.Errorf("no arguments = %d, %q, %q; want 2 and usage on stderr", code, out, diagnostic)
 	}
 	if code, out, _ := runCLI(t, "", "version"); code != 0 || out != "crosschat 1.0.0\n" {
 		t.Errorf("version = %d, %q", code, out)
@@ -104,9 +104,9 @@ func TestHookCallAndDrainRoundTrip(t *testing.T) {
 		{"", []string{"name", "pinged", "--chat", sid}, 0, "named \"pinged\"; address \"pinged\"; the engine's own title is unchanged (only the running process can, and it has no outside route)\n"},
 		{"", []string{"ls", "--engine", "codex"}, 0, "no chats\n"},
 		{`{"session_id":"` + sid + `","hook_event_name":"SessionEnd","reason":"prompt_input_exit"}`, []string{"hook", "claude"}, 0, ""},
-		{"", []string{"call", "pinged", "are you there"}, 0, "message 1 to \"pinged\" (ended): queued: the receiver is not running; it gets the message when it is resumed\n"},
+		{"", []string{"call", "pinged", "--", "--help"}, 0, "message 1 to \"pinged\" (ended): queued: the receiver is not running; it gets the message when it is resumed\n"},
 		{fixture("user-prompt-submit.json"), []string{"hook", "claude"}, 0,
-			`{"hookSpecificOutput":{"additionalContext":"are you there\n\n— crosschat message from a shell (tester); it has no reply address.","hookEventName":"UserPromptSubmit"}}` + "\n"},
+			`{"hookSpecificOutput":{"additionalContext":"--help\n\n— crosschat message from a shell (tester); it has no reply address.","hookEventName":"UserPromptSubmit"}}` + "\n"},
 		{"{not json", []string{"hook", "claude"}, 0, ""},
 		{`{"name":"pinged"}`, []string{"tool", "whoami", "--engine", "claude"}, 1, "crosschat: whoami needs --caller\n"},
 		{`{"chat":"nobody"}`, []string{"tool", "status", "--engine", "claude"}, 4, "crosschat: no chat matches \"nobody\"\n"},

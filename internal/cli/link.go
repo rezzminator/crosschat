@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/tabwriter"
 
@@ -18,13 +19,10 @@ import (
 // linkVerbFlags are the flags of `link add`.
 var linkVerbFlags = map[string]bool{"host": true, "bin": true}
 
-// linkValued is every flag taking a value in any verb: such a value is never a chat target.
-var linkValued = map[string]bool{
-	"engine": true, "name": true, "directory": true, "model": true, "effort": true, "home": true, "terminal": true,
-	"space": true, "prompt-file": true, "timeout": true, "settle": true, "env": true, "bin": true, "tail": true,
-	"wait": true, "from": true, "then": true, "file": true, "to": true, "chat": true, "delay": true, "filter": true,
-	"margin": true, "idle-after": true, "on-idle": true, "on-exit": true, "poll": true, "quiet-after": true,
-	"reply-via": true, "host": true,
+// Link routing and help must skip the same values the verb parser consumes.
+// A linked ask also accepts --from, which is stripped before forwarding.
+func (v verb) takesValue(name string) bool {
+	return v.flags[name] || name == replyViaFlag || (v.name == "ask" && name == "from")
 }
 
 // linkTarget is, per verb that can cross a link, where its address sits: "" the first argument, else
@@ -40,7 +38,7 @@ const replyViaFlag = "reply-via"
 // routeLinks is the one call at the top of Run: a verb whose address is `{link}:{chat}` runs on that
 // machine, `ls` gains the links' rows, `--reply-via` reaches the verb that records the sender. It returns
 // the context and arguments the local verb then takes, or done with the exit code when it ran the verb.
-func routeLinks(ctx context.Context, e env, args []string) (context.Context, []string, int, bool) {
+func (v verb) routeLinks(ctx context.Context, e env, args []string) (context.Context, []string, int, bool) {
 	if len(args) == 0 || args[0] == "link" {
 		return ctx, args, 0, false
 	}
@@ -52,11 +50,14 @@ func routeLinks(ctx context.Context, e env, args []string) (context.Context, []s
 	if !crosses {
 		return ctx, args, 0, false
 	}
-	rest, reply := cutFlag(args, replyViaFlag)
-	at, prefix, from, file, local := findTarget(rest, flag)
-	_, to := cutFlag(rest, "to")
+	rest, reply := v.cutFlag(args, replyViaFlag)
+	at, prefix, from, file, local := v.findTarget(rest, flag)
+	var to string
+	if local {
+		rest, to = v.cutFlag(rest, "to")
+	}
 	if reply == "" && (local && !strings.Contains(to, ":") || !local && (at < 0 || !strings.Contains(rest[at], ":"))) {
-		return ctx, rest, 0, false
+		return ctx, args, 0, false
 	}
 	cfg, err := link.Load()
 	if err != nil {
@@ -86,7 +87,7 @@ func routeLinks(ctx context.Context, e env, args []string) (context.Context, []s
 		return ctx, args, 2, true
 	}
 	if verb == "call" || verb == "ask" {
-		rest, _ = cutFlag(rest, "from")
+		rest, _ = v.cutFlag(rest, "from")
 		if from == "" {
 			if from, err = detectedSender(ctx); err != nil {
 				return ctx, args, fail(e, err), true
@@ -97,7 +98,7 @@ func routeLinks(ctx context.Context, e env, args []string) (context.Context, []s
 			if err != nil {
 				return ctx, args, fail(e, err), true
 			}
-			rest = append(rest, "--reply-via", self+":"+from)
+			rest = slices.Insert(rest, 1, "--reply-via", self+":"+from)
 		}
 	}
 	tty := verb == "open" || verb == "switch"
@@ -125,13 +126,12 @@ func routeCallTo(ctx context.Context, e env, cfg link.Config, args []string, to 
 		here[i] = target.Chat
 		remote = remote || target.IsRemote()
 	}
-	rest, _ := cutFlag(args, "to")
 	if !remote {
-		return ctx, append(rest, "--to", strings.Join(here, ",")), 0, false
+		return ctx, slices.Insert(args, 1, "--to", strings.Join(here, ",")), 0, false
 	}
 	code := 0
 	for _, t := range targets {
-		if c := run(ctx, e, append([]string{"call", t}, rest[1:]...)); code == 0 {
+		if c := run(ctx, e, append([]string{"call", t}, args[1:]...)); code == 0 {
 			code = c
 		}
 	}
@@ -139,8 +139,9 @@ func routeCallTo(ctx context.Context, e env, cfg link.Config, args []string, to 
 }
 
 // cutFlag removes `--name value` or `--name=value` from args and returns the rest and the value.
-func cutFlag(args []string, name string) ([]string, string) {
-	for i, arg := range args {
+func (v verb) cutFlag(args []string, name string) ([]string, string) {
+	for i := 1; i < len(args); i++ {
+		arg := args[i]
 		if arg == "--" {
 			break
 		}
@@ -150,6 +151,9 @@ func cutFlag(args []string, name string) ([]string, string) {
 		if value, ok := strings.CutPrefix(arg, "--"+name+"="); ok {
 			return append(append([]string{}, args[:i]...), args[i+1:]...), value
 		}
+		if flag, ok := strings.CutPrefix(arg, "--"); ok && v.takesValue(flag) {
+			i++
+		}
 	}
 	return args, ""
 }
@@ -157,7 +161,7 @@ func cutFlag(args []string, name string) ([]string, string) {
 // findTarget locates the address of a verb's arguments (args[0] is the verb): its index, the flag prefix
 // the value carries ("--name=" for an inline value), the value of --from, whether --file is given, and
 // local when the verb's targets stay on this machine (call --to).
-func findTarget(args []string, byFlag string) (at int, prefix, from string, file, local bool) {
+func (v verb) findTarget(args []string, byFlag string) (at int, prefix, from string, file, local bool) {
 	at = -1
 	for i := 1; i < len(args); i++ {
 		arg := args[i]
@@ -178,7 +182,7 @@ func findTarget(args []string, byFlag string) (at int, prefix, from string, file
 		case name == "file":
 			file = true
 		}
-		if !isFlag || !linkValued[name] {
+		if !isFlag || !v.takesValue(name) {
 			continue
 		}
 		switch {

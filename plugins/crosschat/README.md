@@ -8,7 +8,7 @@ Records each chat: engine, session, folder, name, state (`busy` or `idle`), last
 
 ## Tools
 
-`chats` (list the chats, or show one), `message` (with `answer`, the answer comes back by itself), `new_chat` and `end_chat`, for the main chat of every engine; a sub-agent gets none. Claude Code and Codex get them as an MCP server named `crosschat`; OpenCode gets them as `crosschat_chats` and so on, omp by their bare names. Everything else is on the command line: `crosschat --help`.
+`chats` (list the chats, or show one), `message` (with `answer`, a running chat's answer comes back by itself), `new_chat` and `end_chat`, for the main chat of every engine; a sub-agent gets none. Claude Code and Codex get them as an MCP server named `crosschat`; OpenCode gets them as `crosschat_chats` and so on, omp by their bare names. `crosschat --help` lists commands; `crosschat help COMMAND` explains one.
 
 Claude Code also gets the commands `/crosschat:reload`, `/crosschat:schedule`, `/crosschat:space` and `/crosschat:branch`. On Claude Code 2.1.287 or later a chat loads the plugin's function-hook module, and crosschat then renames, retunes (model, effort), interrupts and stops that running chat inside its own process (a retune leaves the home's default model and effort as they were); without it, a running chat keeps its title, a retune restarts the chat, an interrupt is an Escape keypress in its terminal, and a stop ends the process.
 

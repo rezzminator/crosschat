@@ -69,8 +69,11 @@ func scheduleTool(ctx context.Context, reg *registry.Registry, caller *registry.
 
 func scheduleSet(ctx context.Context, reg *registry.Registry, caller *registry.Chat, chat, every, in, at, prompt string, wake bool) (Result, error) {
 	// Beside every, in or at says when the first fire is.
-	if in != "" && at != "" || every == "" && in == "" && at == "" {
-		return Result{}, errors.New("schedule: give one of every, in or at")
+	if in != "" && at != "" {
+		return Result{}, errors.New("schedule: use either --in or --at for the first message, not both")
+	}
+	if every == "" && in == "" && at == "" {
+		return Result{}, errors.New("schedule: use --in or --at for one message, --every to repeat")
 	}
 	if prompt == "" {
 		return Result{}, errors.New("schedule: prompt is empty")

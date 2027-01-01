@@ -52,7 +52,7 @@ func verbs() []verb {
 		{"ls", "[--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]", map[string]bool{"all": false, "killed": false, "uncapped": false, "engine": true, "directory": true, "session": true, "json": false}, 0, runLs},
 		{"status", "CHAT [--json]", map[string]bool{"json": false}, 1, runStatus},
 		{"last", "CHAT [--json]", map[string]bool{"json": false}, 1, chatTool("last")},
-		{"call", "[--force-now] [--then MSG]... [--file PATH] [--wait S] [--wake] [--from CHAT] [--json] TO MESSAGE | --to TO[,TO...] MESSAGE", map[string]bool{"force-now": false, "then": true, "file": true, "to": true, "wait": true, "wake": false, "from": true, "json": false}, -1, runCall},
+		{"call", "[--force-now] [--then MSG]... [--wait S] [--wake] [--from CHAT] [--json] {TO | --to TO[,TO...]} {MESSAGE | --file PATH}", map[string]bool{"force-now": false, "then": true, "file": true, "to": true, "wait": true, "wake": false, "from": true, "json": false}, -1, runCall},
 		{"ask", "[--timeout S] [--settle S] [--now] [--progress] [--json] TO MESSAGE", map[string]bool{"progress": false, "timeout": true, "settle": true, "now": false, "json": false}, 2, runAsk},
 		{"watch", "TARGET|GLOB... [--transitions [--no-working] [--quiet-after S]] [--idle-after S] [--on-idle CMD] [--on-exit CMD] [--once] [--poll S]", watchFlags, -1, runWatchVerb},
 		{"schedule", "set {--every INTERVAL [--in DELAY | --at TIME] | --in DELAY | --at TIME} --prompt TEXT [--chat CHAT] [--wake] [CHAT] | ls [--fired] [--json] | rm ID", map[string]bool{"fired": false, "every": true, "in": true, "at": true, "prompt": true, "chat": true, "wake": false, "json": false}, -1, runSchedule},
@@ -60,7 +60,7 @@ func verbs() []verb {
 		{"name", "NAME [--chat CHAT] [--json]", map[string]bool{"chat": true, "json": false}, 1, runName},
 		{"link", "add NAME --host HOST [--bin PATH] | ls | test [NAME] | rename OLD NEW | rm NAME | self [NAME]", linkVerbFlags, -1, runLink},
 		{"read", "CHAT|TRANSCRIPT_PATH [--tail N] [--condensed] [--json]", map[string]bool{"tail": true, "condensed": false, "json": false}, 1, runRead},
-		{"stream", "CHAT [--filter REGEX] [--margin N] [--from-start] [--raw] [--no-follow]", map[string]bool{"filter": true, "margin": true, "from-start": false, "raw": false, "no-follow": false}, 1, runStream},
+		{"stream", "CHAT|TRANSCRIPT_PATH [--filter REGEX] [--margin N] [--from-start] [--raw] [--no-follow]", map[string]bool{"filter": true, "margin": true, "from-start": false, "raw": false, "no-follow": false}, 1, runStream},
 		{"find", "EXCERPT_FILE [--json] [--also-home DIR]...", map[string]bool{"json": false, "also-home": true}, 1, runFind},
 		{"history", "SESSION_ID_PREFIX|TRANSCRIPT_PATH [MESSAGES] [--project SLUG]", map[string]bool{"project": true}, -1, runHistory},
 		{"save", "FILE [--chat CHAT | --transcript PATH] [--json]", map[string]bool{"chat": true, "transcript": true, "json": false}, 1, runSave},
@@ -73,21 +73,20 @@ func verbs() []verb {
 		{engine.CodexScreenVerb, "-- CODEX_COMMAND_LINE", map[string]bool{}, -1, runCodexScreen},
 		{"hook", "ENGINE", map[string]bool{}, 1, runHook},
 		{"mcp", "[--engine ENGINE]", map[string]bool{"engine": true}, 0, runMCP},
-		{"tool", "NAME --engine ENGINE --caller SESSION_ID | tool --list", map[string]bool{"engine": true, "caller": true, "list": false}, -1, runTool},
+		{"tool", "NAME --engine ENGINE --caller SESSION_ID | --list", map[string]bool{"engine": true, "caller": true, "list": false}, -1, runTool},
 	}, lifecycleVerbs()...)
 }
 
 func usage() string {
 	var b strings.Builder
-	b.WriteString("usage:\n")
+	b.WriteString("usage: crosschat COMMAND [OPTIONS]\n  Help: crosschat help COMMAND  or  crosschat COMMAND --help\n")
 	for _, v := range verbs() {
 		fmt.Fprintf(&b, "  crosschat %s %s\n", v.name, v.args)
 	}
 	return strings.TrimSuffix(b.String(), "\n")
 }
 
-// Run runs one command line (without the program name) and returns its exit
-// code: 0 done, 1 failed, 2 not understood.
+// Run runs one command line (without the program name). See exit.go for exit codes.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer, version string) int {
 	if self, err := os.Executable(); err == nil { // without it Codex screens start with no server of their own
 		engine.Self = engine.LinkedBinary(self)
@@ -102,21 +101,29 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 // run is Run over e.
 func run(ctx context.Context, e env, args []string) int {
 	stdout, stderr := e.stdout, e.stderr
-	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
-		fmt.Fprintln(stdout, usage())
-		if len(args) == 0 {
-			return 2
-		}
-		return 0
+	help := len(args) > 0 && (args[0] == "help" || helpFlag(args[0]))
+	if help {
+		args = args[1:]
 	}
-	ctx = address.WithSelf(ctx, detectCaller)
-	ctx, args, code, done := routeLinks(ctx, e, args)
-	if done {
-		return code
+	if len(args) == 0 {
+		if !help {
+			fmt.Fprintln(stderr, usage())
+			return exitUsage
+		}
+		fmt.Fprintln(stdout, usage())
+		return exitDone
 	}
 	for _, v := range verbs() {
 		if v.name != args[0] {
 			continue
+		}
+		// Even ls can fan out over SSH. Recognize help before touching a link.
+		if help || v.wantsHelp(args[1:]) {
+			return v.help(e, args[1:], help)
+		}
+		ctx, args, code, done := v.routeLinks(address.WithSelf(ctx, detectCaller), e, args)
+		if done {
+			return code
 		}
 		c, err := parse(args[1:], v.flags)
 		if err == nil && v.positional >= 0 && len(c.positional) != v.positional {
@@ -128,7 +135,7 @@ func run(ctx context.Context, e env, args []string) int {
 		}
 		return v.run(ctx, e, c)
 	}
-	fmt.Fprintf(stderr, "crosschat: unknown command %q\n%s\n", args[0], usage())
+	fmt.Fprintf(stderr, "crosschat: unknown command %q; run crosschat --help for the command list\n", args[0])
 	return 2
 }
 

@@ -374,9 +374,9 @@ func TestScheduleSetListRemove(t *testing.T) {
 	for _, bad := range []struct{ args, want string }{
 		{`{"action":"rm","id":999}`, "remove schedule 999: no such schedule"},
 		{`{"action":"rm"}`, "schedule: rm needs the schedule's id"},
-		{`{"action":"set","prompt":"x","chat":"beta"}`, "schedule: give one of every, in or at"},
-		{`{"action":"set","in":"1h","at":"23:59","prompt":"x","chat":"beta"}`, "schedule: give one of every, in or at"},
-		{`{"action":"set","every":"1h","in":"1h","at":"23:59","prompt":"x","chat":"beta"}`, "schedule: give one of every, in or at"},
+		{`{"action":"set","prompt":"x","chat":"beta"}`, "schedule: use --in or --at for one message, --every to repeat"},
+		{`{"action":"set","in":"1h","at":"23:59","prompt":"x","chat":"beta"}`, "schedule: use either --in or --at for the first message, not both"},
+		{`{"action":"set","every":"1h","in":"1h","at":"23:59","prompt":"x","chat":"beta"}`, "schedule: use either --in or --at for the first message, not both"},
 		{`{"action":"set","every":"1h","chat":"beta"}`, "schedule: prompt is empty"},
 		{`{"action":"set","every":"1h","prompt":"x"}`, "schedule: chat is required (a shell is not a chat)"},
 		{`{"action":"set","every":"500ms","prompt":"x","chat":"beta"}`, `schedule: every: interval "500ms" is too short: minimum 1s`},

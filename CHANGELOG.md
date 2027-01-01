@@ -6,6 +6,8 @@ Every release of crosschat. Versions follow [semantic versioning](https://semver
 
 ### Added
 
+- `crosschat help COMMAND`, `COMMAND --help` and `COMMAND -h` explain a command locally, even for a linked chat. Put `--` before a literal message of `-h` or `--help`.
+
 - [omp](https://omp.sh) is the fourth engine: its chats are listed, started, resumed, forked, reloaded, named, retuned, interrupted, messaged, read and closed like the others. crosschat loads its extension into each omp chat it starts, with nothing to install; one opened another way takes messages after `crosschat join`, or with `omp.js` named under `extensions:` in omp's settings.
 - crosschat adds nothing to an omp chat's context but its four tools and the messages sent to it: its extension brings no command, skill or prompt, and it passes omp no flag of its own that changes the context. A start with `--system-prompt`, `--system-prompt-template`, `--append-system-prompt`, `--skill`, `--tools`, `--no-tools` or `--trusted-extension` is refused, and no chat is recorded; every other omp flag you give, such as `-e`, `--hook`, `--config` or `--plugin-dir`, reaches omp as it is.
 - `crosschat omp-extension` prints the path of the omp extension of the installed crosschat, for a loader that brings it into every omp.
