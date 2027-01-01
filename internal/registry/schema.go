@@ -137,8 +137,8 @@ ALTER TABLE message ADD COLUMN wake INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE schedule ADD COLUMN wake INTEGER NOT NULL DEFAULT 0;
 `
 
-// schemaV5 keeps each chat's last model-written summary and what it was
-// written from.
+// schemaV5 adds a table nothing reads or writes any more: it kept model-written
+// summaries, and stays until a later schema drops it.
 const schemaV5 = `
 CREATE TABLE summary (
   chat_id TEXT PRIMARY KEY REFERENCES chat(chat_id),

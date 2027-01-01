@@ -38,7 +38,7 @@ func TestRunRefusesWhatItCannotParse(t *testing.T) {
 		{[]string{"ls", "--bogus"}, "crosschat ls: unknown flag --bogus\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]\n"},
 		{[]string{"ls", "--engine"}, "crosschat ls: --engine needs a value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]\n"},
 		{[]string{"ls", "--json=yes"}, "crosschat ls: --json takes no value\nusage: crosschat ls [--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]\n"},
-		{[]string{"status"}, "crosschat status: status takes 1 argument(s), got 0\nusage: crosschat status CHAT [--json] [--summary] [--ask] [--engine claude|codex] [--model M]\n"},
+		{[]string{"status"}, "crosschat status: status takes 1 argument(s), got 0\nusage: crosschat status CHAT [--json]\n"},
 		{[]string{"call", "a", "b", "--wait", "soon"}, "crosschat call: --wait \"soon\" is not a number of seconds\n"},
 		{[]string{"whoami"}, "crosschat: this process runs inside no chat crosschat knows; name one with --chat\n"},
 		{[]string{"watch", "--engine", "vim", "--host-pid", "1"}, "crosschat watch: unknown engine \"vim\" (want claude, codex, opencode or omp)\n"},

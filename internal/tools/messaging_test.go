@@ -8,14 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/rezzminator/crosschat/internal/link"
 	"github.com/rezzminator/crosschat/internal/registry"
-	"github.com/rezzminator/crosschat/internal/terminal"
-	"github.com/rezzminator/crosschat/internal/testjail"
 )
 
 // receiver is a stand-in for beta's own process: it takes beta's mail the way
@@ -283,96 +280,6 @@ func TestAskFactsAndProgress(t *testing.T) {
 	var flat map[string]any
 	if err := errors.Join(err, json.Unmarshal(raw, &flat)); err != nil || flat["answer"] != "four" || flat["tools"] != 1.0 || flat["to"] != "beta" {
 		t.Errorf("ask --json = %s, %v; want one flat object", raw, err)
-	}
-}
-
-// fakeOneshot puts a claude on PATH that keeps its stdin in the returned file
-// and answers "SAID".
-func fakeOneshot(t *testing.T) string {
-	t.Helper()
-	bin, out := t.TempDir(), filepath.Join(t.TempDir(), "stdin")
-	if err := testjail.WriteExecutable(filepath.Join(bin, "claude"), []byte("#!/bin/sh\ncat > '"+out+"'\necho '{\"result\":\"SAID\"}'\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return out
-}
-
-func TestStatusSummaryAndAsk(t *testing.T) {
-	ctx := context.Background()
-	reg, _ := fleet(t)
-	withFakes(t, &fakeTerminal{})
-	fixture, err := filepath.Abs("../transcript/testdata/claude/projects/-work-demo/aaaaaaaa-1111-2222-3333-444444444444.jsonl")
-	if err != nil {
-		t.Fatal(err)
-	}
-	chat, err := reg.Record(ctx, registry.Event{Kind: registry.Start, Engine: "claude", SessionID: "aaaaaaaa-1111-2222-3333-444444444444", Name: "saver", NameSource: "user", Directory: "/work/demo", TranscriptPath: fixture, At: t0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	copied := filepath.Join(t.TempDir(), "saver.jsonl")
-	if raw, err := os.ReadFile(fixture); err != nil || os.WriteFile(copied, raw, 0o600) != nil {
-		t.Fatal(err)
-	}
-	if _, err := reg.Record(ctx, registry.Event{Kind: registry.Refresh, Engine: "claude", SessionID: chat.SessionID, TranscriptPath: copied}); err != nil {
-		t.Fatal(err)
-	}
-	stdin := fakeOneshot(t)
-	read := func() string { b, _ := os.ReadFile(stdin); return string(b) }
-	entries := "user: Please sketch the harbour lighthouse plan\n\nassistant: Drafting the lighthouse plan now\n\ntool Write: {\"file_path\":\"plan.md\",\"content\":\"a < b\"}\n\nuser: Now add a \"foghorn\" section\n\n"
-
-	res, err := run(t, reg, nil, "status", `{"chat":"saver","summary":true}`)
-	if d := res.Data.(statusData); err != nil || d.Summary != "SAID" || d.Ask != "" {
-		t.Fatalf("status summary = %+v, %v; want summary SAID", d, err)
-	}
-	wantSummary := "Summarize this exchange in <= 40 words: what was asked, what was delivered or is still in flight.\n\nLast prompt: \n\nLast answer: \n\nLast entries:\n" + entries
-	if got := read(); got != wantSummary {
-		t.Errorf("summary prompt = %q; want %q", got, wantSummary)
-	}
-
-	// A summary is kept until the transcript grows or another writer is asked for.
-	summary := func(args string, ran, cached bool) {
-		t.Helper()
-		os.Remove(stdin)
-		res, err := run(t, reg, nil, "status", args)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d := res.Data.(statusData)
-		if ranNow := read() != ""; ranNow != ran || d.SummaryCached != cached || d.Summary != "SAID" || !strings.HasSuffix(res.Text, "\nsummary: SAID") {
-			t.Errorf("status %s: writer ran %v, cached %v, %q; want ran %v, cached %v", args, ranNow, d.SummaryCached, d.Summary, ran, cached)
-		}
-	}
-	summary(`{"chat":"saver","summary":true}`, false, true)
-	summary(`{"chat":"saver","summary":true,"model":"other"}`, true, false)
-	summary(`{"chat":"saver","summary":true}`, true, false)
-	f, err := os.OpenFile(copied, os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f.WriteString(`{"type":"user","timestamp":"2026-01-02T03:05:00Z","message":{"role":"user","content":"And a jetty"}}` + "\n")
-	f.Close()
-	summary(`{"chat":"saver","summary":true}`, true, false)
-	summary(`{"chat":"saver","summary":true}`, false, true)
-	if res, err := run(t, reg, nil, "status", `{"chat":"saver"}`); err != nil || res.Data.(statusData).SummaryCached || res.Data.(statusData).Summary != "" {
-		t.Errorf("status without summary = %+v, %v; want none", res.Data, err)
-	}
-
-	// ask reads the live screen, which only a chat in a terminal has.
-	if _, err := run(t, reg, nil, "status", `{"chat":"saver","ask":true}`); err == nil || !errors.Is(err, terminal.ErrNoTerminal) {
-		t.Errorf("status ask without a terminal: error %v; want the no-terminal error", err)
-	}
-	ref, host := "fake:1", registry.HostingPane
-	if _, err := reg.Set(ctx, chat.ChatID, registry.Patch{Terminal: &ref, Hosting: &host}); err != nil {
-		t.Fatal(err)
-	}
-	res, err = run(t, reg, nil, "status", `{"chat":"saver","ask":true}`)
-	if d := res.Data.(statusData); err != nil || d.Ask != "SAID" || d.Summary != "" {
-		t.Fatalf("status ask = %+v, %v; want ask SAID", d, err)
-	}
-	wantAsk := "State this chat's CURRENT status in <= 40 words: what it is doing right now, and whether it is working, waiting on input, blocked, finished, or errored. Ground the answer in the live pane capture; use the last human exchange only as background context.\n\nLast prompt: \n\nLive pane capture:\nscreen of fake:1"
-	if got := read(); got != wantAsk {
-		t.Errorf("ask prompt = %q; want %q", got, wantAsk)
 	}
 }
 

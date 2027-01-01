@@ -50,7 +50,7 @@ var errUsage = errors.New("usage")
 func verbs() []verb {
 	return append([]verb{
 		{"ls", "[--all] [--killed] [--uncapped] [--engine E] [--directory D] [--session S]... [--json]", map[string]bool{"all": false, "killed": false, "uncapped": false, "engine": true, "directory": true, "session": true, "json": false}, 0, runLs},
-		{"status", "CHAT [--json] [--summary] [--ask] [--engine claude|codex] [--model M]", map[string]bool{"json": false, "summary": false, "ask": false, "engine": true, "model": true}, 1, runStatus},
+		{"status", "CHAT [--json]", map[string]bool{"json": false}, 1, runStatus},
 		{"last", "CHAT [--json]", map[string]bool{"json": false}, 1, chatTool("last")},
 		{"call", "[--force-now] [--then MSG]... [--file PATH] [--wait S] [--wake] [--from CHAT] [--json] TO MESSAGE | --to TO[,TO...] MESSAGE", map[string]bool{"force-now": false, "then": true, "file": true, "to": true, "wait": true, "wake": false, "from": true, "json": false}, -1, runCall},
 		{"ask", "[--timeout S] [--settle S] [--now] [--progress] [--json] TO MESSAGE", map[string]bool{"progress": false, "timeout": true, "settle": true, "now": false, "json": false}, 2, runAsk},

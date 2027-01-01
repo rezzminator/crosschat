@@ -24,6 +24,10 @@ Every release of crosschat. Versions follow [semantic versioning](https://semver
 - On Linux, a chat is no longer taken for ended, or its session for unknown, when it is looked at in the instant its process starts its next program.
 - A chat that was just reloaded is no longer taken for ended when its old process reports its end after the new one started; it could then not be closed or messaged although it ran on.
 
+### Removed
+
+- `crosschat status` no longer has a model describe the chat: `--summary`, `--ask`, `--engine` and `--model` are gone, and are refused. `status` shows the last prompt and answer, `last` the whole answer, and `ask` puts a question to the chat itself.
+
 ## [0.1.0] — 2026-12-29
 
 ### Added

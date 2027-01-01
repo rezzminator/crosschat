@@ -8,7 +8,7 @@
 #   lifecycle: Claude Code chats crosschat itself starts, shows, drives, reloads, forks and stops, in a tmux server
 #   of its own and headless, then the same on Codex (lifecycle-codex runs only that; lifecycle-opencode runs only the OpenCode one: a pane chat with the plugin, named,
 #   asked for a permission, interrupted, killed, then a headless chat, its branch and its open in a window). module: a Claude Code pane chat with function hooks on, renamed, retuned, interrupted
-#   and stopped by the plugin's hooks module. messaging: call --then, ask, watch, schedule and status --summary/--ask on a headless Claude Code chat. full: matrix, then lifecycle, then messaging, then module, then join.
+#   and stopped by the plugin's hooks module. messaging: call --then, ask, watch and schedule on a headless Claude Code chat. full: matrix, then lifecycle, then messaging, then module, then join.
 #   join: a Claude Code and a Codex chat started before crosschat is installed in their homes, found, messaged and joined.
 #   delivery: per engine, 10 messages to a fresh, an idle, a busy and an interrupted chat, each counted in the engine's own
 #   transcript (exactly once), and no key typed into any pane meanwhile. delivery-{engine} runs one engine.
@@ -719,7 +719,7 @@ if [ "$mode" = module ]; then
   exit 0
 fi
 
-# ---- messaging: call --then order, ask, watch, schedule, status --summary/--ask on a headless chat ----
+# ---- messaging: call --then order, ask, watch, schedule on a headless chat ----
 # join: chats that were open before crosschat was installed. Each engine starts without it and answers once; then
 # crosschat is put in place. Claude Code loads it by itself when mail waits, Codex when `join` restarts it.
 join_mode() {
@@ -782,11 +782,6 @@ messaging() {
   cx call "$m" "Reply with the single word THEN-A." --then "Reply with the single word THEN-B." >>"$root/proof.log" || fail "messaging: call --then refused"
   check "messaging: the --then row is delivered after its predecessor answered" answered "$m" THEN-B 240
   check "messaging: the --then rows were delivered in order" test "$(q "select group_concat(delivered_at>0)||':'||(max(case when after_id>0 then delivered_at end) >= max(case when after_id=0 then delivered_at end)) from (select delivered_at, after_id from message where to_chat=(select chat_id from chat where name=$(sqlq "$m")) and body like '%THEN-%' order by message_id)")" = "1,1:1"
-  out=$(cx status "$m" --summary 2>>"$root/proof.log" || true)
-  check "messaging: status --summary prints a summary" test -n "$out"
-  # --ask reads the chat's screen; a headless chat has none, the no-terminal exit
-  cx status "$m" --ask >/dev/null 2>>"$root/proof.log" && code=0 || code=$?
-  check "messaging: status --ask of a headless chat exits 9 (no terminal)" test "$code" = 9
   out=$(cx schedule set --in 5s --prompt "Reply with the single word SCHED-OK." --chat "$m" 2>>"$root/proof.log" || true)
   check "messaging: schedule set --in is armed" test -n "$out"
   check "messaging: a one-shot schedule fires and its message is answered" answered "$m" SCHED-OK 240

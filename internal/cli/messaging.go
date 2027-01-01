@@ -132,8 +132,7 @@ func runAsk(ctx context.Context, e env, c command) int {
 
 // runStatus is status; the exit code is 3 for an ended chat.
 func runStatus(ctx context.Context, e env, c command) int {
-	args := map[string]any{"chat": c.positional[0], "summary": c.has("summary"), "ask": c.has("ask")}
-	copyFlags(c, args, "engine", "model")
+	args := map[string]any{"chat": c.positional[0]}
 	var data any
 	inner := e
 	inner.data = &data

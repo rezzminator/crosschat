@@ -15,7 +15,6 @@ import (
 	"github.com/rezzminator/crosschat/internal/adopt"
 	"github.com/rezzminator/crosschat/internal/engine"
 	"github.com/rezzminator/crosschat/internal/jsonlog"
-	"github.com/rezzminator/crosschat/internal/oneshot"
 	"github.com/rezzminator/crosschat/internal/registry"
 	"github.com/rezzminator/crosschat/internal/terminal"
 	"github.com/rezzminator/crosschat/internal/transcript"
@@ -156,9 +155,6 @@ type statusData struct {
 	LastError      string `json:"last_error"`
 	LastErrorAt    int64  `json:"last_error_at"`
 	KillAt         int64  `json:"kill_at"`
-	Summary        string `json:"summary,omitempty"`
-	Ask            string `json:"ask,omitempty"`
-	SummaryCached  bool   `json:"summary_cached,omitempty"`
 
 	KilledAt      int64  `json:"killed_at"`
 	Origin        string `json:"origin"` // created: crosschat started it; else the person did
@@ -177,11 +173,7 @@ type statusData struct {
 
 func status(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args json.RawMessage) (Result, error) {
 	var a struct {
-		Chat    string `json:"chat"`
-		Summary bool   `json:"summary"`
-		Ask     bool   `json:"ask"`
-		Engine  string `json:"engine"`
-		Model   string `json:"model"`
+		Chat string `json:"chat"`
 	}
 	if err := decode("status", args, &a); err != nil {
 		return Result{}, err
@@ -193,82 +185,7 @@ func status(ctx context.Context, reg *registry.Registry, _ *registry.Chat, args 
 	if err != nil {
 		return Result{}, err
 	}
-	res, err := statusResult(ctx, reg, c)
-	if err != nil {
-		return Result{}, err
-	}
-	if a.Engine == "" {
-		a.Engine = oneshot.DefaultEngine
-	}
-	if a.Model == "" && a.Engine == oneshot.DefaultEngine {
-		a.Model = oneshot.DefaultModel
-	}
-	d := res.Data.(statusData)
-	if a.Summary {
-		prompt, said, err := summaryPrompt(c)
-		if err != nil {
-			return Result{}, fmt.Errorf("status: summary: %w", err)
-		}
-		// The kept summary stands until the transcript grows or another writer is asked for.
-		key := fmt.Sprintf("%s %d %s %s", c.SessionID, said, a.Engine, a.Model)
-		if d.Summary, d.SummaryCached, err = reg.Summary(ctx, c.ChatID, key); err != nil {
-			return Result{}, fmt.Errorf("status: summary: %w", err)
-		}
-		if !d.SummaryCached {
-			if d.Summary, err = oneshot.Run(ctx, a.Engine, a.Model, prompt); err != nil {
-				return Result{}, fmt.Errorf("status: summary: %w", err)
-			}
-			if err := reg.SetSummary(ctx, c.ChatID, key, d.Summary); err != nil {
-				return Result{}, fmt.Errorf("status: summary: %w", err)
-			}
-		}
-		res.Text += "\nsummary: " + d.Summary
-	}
-	if a.Ask {
-		b, ref, err := paneOf(c)
-		if err != nil {
-			return Result{}, fmt.Errorf("status: ask: %w", err)
-		}
-		screen, err := b.Capture(ctx, ref, 0)
-		if err != nil {
-			return Result{}, fmt.Errorf("status: ask: %w", err)
-		}
-		if d.Ask, err = oneshot.Run(ctx, a.Engine, a.Model, askPrompt+"\n\nLast prompt: "+c.LastPrompt+"\n\nLive pane capture:\n"+screen); err != nil {
-			return Result{}, fmt.Errorf("status: ask: %w", err)
-		}
-		res.Text += "\nask: " + d.Ask
-	}
-	res.Data = d
-	return res, nil
-}
-
-// Prompts of status --summary and --ask.
-const (
-	summaryInstruction = "Summarize this exchange in <= 40 words: what was asked, what was delivered or is still in flight."
-	askPrompt          = "State this chat's CURRENT status in <= 40 words: what it is doing right now, and whether it is working, waiting on input, blocked, finished, or errored. Ground the answer in the live pane capture; use the last human exchange only as background context."
-	summaryEntries     = 20
-)
-
-// summaryPrompt is the instruction, the chat's last prompt and answer and its
-// last summaryEntries transcript entries; said is how far the transcript
-// reaches.
-func summaryPrompt(c registry.Chat) (prompt string, said int, err error) {
-	reader, err := transcript.For(c.Engine)
-	if err != nil {
-		return "", 0, err
-	}
-	src, err := reader.Open(c)
-	if err != nil {
-		return "", 0, err
-	}
-	entries, said, err := src.Entries(0)
-	if err != nil {
-		return "", 0, err
-	}
-	if len(entries) > summaryEntries {
-		entries = entries[len(entries)-summaryEntries:]
-	}
-	return summaryInstruction + "\n\nLast prompt: " + c.LastPrompt + "\n\nLast answer: " + c.LastAnswer + "\n\nLast entries:\n" + transcript.Render(entries), said, nil
+	return statusResult(ctx, reg, c)
 }
 
 func whoami(ctx context.Context, reg *registry.Registry, caller *registry.Chat, args json.RawMessage) (Result, error) {
